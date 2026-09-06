@@ -68,6 +68,10 @@ Two classes of data, opposite treatment:
 
 ## Documentation
 
+`PLAN.md` at the repo root maps the target architecture (`preview.html`)
+onto what is built, partial, and missing, and sequences the next build
+items.
+
 The system handbook lives in `docs/` — start at `docs/index.html` (dark,
 multi-page, one file per section). Machine state the repo can't declare
 (secrets, installed schedule, runner) is in `docs/box-operations.html`.

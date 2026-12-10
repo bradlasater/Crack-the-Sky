@@ -54,7 +54,10 @@ _OPTION_TICKER_RE = re.compile(r"^O:(" + "|".join(OPTION_ROOTS) + r")\d{6}[CP]\d
 
 
 def keep_ticker(ticker: str) -> bool:
-    """True when ``ticker`` is an option on SPY or SPX (incl. SPX weeklies)."""
+    """True when ``ticker`` is an option on one of :data:`OPTION_ROOTS`.
+
+    That is SPY, SPX, SPXW (SPX weeklies), VIX and VIXW (VIX weeklies).
+    """
     return bool(_OPTION_TICKER_RE.match(ticker or ""))
 
 
@@ -256,9 +259,12 @@ def latest_snapshots(
 def latest_contracts(settings: Settings, on_or_before: date) -> list[dict[str, Any]]:
     """Current contract universe: newest ``contracts`` file per underlying.
 
-    Deliberately not ``latest_clean_records("contracts", ...)`` -- that reads
-    every parquet in the partition and so returns each contract once per
-    ``contracts_sync`` run that day.
+    Deliberately not ``latest_clean_records("contracts", ...)``. That reads
+    through ``catalog.read_asof``, which refuses the whole partition when one
+    file name has no epoch-ms stamp. The websocket capture, the EOD sweep and
+    the watchlist need a universe even then, so this reader keeps such files
+    (read in full), drops repeated tickers, and steps back to an earlier
+    partition when the newest one holds no parquet.
     """
     for dt in reversed(partition_dates(settings, "contracts")):
         if dt > on_or_before:

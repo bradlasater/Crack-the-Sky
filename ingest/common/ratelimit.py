@@ -1,4 +1,4 @@
-"""Process-wide token bucket for outbound REST calls.
+"""Token bucket for outbound REST calls, shared by every job on the box.
 
 The vendor publishes no ``X-RateLimit-*`` headers and the plan is nominally
 unmetered, but the API *does* return 429 under burst. Measured 2026-08-31:
@@ -11,8 +11,8 @@ there once jobs run requests concurrently. It is deliberately a *shared*
 limiter: the point is to bound total outbound rate, not per-thread rate.
 
 "Shared" used to stop at the process boundary, which is not where the vendor's
-429 counter stops. cron runs these jobs as separate processes and they overlap
-constantly -- ``trades_watchlist`` occupies ~80% of every five-minute slot and
+429 counter stops. systemd timers run these jobs as separate processes and they
+overlap constantly -- ``trades_watchlist`` occupies ~80% of every five-minute slot and
 ``snapshot_sweep`` fires straight through it -- so a 40 rps ceiling per process
 was really an 80+ rps ceiling on the box, and the dataset that would pay for
 the resulting throttling is ``option_snapshots``, the one that cannot be

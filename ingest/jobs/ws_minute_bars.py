@@ -2,7 +2,8 @@
 
 Connects to ``wss://delayed.massive.com/options`` (one connection only — the
 plan allows a single slot per asset class), authenticates, subscribes to
-**explicit** AM channels for every active SPY/SPX option contract and lands
+**explicit** AM channels for every active option contract on the chosen
+underlyings (default SPY and SPX, which brings in the SPXW weeklies) and lands
 every message as JSONL under ``raw/option_minute_bars_ws/dt=YYYY-MM-DD/``
 (rotated + gzipped hourly).
 
@@ -14,7 +15,8 @@ partition (run ``contracts_sync`` first); tickers are subscribed in chunks of
 ``SUBSCRIBE_CHUNK_SIZE`` per ``subscribe`` message (well under the 1MB frame
 limit) over the single connection, and fully re-subscribed on reconnect.
 
-Design notes (per SPEC verified facts):
+Design notes (facts verified against the live feed; the vendor constraints
+are listed in docs/ingest.html):
   * Messages arrive as JSON *arrays* of events keyed by ``ev``; AM events
     carry ``sym,v,av,op,vw,o,c,h,l,a,z,s,e`` (s/e = window start/end ns).
   * The server disconnects slow consumers, so the reader loop never blocks:

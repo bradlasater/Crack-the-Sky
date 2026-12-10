@@ -14,7 +14,8 @@ explicit ``early_close`` boolean; both spellings are honoured. When the file
 is missing the gate fails *open* on weekdays (weekends are always closed).
 
 All ``data_root`` parameters default to the ``DATA_ROOT`` environment
-variable (``/data/massive`` if unset) so the SPEC signatures work bare.
+variable (``/data/massive`` if unset), so callers can use them without
+passing a root.
 """
 
 from __future__ import annotations

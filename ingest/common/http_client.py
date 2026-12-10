@@ -1,6 +1,7 @@
 """HTTP client for the Massive.com (ex-Polygon.io) REST API.
 
-Behaviour verified against the live API (see SPEC.md):
+Behaviour verified against the live API (the vendor constraints are listed
+in docs/ingest.html, "Massive / Polygon constraints that affect design"):
   * Auth is an ``apiKey`` query parameter; ``next_url`` values do NOT include
     it, so pagination must re-append the key.
   * 403 responses carry ``{"status": "NOT_AUTHORIZED", ...}`` and mean the

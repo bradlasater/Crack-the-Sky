@@ -237,7 +237,12 @@ class DriftReport:
     surface_check: dict[str, Any] | None = None
     # Stored call-vs-put greek check; see PAIR_GREEKS_GATE. Keys: gating,
     # compared, gamma_beyond, vega_beyond, beyond_pairs (first
-    # PAIR_GREEKS_LIST_MAX "root expiry strike" labels).
+    # PAIR_GREEKS_LIST_MAX "root expiry strike" labels), and
+    # max_rel_gamma_gap / max_rel_vega_gap (largest |call - put| / larger
+    # value over the compared pairs, None when none were compared). The gaps
+    # are there to calibrate the bands during the report-only period: at SPX
+    # levels ATM gamma is ~1e-3, below gamma_pair_abs, so the gamma band
+    # cannot fire there until it is retuned.
     pair_greeks: dict[str, Any] | None = None
     thresholds: dict[str, Any] = field(default_factory=dict)
     units: dict[str, Any] = field(default_factory=dict)
@@ -421,6 +426,10 @@ def _stored_pair_greeks_beyond(
     )
     tally["gamma_beyond"] += int(gamma_hit)
     tally["vega_beyond"] += int(vega_hit)
+    for name, a, b in (("max_rel_gamma_gap", gamma_c, gamma_p), ("max_rel_vega_gap", vega_c, vega_p)):
+        gap = abs(a - b) / max(abs(a), abs(b), 1e-12)
+        if tally[name] is None or gap > tally[name]:
+            tally[name] = gap
     if (gamma_hit or vega_hit) and len(tally["beyond_pairs"]) < PAIR_GREEKS_LIST_MAX:
         key = _pair_key(call)
         if key is not None:
@@ -617,6 +626,8 @@ def evaluate_drift(
         "gamma_beyond": 0,
         "vega_beyond": 0,
         "beyond_pairs": [],
+        "max_rel_gamma_gap": None,
+        "max_rel_vega_gap": None,
     }
     for call, put in pairs:
         if not (_is_european_row(call) and _is_european_row(put)):

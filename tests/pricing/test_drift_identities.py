@@ -314,8 +314,31 @@ def test_stored_pair_greeks_agree_for_a_consistent_pair() -> None:
         "gamma_beyond": 0,
         "vega_beyond": 0,
         "beyond_pairs": [],
+        "max_rel_gamma_gap": pytest.approx(0.0, abs=1e-12),
+        "max_rel_vega_gap": pytest.approx(0.0, abs=1e-12),
     }
     assert report.status == "PASS"
+
+
+def test_pair_greek_gaps_are_reported_even_inside_the_band() -> None:
+    """The gaps calibrate the bands: they are reported whether or not a
+    pair breaks one, and are None when nothing was compared."""
+    call, put = _euro_row("call"), _euro_row("put")
+    put["own_gamma"] = 0.9 * call["own_gamma"]
+    put["own_vega"] = 0.8 * call["own_vega"]
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["gamma_beyond"] == 0
+    assert report.pair_greeks["vega_beyond"] == 0
+    assert report.pair_greeks["max_rel_gamma_gap"] == pytest.approx(0.1)
+    assert report.pair_greeks["max_rel_vega_gap"] == pytest.approx(0.2)
+    report = evaluate_drift(
+        pa.Table.from_pylist([call]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["compared"] == 0
+    assert report.pair_greeks["max_rel_gamma_gap"] is None
+    assert report.pair_greeks["max_rel_vega_gap"] is None
 
 
 def _pair_with_put_at(sigma_put: float) -> tuple[dict, dict]:

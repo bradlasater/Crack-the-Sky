@@ -28,6 +28,9 @@ Design notes (per SPEC verified facts):
     5 minutes) instead of a reconnect loop.
   * Capture window: 09:25 ET -> ``market_gate.option_capture_end_et``
     (~16:35 ET). Outside the window the job exits 0 unless ``--force``.
+  * On a weekday holiday, and after an early-close capture, the job stays
+    up and pings ``ws_minute_bars_alive`` every 5 minutes until just after
+    15:55 ET, that check's last tick (see ``LIVENESS_LAST_TICK``).
   * ``--duration-minutes N`` overrides the window end (testing);
     ``--contracts-limit N`` caps the universe for tests (hot contracts
     first when a SPY reference price is available).
@@ -54,7 +57,7 @@ from typing import Any
 import websockets
 
 from ingest.common import market_gate
-from ingest.common.cli import build_parser, healthcheck_url, ping
+from ingest.common.cli import build_parser, healthcheck_url, owned_extra_checks, ping
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger, get_run_logger
 from ingest.jobs import (
@@ -88,6 +91,17 @@ STATS_INTERVAL_S = 300  # periodic ws_stats log cadence
 # scripts/setup_healthchecks.py for exactly which minutes are covered, which
 # are not, and why the tails are left to the run check.
 LIVENESS_JOB = "ws_minute_bars_alive"
+# The liveness check's schedule is "*/5 10-15 * * 1-5" (deploy/schedule.json),
+# so it expects a ping every 5 minutes until its last tick at 15:55, on every
+# weekday. On a weekday holiday there is no capture, and on an early close the
+# capture ends at 13:35. In both cases the job stays up and keeps pinging the
+# check until just past that last tick; otherwise the check pages on every
+# holiday and every early close. One ping is not enough: Healthchecks goes
+# down at (next expected tick after the last ping) + grace, so a single 09:25
+# ping covers only until about 10:10.
+LIVENESS_LAST_TICK = dtime(15, 55)
+# A ping after the last tick moves the next expected tick to the next morning.
+LIVENESS_HOLD_MARGIN = timedelta(minutes=2)
 BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 60.0
 
@@ -592,6 +606,49 @@ def _window(run_date: date, settings: Settings, force: bool,
     return end
 
 
+def _sleep(seconds: float) -> None:
+    """Sleep used by the liveness hold. Tests replace it to run instantly."""
+    time.sleep(seconds)
+
+
+def _hold_liveness(settings: Settings, run_date: date, logger: JsonlLogger,
+                   reason: str) -> int:
+    """Ping this job's extra checks every 5 minutes until the liveness
+    schedule's last tick has passed; return how many rounds were sent.
+
+    Used when there is no capture to send the stats-tick pings: a weekday
+    holiday, and the afternoon after an early close. It does nothing when
+    there is no check to ping (no ping key), when ``run_date`` is not today
+    (a ``--date`` run must not sit for days), or when the last tick has
+    already passed. A KeyboardInterrupt in the sleep stops it at once.
+    """
+    now = market_gate.now_et()
+    until = (datetime.combine(run_date, LIVENESS_LAST_TICK, tzinfo=market_gate.ET)
+             + LIVENESS_HOLD_MARGIN)
+    if run_date != now.date() or now >= until:
+        return 0
+    checks = owned_extra_checks(JOB)
+    targets = [healthcheck_url(settings, name) for name in checks]
+    targets = [(url, create) for url, create in targets if url]
+    if not targets:
+        return 0
+    logger.log("ws_liveness_hold", reason=reason, checks=list(checks),
+               until=until.isoformat())
+    rounds = 0
+    while True:
+        for url, create in targets:
+            ping(url, "", create,
+                 body=f"{LIVENESS_JOB} {reason}; no capture to report, "
+                      f"holding until {until:%H:%M} ET")
+        rounds += 1
+        remaining = (until - market_gate.now_et()).total_seconds()
+        if remaining <= 0:
+            break
+        _sleep(min(STATS_INTERVAL_S, remaining))
+    logger.log("ws_liveness_hold_end", rounds=rounds)
+    return rounds
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``python -m ingest.jobs.ws_minute_bars``."""
     parser = build_parser(JOB)
@@ -628,6 +685,12 @@ def main(argv: list[str] | None = None) -> int:
         logger.log("job_start", job=JOB, date=run_date.isoformat(), force=args.force,
                    duration_minutes=args.duration_minutes,
                    contracts_limit=args.contracts_limit, underlying=args.underlying)
+        if (not args.force and market_gate.is_weekday(run_date)
+                and not market_gate.is_trading_day(run_date, settings.data_root)):
+            # A weekday holiday: the liveness check still expects pings until
+            # 15:55. The primary check is settled after the hold, by the
+            # market gate's SystemExit(0) below.
+            _hold_liveness(settings, run_date, logger, "market holiday")
         market_gate.require_trading_day(run_date, force=args.force,
                                         data_root=settings.data_root)
         deadline = _window(run_date, settings, args.force, args.duration_minutes, logger)
@@ -671,13 +734,21 @@ def main(argv: list[str] | None = None) -> int:
         # any capture runs.
         if writer.rows_written == 0:
             settle(False, f"captured 0 rows in {duration_s}s; stats={stats}")
-            return 1
-        if writer.errors:
+            rc = 1
+        elif writer.errors:
             settle(False, f"lost {writer.errors} record(s) to writer errors; "
                           f"rows={writer.rows_written} in {duration_s}s; stats={stats}")
-            return 1
-        settle(True, f"ok: rows={writer.rows_written} in {duration_s}s; stats={stats}")
-        return 0
+            rc = 1
+        else:
+            settle(True, f"ok: rows={writer.rows_written} in {duration_s}s; stats={stats}")
+            rc = 0
+        if args.duration_minutes is None and not args.force:
+            # After an early close the capture ends at 13:35, but the
+            # liveness check expects pings until 15:55. The outcome is
+            # already settled above, so a /fail is not delayed by the hold.
+            # On a regular day the hold returns at once (16:35 is past 15:57).
+            _hold_liveness(settings, run_date, logger, "capture ended at the early close")
+        return rc
     except _FatalAuth as exc:
         logger.log("job_error", job=JOB, error=str(exc))
         settle(False, f"auth failure: {exc}")

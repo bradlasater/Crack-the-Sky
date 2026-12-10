@@ -620,3 +620,198 @@ def test_silent_server_logs_ws_auth_timeout(tmp_path, monkeypatch):
 
     asyncio.run(asyncio.wait_for(run(), timeout=10))
     assert "ws_auth_timeout" in events
+
+
+# ---------------------------------------------------------------------------
+# ws_minute_bars_alive on weekday holidays and early closes
+#
+# The liveness check is a cron check, "*/5 10-15 * * 1-5" with a 10-minute
+# grace, on every weekday. Healthchecks marks it down at (the next expected
+# tick after the last ping) + grace. So for every tick t from 10:00 to 15:55
+# there must be a ping inside [t, t + grace], or the check pages.
+# ---------------------------------------------------------------------------
+
+HOLIDAY = date(2026, 11, 26)      # a Thursday
+EARLY_CLOSE = date(2026, 11, 27)  # a Friday, 13:00 close
+ALIVE_SLUG = "massive-ws-minute-bars-alive"
+RUN_SLUG = "massive-ws-minute-bars"
+
+
+def _calendar(data_root: Path) -> None:
+    meta = data_root / "_meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "holidays.json").write_text(json.dumps([
+        {"date": HOLIDAY.isoformat(), "status": "closed"},
+        {"date": EARLY_CLOSE.isoformat(), "status": "early-close", "early_close": True},
+    ]), encoding="utf-8")
+
+
+def _clocked(monkeypatch, tmp_path, start):
+    """Settings with monitoring on, a fake ET clock and a ping recorder.
+
+    Sleeping advances the fake clock, so a day-long hold runs in
+    milliseconds. Returns (settings, clock, pings), where each ping is
+    (time, slug, suffix, body).
+    """
+    settings = Settings(massive_api_key="test-key", data_root=tmp_path,
+                        log_root=tmp_path / "logs", healthchecks_ping_key="pk")
+    _calendar(tmp_path)
+    monkeypatch.setattr(wsjob.Settings, "load", lambda: settings)
+    clock = {"now": start}
+    monkeypatch.setattr(market_gate, "now_et", lambda: clock["now"])
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += timedelta(seconds=seconds)
+
+    # raising=False: the hook is part of the fix, and these tests must fail
+    # on the old code by what they observe, not by a missing attribute.
+    monkeypatch.setattr(wsjob, "_sleep", fake_sleep, raising=False)
+    pings: list[tuple] = []
+
+    def record(url, suffix="", autocreate=False, body=None):
+        if url:
+            pings.append((clock["now"], url.rsplit("/", 1)[-1], suffix, body))
+
+    monkeypatch.setattr(wsjob, "ping", record)
+    return settings, clock, pings
+
+
+def _et(day: date, hh: int, mm: int, ss: int = 0):
+    from datetime import datetime
+
+    return datetime(day.year, day.month, day.day, hh, mm, ss, tzinfo=market_gate.ET)
+
+
+def _uncovered_ticks(pings, day: date) -> list[str]:
+    """Liveness ticks on ``day`` that would breach their grace."""
+    grace = timedelta(minutes=10)
+    alive = [t for t, slug, suffix, _ in pings if slug == ALIVE_SLUG and suffix == ""]
+    missed = []
+    for hour in range(10, 16):
+        for minute in range(0, 60, 5):
+            tick = _et(day, hour, minute)
+            if not any(tick <= t <= tick + grace for t in alive):
+                missed.append(f"{hour:02d}:{minute:02d}")
+    return missed
+
+
+def test_the_hold_matches_the_schedule_json_check() -> None:
+    """The hold's end is derived from the check's schedule; keep them in step."""
+    schedule = json.loads(
+        (Path(__file__).resolve().parents[1] / "deploy" / "schedule.json")
+        .read_text(encoding="utf-8")
+    )
+    check = schedule["extra_checks"][wsjob.LIVENESS_JOB]
+    assert check["owner"] == wsjob.JOB
+    assert check["schedule"] == "*/5 10-15 * * 1-5"  # last tick 15:55
+    assert wsjob.LIVENESS_LAST_TICK.strftime("%H:%M") == "15:55"
+    assert timedelta(minutes=check["grace_min"]) > wsjob.LIVENESS_HOLD_MARGIN
+    assert wsjob.LIVENESS_JOB in wsjob.owned_extra_checks(wsjob.JOB)
+
+
+def test_weekday_holiday_keeps_the_liveness_check_green(tmp_path, monkeypatch):
+    """The holiday gate used to exit at 09:25 and never ping the liveness
+    check, which then paged at 10:10 on every weekday holiday."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(HOLIDAY, 9, 25))
+
+    with pytest.raises(SystemExit) as excinfo:
+        wsjob.main([])
+
+    assert excinfo.value.code == 0
+    assert _uncovered_ticks(pings, HOLIDAY) == []
+    last_alive = max(t for t, slug, _, _ in pings if slug == ALIVE_SLUG)
+    assert last_alive > _et(HOLIDAY, 15, 55), "a ping after the last tick ends the day"
+    assert clock["now"] < _et(HOLIDAY, 16, 5), "the hold ends just after 15:55"
+    run = [(t, suffix) for t, slug, suffix, _ in pings if slug == RUN_SLUG]
+    assert run[0] == (_et(HOLIDAY, 9, 25), "/start")
+    assert run[-1][1] == "" and run[-1][0] >= last_alive, "settled green after the hold"
+    assert not any(suffix == "/fail" for _, _, suffix, _ in pings)
+
+
+def test_holiday_hold_is_skipped_for_a_date_that_is_not_today(tmp_path, monkeypatch):
+    """A --date run for another day must exit at once, not sit until 15:57."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(date(2026, 12, 1), 9, 25))
+    with pytest.raises(SystemExit):
+        wsjob.main(["--date", HOLIDAY.isoformat()])
+    assert not any(slug == ALIVE_SLUG for _, slug, _, _ in pings)
+    assert clock["now"] == _et(date(2026, 12, 1), 9, 25)
+
+
+def _fake_capture(clock, rows: int):
+    async def capture(settings, logger, run_date, deadline, writer, chunks,
+                      liveness_url=None, liveness_autocreate=False):
+        # The real read loop pings the liveness check on each 5-minute stats
+        # tick and once more at the deadline.
+        while clock["now"] + timedelta(minutes=5) < deadline:
+            clock["now"] += timedelta(minutes=5)
+            wsjob.ping(liveness_url, "", liveness_autocreate, body="stats")
+        clock["now"] = deadline
+        wsjob.ping(liveness_url, "", liveness_autocreate, body="stats")
+        for i in range(rows):
+            writer.queue.put({"sym": "O:SPY1", "v": i, "s": 1, "e": 2})
+        return {"connects": 1, "reconnects": 0, "frames": rows, "events": rows,
+                "distinct_symbols": min(rows, 1)}
+
+    return capture
+
+
+def test_early_close_keeps_the_liveness_check_green(tmp_path, monkeypatch):
+    """On a 13:00 close the capture ends at 13:35, but the check expects
+    pings until 15:55; without the hold it paged at 13:50."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(EARLY_CLOSE, 9, 25))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=3))
+
+    assert wsjob.main([]) == 0
+
+    assert _uncovered_ticks(pings, EARLY_CLOSE) == []
+    run = [(t, suffix) for t, slug, suffix, _ in pings if slug == RUN_SLUG]
+    assert run[-1] == (_et(EARLY_CLOSE, 13, 35), ""), "the outcome is settled at 13:35"
+    assert clock["now"] < _et(EARLY_CLOSE, 16, 5)
+
+
+def test_a_failed_early_close_capture_fails_at_once_and_still_holds(tmp_path, monkeypatch):
+    """The /fail must not wait for the hold; the exit code still says failed."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(EARLY_CLOSE, 9, 25))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=0))
+
+    assert wsjob.main([]) == 1
+
+    fails = [t for t, slug, suffix, _ in pings if slug == RUN_SLUG and suffix == "/fail"]
+    assert fails == [_et(EARLY_CLOSE, 13, 35)]
+    assert _uncovered_ticks(pings, EARLY_CLOSE) == []
+
+
+def test_a_regular_day_does_not_hold(tmp_path, monkeypatch):
+    day = date(2026, 11, 25)
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(day, 9, 25))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=3))
+
+    assert wsjob.main([]) == 0
+    assert clock["now"] == _et(day, 16, 35), "no hold after the 16:35 window end"
+    assert pings[-1][1:3] == (RUN_SLUG, "")
+
+
+def test_no_ping_key_means_no_hold(tmp_path, monkeypatch):
+    """Without monitoring there is nothing to keep green, so do not sit."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(HOLIDAY, 9, 25))
+    settings = Settings(massive_api_key="test-key", data_root=tmp_path,
+                        log_root=tmp_path / "logs")
+    monkeypatch.setattr(wsjob.Settings, "load", lambda: settings)
+    with pytest.raises(SystemExit):
+        wsjob.main([])
+    assert clock["now"] == _et(HOLIDAY, 9, 25)
+
+
+def test_ctrl_c_during_the_hold_stops_it(tmp_path, monkeypatch):
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(HOLIDAY, 9, 25))
+
+    def interrupt(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(wsjob, "_sleep", interrupt, raising=False)
+    assert wsjob.main([]) == 0
+    run = [suffix for _, slug, suffix, _ in pings if slug == RUN_SLUG]
+    assert run == ["/start", ""]

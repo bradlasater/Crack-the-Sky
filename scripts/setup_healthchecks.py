@@ -101,9 +101,10 @@ def api_key_from_env(env_path: Path | None = None) -> str | None:
     """Management key from the process environment, else from ``.env``.
 
     Deliberately a tiny local parser rather than ``ingest.common.config``:
-    ``scripts/`` is not a package and nothing in it imports ``ingest``, and
-    ``Settings.load`` would also demand unrelated variables like
-    ``MASSIVE_API_KEY`` that this script has no use for.
+    ``Settings.load`` would demand unrelated variables like
+    ``MASSIVE_API_KEY`` that this script has no use for. (Other scripts here
+    do import ``ingest`` by putting the repo root on ``sys.path``, so that is
+    not the reason.)
     """
     key = os.environ.get(API_KEY_ENV)
     if key and key.strip():

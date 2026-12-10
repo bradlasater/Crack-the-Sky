@@ -1,0 +1,4 @@
+# Tools the box workflow (.github/workflows/box.yml) installs on the
+# self-hosted runner, on top of requirements-dev.txt. Exact versions, because
+# this runner sits next to live credentials. Dependabot proposes updates.
+ansible-core==2.22.1

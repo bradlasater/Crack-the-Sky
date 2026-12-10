@@ -1,4 +1,8 @@
 .env
+# Copies such as .env.bak or .env.box hold the same keys, and the repo is
+# public. Only the template is tracked.
+.env.*
+!.env.example
 .DS_Store
 data/
 logs/

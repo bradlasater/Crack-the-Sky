@@ -14,6 +14,13 @@ if [ $# -ne 1 ]; then
     exit 2
 fi
 D="$1"
+
+# Operator runs must not ping the production Healthchecks checks. The jobs
+# below read ./.env through Settings.load, and a value set in the environment
+# beats the file, so an empty key here means "no pings" for every job this
+# script starts. HEALTHCHECKS_PING_URL is emptied too: a legacy URL left in
+# .env without a key makes Settings.load refuse to start.
+export HEALTHCHECKS_PING_KEY= HEALTHCHECKS_PING_URL=
 PY="venv/bin/python"
 
 echo "[repair] $D  1/3 flatfile_pull"

@@ -23,8 +23,9 @@ Nothing is deleted. Each original is hard-linked into
 ``_quarantine/foreign-roots/<dataset>/dt=<day>/`` and then atomically
 replaced by its filtered version under the *same filename* -- readers parse
 the trailing stamp (coverage_audit._sweep_stamps, catalog.files_by_underlying),
-so names must not change. A file left with zero rows is moved to quarantine
-and not replaced. Every move is recorded in a JSONL receipt.
+so names must not change. A file the filter leaves with zero rows is moved to
+quarantine and not replaced; a file that was already empty is left alone. Every
+move is recorded in a JSONL receipt.
 
 Dry run by default; ``--apply`` makes changes and refuses to run on a weekday
 between 09:00 and 17:00 ET, when snapshot_sweep and trades_watchlist write to
@@ -60,7 +61,6 @@ from ingest.jobs import _OPTION_TICKER_RE, forward_from_parity  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 FIRST_BAD_DAY = date(2026, 11, 9)
-ROW_DATASETS = ("option_trades", "option_snapshots")
 QUARANTINE = Path("_quarantine") / "foreign-roots"
 # Parity inputs must match exactly; the forward only to this, because the
 # rate curve has been revised since the sweep (a few bp at the 5y end moves
@@ -92,6 +92,16 @@ def _prefix(ticker: str | None) -> str:
 def _keep_mask(table: pa.Table) -> pa.Array:
     return pc.fill_null(
         pc.match_substring_regex(table.column("ticker"), _OPTION_TICKER_RE.pattern), False)
+
+
+def _nothing_foreign(table: pa.Table, mask: pa.Array) -> bool:
+    """True when the file has no row to remove.
+
+    A zero-row file must count as clean: ``pc.all`` of an empty mask is
+    null, not true, so without the row check such a file looked foreign and
+    was moved out of clean/, and its partition then looked missing.
+    """
+    return table.num_rows == 0 or bool(pc.all(mask).as_py())
 
 
 def _forwards(rows: list[dict], run_date: date, rate_fn) -> dict[str, dict]:
@@ -203,7 +213,7 @@ def process_day(run: Run, day: date) -> None:
     for f in sorted(part.glob("*.parquet")) if part.is_dir() else []:
         table = pq.read_table(f)
         mask = _keep_mask(table)
-        if pc.all(mask).as_py():
+        if _nothing_foreign(table, mask):
             continue
         gone = table.filter(pc.invert(mask)).column("ticker").to_pylist()
         kept = table.filter(mask)
@@ -230,7 +240,7 @@ def process_day(run: Run, day: date) -> None:
     for f in files:
         table = pq.read_table(f)
         mask = _keep_mask(table)
-        if pc.all(mask).as_py():
+        if _nothing_foreign(table, mask):
             continue
         gone = table.filter(pc.invert(mask)).column("ticker").to_pylist()
         kept = table.filter(mask)

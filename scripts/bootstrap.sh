@@ -28,7 +28,10 @@ fi
 
 echo "==> [3/5] Checking .env"
 if [ ! -f "$REPO/.env" ]; then
-    cp "$REPO/.env.example" "$REPO/.env"
+    # .env will hold the API and S3 keys, so only the owner may read it. The
+    # umask closes the gap between the copy and the chmod.
+    (umask 077 && cp "$REPO/.env.example" "$REPO/.env")
+    chmod 600 "$REPO/.env"
     echo "WARNING: .env created from .env.example — EDIT IT NOW:"
     echo "         - set MASSIVE_API_KEY"
     echo "         - set MASSIVE_S3_ACCESS_KEY_ID / MASSIVE_S3_SECRET_ACCESS_KEY"

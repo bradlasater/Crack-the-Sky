@@ -46,6 +46,14 @@ GET_PATH = "/GetStatement"
 API_VERSION = "3"
 TIMEOUT_S = 60
 
+# Hosts IBKR serves the Flex Web Service from. ndcdyn is the current one (and
+# the default IBKR_FLEX_BASE); gdcdyn has served the same service. Only these
+# and the configured base's host may receive the token.
+KNOWN_FLEX_HOSTS = frozenset({
+    "ndcdyn.interactivebrokers.com",
+    "gdcdyn.interactivebrokers.com",
+})
+
 # Flex generates asynchronously; 1019 means "not ready yet".
 IN_PROGRESS_CODES = {"1019"}
 POLL_SLEEP_S = 5
@@ -76,6 +84,32 @@ def _safe_url(url: str) -> str:
     """Path only -- the query string carries the token."""
     parts = urlsplit(url)
     return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _check_statement_url(url: str, base: str) -> None:
+    """Refuse a GetStatement URL that is not https on a known Flex host.
+
+    The URL comes from IBKR's SendRequest response, and ``_get`` attaches the
+    token to it. Following it blindly would send the token wherever that
+    response points. Trusted hosts are the host of ``IBKR_FLEX_BASE`` (the
+    operator's choice) and the hosts IBKR serves Flex statements from.
+    """
+    parts = urlsplit(url)
+    trusted_hosts = KNOWN_FLEX_HOSTS | {urlsplit(base).hostname}
+    try:
+        port = parts.port or 443
+    except ValueError:  # a port that is not a number
+        port = -1
+    if not (
+        parts.scheme == "https"
+        and parts.username is None
+        and parts.hostname in trusted_hosts
+        and port == 443
+    ):
+        raise FlexError(
+            f"refusing to send the Flex token to {_safe_url(url)}: only https "
+            f"on {sorted(h for h in trusted_hosts if h)} is allowed"
+        )
 
 
 def _get(url: str, params: dict[str, str]) -> str:
@@ -131,6 +165,7 @@ def fetch_statement(settings: Settings, logger: JsonlLogger) -> str:
     url = (root.findtext("Url") or (base + GET_PATH)).strip()
     if not ref:
         raise FlexError(f"SendRequest returned no ReferenceCode: {body[:200]}")
+    _check_statement_url(url, base)
     logger.log("flex_requested", reference_code=ref)
 
     for attempt in range(1, POLL_TRIES + 1):

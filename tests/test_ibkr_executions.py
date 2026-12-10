@@ -38,10 +38,16 @@ def _fail(code: str, msg: str = "nope") -> str:
             f"</ErrorCode><ErrorMessage>{msg}</ErrorMessage></FlexStatementResponse>")
 
 
-def _sent(ref: str = "REF123") -> str:
+# The GetStatement URL as IBKR returns it. It has to be a real Flex host: the
+# job refuses to send the token anywhere else.
+_GET_URL = ("https://ndcdyn.interactivebrokers.com/AccountManagement/"
+            "FlexWebService/GetStatement")
+
+
+def _sent(ref: str = "REF123", url: str = _GET_URL) -> str:
     return (f"<FlexStatementResponse><Status>Success</Status>"
             f"<ReferenceCode>{ref}</ReferenceCode>"
-            f"<Url>https://example.invalid/GetStatement</Url></FlexStatementResponse>")
+            f"<Url>{url}</Url></FlexStatementResponse>")
 
 
 # ---------------------------------------------------------------------------
@@ -175,6 +181,68 @@ def test_gives_up_rather_than_polling_forever(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(job.time, "sleep", lambda s: None)
     with pytest.raises(job.FlexError, match="still generating"):
         job.fetch_statement(_settings(tmp_path), _logger())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example.com/GetStatement",                     # foreign host
+        "http://ndcdyn.interactivebrokers.com/AccountManagement/"
+        "FlexWebService/GetStatement",                               # plain http
+        "https://ndcdyn.interactivebrokers.com.evil.example.com/x",  # lookalike
+        "https://ndcdyn.interactivebrokers.com@evil.example.com/x",  # userinfo trick
+        "https://ndcdyn.interactivebrokers.com:8443/x",              # other port
+    ],
+)
+def test_the_token_is_not_sent_to_an_untrusted_statement_url(
+    url, monkeypatch, tmp_path
+) -> None:
+    """The GetStatement URL comes from IBKR's response body, and the token is
+    attached to it. It must be https on a known Flex host, or nothing is sent."""
+    called: list[str] = []
+
+    def fake_get(u, params):
+        called.append(u)
+        return _sent(url=url) if u.endswith("/SendRequest") else FIXTURE.read_text()
+
+    monkeypatch.setattr(job, "_get", fake_get)
+    with pytest.raises(job.FlexError, match="refusing") as excinfo:
+        job.fetch_statement(_settings(tmp_path), _logger())
+    assert called == [_settings(tmp_path).ibkr_flex_base + job.SEND_PATH]
+    assert "TOKEN" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        _GET_URL,
+        # IBKR has served statements from this host too; it is the same service.
+        "https://gdcdyn.interactivebrokers.com/Universal/servlet/"
+        "FlexStatementService.GetStatement",
+    ],
+)
+def test_known_flex_hosts_are_followed(url, monkeypatch, tmp_path) -> None:
+    called: list[str] = []
+
+    def fake_get(u, params):
+        called.append(u)
+        return _sent(url=url) if u.endswith("/SendRequest") else FIXTURE.read_text()
+
+    monkeypatch.setattr(job, "_get", fake_get)
+    assert "FlexQueryResponse" in job.fetch_statement(_settings(tmp_path), _logger())
+    assert called[-1] == url
+
+
+def test_the_configured_flex_host_is_trusted(monkeypatch, tmp_path) -> None:
+    """IBKR_FLEX_BASE is the operator's choice, so its host is trusted too."""
+    base = "https://flex.example.org/FlexWebService"
+    monkeypatch.setattr(
+        job, "_get",
+        lambda u, p: _sent(url="https://flex.example.org/GetStatement")
+        if u.endswith("/SendRequest") else FIXTURE.read_text(),
+    )
+    settings = _settings(tmp_path, ibkr_flex_base=base)
+    assert "FlexQueryResponse" in job.fetch_statement(settings, _logger())
 
 
 def test_empty_statement_is_not_a_failure() -> None:

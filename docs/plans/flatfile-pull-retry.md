@@ -5,9 +5,16 @@ Written 2026-09-19 against `main` at `1b36dd2`, after repairing the
 and the `restart` block for `massive-flatfile-pull` in `deploy/schedule.json`.
 
 Status: **decision 1 resolved as A + C; steps 1, 2, 3, 5 and 6 landed in the
-working tree, plus an unplanned step 3b (finding 3). Step 4 landed as the
+working tree, plus an unplanned step 2b (finding 3). Step 4 landed as the
 sweep. The box has not been converged — the rendered units are verified
 against `~/.config/systemd/user/` but not applied.**
+
+**Update — closed.** The box was converged by 2026-09-21, and the first
+unattended run on 2026-09-22 landed all three datasets with one parquet each
+(see `docs/plans/outstanding-corrections.md`). The first live late publish
+came on 2026-11-04: the 12:30 retry landed the late files (see the `$comment`
+in `deploy/schedule.json`). The "Still open" note at the end of this plan is
+history.
 
 ---
 
@@ -106,7 +113,7 @@ Making a late dataset fail the run would have multiplied that by the whole
 restart budget: every one of the 8 retries re-writes each sibling that *did*
 land. So step 3b below is not optional.
 
-## Decision 1 (open) — the retry budget does not cover the failure
+## Decision 1 (resolved as A + C) — the retry budget does not cover the failure
 
 This is the part worth your call before I write code.
 

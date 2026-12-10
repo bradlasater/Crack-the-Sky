@@ -8,8 +8,10 @@ Status: **steps 1–3 landed and the daycount swap is done; the `blas_threads`
 recut is landed in code, and its staging rebuild + swap is the remaining owner
 operation.** Production `clean/atm_term_structure` and `clean/vol_surface`
 were swapped to the stamped hybrid archive on 2026-09-07; the pre-swap ACT/365
-trees are retained as `clean/atm_term_structure.act365` and
-`clean/vol_surface.act365`. The *code* now also stamps `blas_threads` on every
+trees were retained as `clean/atm_term_structure.act365` and
+`clean/vol_surface.act365` (**update 2026-09-21:** both, and
+`clean/vol_surface.pre-blas-stamp`, have since been removed; see
+`docs/plans/outstanding-corrections.md`). The *code* now also stamps `blas_threads` on every
 `vol_surface` row it writes (finding 7 — the fit is reproducible only while
 the pinned thread count is recorded with the row). No production partition
 carries that column yet: the schema is fail-loud on a missing column, so

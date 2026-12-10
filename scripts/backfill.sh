@@ -18,7 +18,8 @@
 # (default 4; 1 restores the old serial loop). Manifest writes are
 # flock-serialized inside flatfile_pull, so concurrent workers cannot corrupt
 # _meta/flatfile_manifest.json. Parallelism belongs here, not in the live
-# jobs: day-to-day ingest is vendor-rate-bound (40 rps shared bucket), only
+# jobs: day-to-day ingest is vendor-rate-bound (one shared bucket, 60 rps
+# sustained and 40 burst by default; see ingest/common/ratelimit.py), only
 # backfills are compute/wait-bound.
 #
 #   bash scripts/backfill.sh 2022-08-15 2026-08-27

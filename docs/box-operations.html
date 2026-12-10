@@ -200,6 +200,13 @@ loginctl enable-linger brad-lasater          # survives logout/reboot</code></pr
       every day for monthly <code>prune</code>). A
       notification channel (email/Slack) must exist in the Healthchecks UI or alerts go
       nowhere.</p>
+      <p>Operator scripts never ping these checks. <code>scripts/backfill.sh</code>,
+      <code>scripts/refilter.sh</code> and <code>scripts/repair.sh</code> start jobs by hand
+      with <code>HEALTHCHECKS_PING_KEY</code> and <code>HEALTHCHECKS_PING_URL</code> set to
+      empty. A value set in the environment beats <code>.env</code>, and an empty key means
+      no pings, so a hand run cannot turn a check green or red. Read the script's own
+      output instead. <code>backfill.sh</code> carries on past a date that fails, then
+      lists the failed dates and exits 1; re-run the same command to retry them.</p>
 
       <h2 id="box-ibkr-flex">IBKR Flex Web Service</h2>
       <p><span class="tag ok">active</span> Verified live 2026-09-01: token + query id authenticate, the

@@ -7,7 +7,9 @@
 #
 # Each date's previous flatfile_pull output is moved to _quarantine/refilter/
 # rather than deleted, so a whole-partition read cannot double-count and the
-# old output stays recoverable.
+# old output stays recoverable. For option_minute_bars, reconcile's
+# reconcile-* file for that date is moved there too: it holds the same
+# flat-file rows, so keeping it would store every minute bar twice.
 #
 #   bash scripts/refilter.sh 2022-08-31 2026-08-31
 #

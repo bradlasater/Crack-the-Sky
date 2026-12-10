@@ -119,6 +119,14 @@
         <li><code>coverage_audit --date DATE</code> — must go green, or the script exits 1 with <strong>snapshots cannot be repaired: they are only capturable live.</strong></li>
       </ol>
       <p>
+        <code>repair.sh</code> runs these jobs with an empty
+        <code>HEALTHCHECKS_PING_KEY</code> and <code>HEALTHCHECKS_PING_URL</code>,
+        so it never pings the production checks. Read its result in the
+        terminal. A check that is red stays red until the job's next scheduled
+        run pings it. <code>backfill.sh</code> and <code>refilter.sh</code> work
+        the same way.
+      </p>
+      <p>
         A <code>snapshots[SPY]</code> FAIL (&lt; 95% of expected in-session
         sweeps, or no in-session files at all) is that last line. Missing
         <code>snapshots_preopen</code> / <code>snapshots_eod</code> is the same

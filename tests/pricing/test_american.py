@@ -121,6 +121,33 @@ def test_chain_depth_crr_gamma_matches_bsm_for_a_q0_call(case: tuple) -> None:
     assert am.delta == pytest.approx(eu.delta, rel=3e-2)
 
 
+_NEAR_MONEY_Q0_CALLS = [
+    (592.31, 590.0, 32 / 365, 0.043, 0.185),
+    (100.0, 100.0, 30 / 365, 0.04, 0.20),
+    (592.31, 600.0, 7 / 365, 0.043, 0.15),
+    (100.0, 100.0, 0.5, 0.05, 0.20),
+]
+
+
+@pytest.mark.parametrize("case", _NEAR_MONEY_Q0_CALLS)
+def test_chain_depth_crr_mixed_greeks_match_bsm_near_the_money(case: tuple) -> None:
+    """At the chain's 51 steps the mixed greeks hold near the money.
+
+    Worst measured errors: charm 4.7%, vanna 2.7%, zomma and color 0.8%. Far from the
+    money a 51-step tree has only a few nodes past the strike, so zomma and
+    color are not usable there (see ``_bump_greeks``); this test pins only
+    the cases where they are.
+    """
+    S, K, T, r, sig = case
+    am = AmericanCRR(n_steps=51).greeks(S, K, T, r, sig, "call", q=0.0, conventions=CONV)
+    eu = EURO.greeks(S, K, T, r, sig, "call", q=0.0, conventions=CONV)
+    for name, rel in (("charm", 7e-2), ("zomma", 3e-2), ("color", 3e-2), ("vanna", 5e-2)):
+        got, want = float(getattr(am, name)), float(getattr(eu, name))
+        assert got == pytest.approx(want, rel=rel), (
+            f"{name}: tree {got:.6g} vs BSM {want:.6g} (rel tol {rel})"
+        )
+
+
 def test_crr_put_gamma_converges_with_steps() -> None:
     """Early exercise adds bends that are not on the node grid; the put's
     gamma must still be a stable number, not one that jumps with n."""

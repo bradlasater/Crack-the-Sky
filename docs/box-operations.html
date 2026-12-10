@@ -87,9 +87,15 @@
         <tr><td><code>IBKR_FLEX_QUERY_ID</code> <span class="tag ok">set 2026-09-01</span></td><td>Numeric id of the Activity Flex Query <em>“Trades Last Business Day”</em> (period: Last Business Day, format: XML, Trades section fields). Read-only reporting; no gateway, no trading permission.</td></tr>
         <tr><td><code>IBKR_ACCOUNT_ID</code></td><td>IBKR account id the Flex query reports on.</td></tr>
       </table>
-      <p>The Healthchecks <em>management</em> API key (<code>hcw_…</code>) is deliberately <strong>not</strong>
-      stored anywhere on the box or in the repo; it is needed only when re-running
-      <code>scripts/setup_healthchecks.py --api-key …</code>.</p>
+      <p>The Healthchecks <em>management</em> API key is a different key from the ping key.
+      It is needed only to run <code>scripts/setup_healthchecks.py</code>, and is normally
+      <strong>not</strong> kept on the box. Do not tell the two keys apart by their prefix
+      (Healthchecks has used more than one); the management key is the one on the
+      API Access page. For a run, set <code>HEALTHCHECKS_API_KEY</code> in <code>.env</code>
+      (or <code>export</code> it in a shell on the box) and remove it afterwards.
+      Do not pass it with <code>--api-key</code>, and do not put it on a remote SSH command
+      line: a run over Tailscale SSH once copied the whole command line, key included,
+      into the systemd journal.</p>
 
       <h2 id="box-schedule">Installed schedule</h2>
       <p><span class="tag ok">active</span> The canonical schedule is
@@ -149,17 +155,29 @@ ansible-playbook deploy/ansible/render_units.yml  # render to /tmp only, no inst
   Restart = always
 loginctl enable-linger brad-lasater          # survives logout/reboot</code></pre>
       <p>Verify from anywhere: <code>gh api repos/{owner}/{repo}/actions/runners</code> should show
-      <code>ingest-box</code> online. Accepted risk (documented in the workflow header): pushed code runs
-      next to the market-data credentials and <code>/data/massive</code> — fine for a private,
-      single-owner repo with 2FA; the keys are read-only and no brokerage access is reachable.</p>
+      <code>ingest-box</code> online. Accepted risk (documented in the workflow header): code that
+      reaches this runner runs next to the credentials and <code>/data/massive</code>.
+      The repo is public on purpose, so a private repo is not the protection. What protects
+      the runner:</p>
+      <ul>
+        <li><code>box.yml</code> has no <code>pull_request</code> trigger, so a fork PR does not
+        start a <code>box.yml</code> run. Own branches still build on <code>push</code>.</li>
+        <li>The <code>live</code> job keeps a same-repo <code>if:</code> guard, so adding the
+        <code>pull_request</code> trigger back later cannot quietly reopen the hole.</li>
+        <li><code>push</code> needs write access to the repo, and the owner's GitHub account uses 2FA.</li>
+        <li>The keys are read-only. The market-data keys cannot change anything at the vendor.
+        The IBKR Flex token can read account statements, but it cannot place orders or move money.</li>
+      </ul>
 
       <h2 id="box-healthchecks">Healthchecks.io</h2>
-      <p><span class="tag ok">active</span> Twenty-two user-timer units, twenty unique jobs.
+      <p><span class="tag ok">active</span> Twenty-three user-timer units, twenty-one unique jobs
+      (one unit per entry in <code>deploy/schedule.json</code>).
       The expired-contracts and EOD-snapshot passes share their parent job's lock and
-      Healthchecks check. That leaves twenty scheduled checks named <code>massive-&lt;job&gt;</code>, plus two extra
-      checks pinged by a running job rather than by cron —
+      Healthchecks check. That leaves twenty-one scheduled checks named <code>massive-&lt;job&gt;</code>, plus two extra
+      checks pinged by a running job rather than by a timer —
       <code>massive-ws-minute-bars-alive</code> and
-      <code>massive-snapshot-sweep-all-chains</code> — twenty-two checks in all. Jobs ping via the ping
+      <code>massive-snapshot-sweep-all-chains</code> (the <code>extra_checks</code> in
+      <code>deploy/schedule.json</code>) — twenty-three checks in all. Jobs ping via the ping
       key in <code>.env</code>; schedules and grace
       periods come from <code>deploy/schedule.json</code> via
       <code>scripts/setup_healthchecks.py</code> (without that step, auto-created checks get a

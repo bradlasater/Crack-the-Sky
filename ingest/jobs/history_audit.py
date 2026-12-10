@@ -181,7 +181,9 @@ def audit_range(
             if known is not None:
                 calendar[d.isoformat()] = known
             if logger is not None:
-                logger.log("history_probe", date=d.isoformat(), session=answer,
+                # session is the answer the audit uses, so a too-recent 404
+                # logs None (UNKNOWN), never False, which reads as a holiday.
+                logger.log("history_probe", date=d.isoformat(), session=known,
                            too_recent=too_recent)
 
         if known is True:

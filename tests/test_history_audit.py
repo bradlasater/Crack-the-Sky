@@ -192,6 +192,25 @@ def test_a_recent_404_is_unknown_and_not_cached(tmp_path: Path, monkeypatch) -> 
     assert not any(day.startswith("2026-09-1") for day in calendar)
 
 
+def test_a_recent_404_is_not_logged_as_closed(tmp_path: Path, monkeypatch) -> None:
+    """A log reader must not see session=false for a day reported UNKNOWN."""
+    from ingest.common import market_gate
+
+    class _Log:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict]] = []
+
+        def log(self, event: str, **kw) -> None:
+            self.events.append((event, kw))
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    log = _Log()
+    ha.audit_range(_settings(tmp_path), date(2026, 9, 15), date(2026, 9, 15),
+                   log, s3_factory=lambda: _S3(sessions=set()))
+    assert log.events == [("history_probe", {"date": "2026-09-15", "session": None,
+                                             "too_recent": True})]
+
+
 def test_a_404_a_week_old_is_still_a_holiday(tmp_path: Path, monkeypatch) -> None:
     from ingest.common import market_gate
 

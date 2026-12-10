@@ -52,6 +52,11 @@ on:
     - cron: "17 22 * * *" # daily, after the 16:35 ET EOD sweep
   workflow_dispatch:
 
+# The job only reads the repo. On a runner next to live credentials, the
+# token should be able to do no more than that.
+permissions:
+  contents: read
+
 concurrency:
   group: box-${{ github.ref }}
   cancel-in-progress: true
@@ -59,15 +64,27 @@ concurrency:
 jobs:
   live:
     # Belt and braces for the trigger list above: never run fork-authored code
-    # on the credentialed self-hosted runner. Always true today, since there
-    # is no `pull_request` trigger -- it earns its place the day someone adds
-    # one back.
+    # on the credentialed self-hosted runner. The pull_request part is always
+    # true today, since there is no `pull_request` trigger -- it earns its
+    # place the day someone adds one back.
+    # Dependabot pushes its update branches to this repo, so without the actor
+    # check a new, unreviewed dependency version would be installed and run
+    # here, next to the credentials, before anyone reads the PR. ci.yml still
+    # tests those branches on GitHub-hosted runners; the box sees the update
+    # once it is merged.
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux]
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a full commit SHA, because a tag can be moved to other code;
+      # Dependabot (.github/dependabot.yml) proposes the updates.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Nothing here pushes, so do not leave the token in .git/config on
+          # the self-hosted runner's disk.
+          persist-credentials: false
 
       - name: Credentials present
         # Fail fast with a clear message instead of six confusing 401s.
@@ -113,9 +130,12 @@ jobs:
       - name: Timer drift
         # The generated user units must match a fresh render of
         # deploy/schedule.json, and every timer must be loaded by systemd.
-        # ansible-core is installed into the CI venv only (it is a no-op when
-        # already present); the units are rendered by the same templates the
-        # install playbook uses. This used to skip itself when no massive timer
+        # ansible-core is installed into the CI venv only, at the exact version
+        # pinned in deploy/runner/requirements.txt: this runner holds live
+        # credentials, so it must not take whatever PyPI serves that day, and
+        # a file there lets Dependabot propose the updates. The units are
+        # rendered by the same templates the install playbook uses.
+        # This used to skip itself when no massive timer
         # was installed, so that a red build could not block the PR that
         # installed them. That escape hatch is gone with the crontab: the
         # timers are the only schedule now, so a box with no timers on it is
@@ -125,7 +145,7 @@ jobs:
             echo "::error::no massive timers installed -- the box is not collecting; run the install playbook"
             exit 1
           fi
-          venv/bin/pip install --quiet ansible-core
+          venv/bin/pip install --quiet -r deploy/runner/requirements.txt
           rm -rf /tmp/massive-units-rendered
           venv/bin/ansible-playbook deploy/ansible/render_units.yml -e out_dir=/tmp/massive-units-rendered
           venv/bin/python - <<'EOF'

@@ -88,6 +88,21 @@
         <dd>
           <code>Engine</code> protocol: <code>EuropeanBSM</code> closed-form;
           <code>AmericanCRR</code> tree with bump-and-revalue Greeks.
+          With a fixed number of steps the tree price is piecewise linear in
+          S and K: it bends only where a terminal node crosses the strike, and
+          the bends are <code>2σ√(T/n)</code> apart in log terms. So the spot
+          and strike bumps are one bend spacing wide, worked out again for
+          each bumped-σ and bumped-T tree, and gamma uses a five-point
+          stencil. Before the 2026-12-10 fix the spot bump was
+          <code>1e-4·S</code>, about 70 times smaller than the spacing. It
+          measured the slope of one straight piece, so gamma came out near
+          zero, and <code>dual_gamma</code>, <code>speed</code>,
+          <code>zomma</code>, <code>color</code>, <code>vanna</code> and
+          <code>charm</code> were noise. The σ, rate, dividend and time bumps
+          stay small, because the tree price is smooth in them. On a coarse
+          tree (the chain's 51 steps), <code>zomma</code> and
+          <code>color</code> far from the money can still be several times
+          off; read them with care below about 200 steps.
           Style comes from the contract (SPY American, SPX/SPXW European), but
           the <em>engine</em> is what an IV invert follows: a chain downgrades
           far-from-the-money SPY strikes to <code>EuropeanBSM</code>, and a row
@@ -131,7 +146,16 @@
           leg IVs. Same chain the surface fits. Vol time is the hybrid
           (<code>DEFAULT_DAYCOUNT</code>): sessions/252 inside the calendar
           horizon, ACT/365 past it; each row stamps <code>daycount</code> as
-          <code>bus/252</code> or <code>act/365</code>. Money time (the rate
+          <code>bus/252</code> or <code>act/365</code>. Vol time runs to each
+          root's settlement. SPX standard monthlies, VIX and VIXW settle at the
+          09:30 open, so for them the session count leaves out the expiry-day
+          session, and the ACT/365 tail leaves out the 6.5 hours from 09:30 to
+          the 16:00 close. The stamp still has only those two values: the
+          row's <code>underlying</code> fixes the settlement side, so
+          <code>daycount</code> and <code>underlying</code> together say how
+          <code>t_years</code> was counted. Rows landed before this change
+          did not stop at the open for those roots, so they must be rebuilt
+          (see <code>IMPROVEMENTS.md</code>). Money time (the rate
           tenor) stays ACT/365. Scheduled Tue–Sat 12:00 ET;
           archive rebuild via <code>scripts/build_term_structure.py</code>.
           A stale or crossed ATM print is written null, never as zero vol.
@@ -182,6 +206,9 @@
           Archive: <code>scripts/build_surface.py</code> →
           <code>vol_surface</code>. Read it back with <code>load_surface</code> /
           <code>Surface.from_rows</code>; do not refit from day bars.
+          Vol time follows the ATM curve: an SPX slice stops at the 09:30
+          opening settlement, an SPXW slice at the 16:00 close. Landed SPX
+          rows from before that change are owed the same rebuild.
         </dd>
         <dt>SVI surface: thread pin</dt>
         <dd>

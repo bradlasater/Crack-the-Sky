@@ -81,6 +81,14 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   roots are unaffected: an early close moves the close, not the open. Wiring
   the live path is step 4 of `docs/plans/trading-day-calendar.md`; the first
   date it actually bites is 2026-11-27.
+- `pricing/daycount.py` — **fixed in code 2026-12-10; archive rebuild owed.**
+  AM-settled roots (SPX standard monthlies, VIX, VIXW) no longer count the
+  expiry-day session, and the ACT/365 tail subtracts 6.5 hours. The landed
+  `atm_term_structure` (SPX, VIX, VIXW rows) and `vol_surface` (SPX rows)
+  still hold the old vol time. Rebuild both in full, never with `--root`
+  (each date's write replaces the whole file, so a `--root` run drops the
+  other roots), into a staging root and then swap, as in decision 5 of
+  `docs/plans/trading-day-calendar.md`.
 - `ingest/common/cli.py` — **fixed**: reserved keys (`event`, `rows`, `bytes`,
   `job`, `duration_s`) are dropped from the `**extras` merge so a successful
   job cannot crash `job_end` and get reported as `job_error`.

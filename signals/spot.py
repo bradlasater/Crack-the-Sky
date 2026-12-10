@@ -41,7 +41,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ingest.common import landing, market_gate
+from ingest.common import config, landing, market_gate
 from ingest.common.cli import run_job
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
@@ -387,7 +387,12 @@ def main(argv: list[str] | None = None) -> int:
     """CLI for the scheduled T-1 run; exits 0 on success, 1 on failure."""
     argv = list(argv) if argv is not None else sys.argv[1:]
     if not any(a == "--date" or a.startswith("--date=") for a in argv):
-        prev = market_gate.previous_trading_day(market_gate.today_et())
+        # main() runs before run_job's Settings.load(), so read DATA_ROOT the
+        # way Settings.load() does: a root set only in .env must give the
+        # holiday calendar that T-1 is found on.
+        prev = market_gate.previous_trading_day(
+            market_gate.today_et(), config.default_data_root()
+        )
         argv += ["--date", prev.isoformat()]
     return run_job(JOB, _main_fn, argv)
 

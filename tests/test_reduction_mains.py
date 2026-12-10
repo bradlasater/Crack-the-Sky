@@ -9,7 +9,8 @@ would keep a dead reduction green, so these tests call the real functions
 against a small warehouse on disk.
 
 ``main()`` is tested for the ``--date`` default too: an explicit date in
-either argparse form must win.
+either argparse form must win, and the T-1 default must use the DATA_ROOT
+that ``Settings.load()`` would use, which includes one set only in ``.env``.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from types import ModuleType
 
 import pytest
 
-from ingest.common import cli, landing
+from ingest.common import cli, landing, market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from pricing import surface, term_structure
@@ -223,3 +224,31 @@ def test_an_explicit_date_is_not_overridden(job: str, argv: list[str], monkeypat
     seen = _capture_argv(MODULES[job], monkeypatch)
     MODULES[job].main(list(argv))
     assert seen["argv"] == argv
+
+
+@pytest.mark.parametrize("job", sorted(MODULES))
+def test_the_default_date_uses_a_data_root_set_only_in_dotenv(
+    job: str, tmp_path: Path, monkeypatch
+) -> None:
+    """main() picks T-1 before run_job calls Settings.load(), so it must read
+    DATA_ROOT the way Settings.load() does, .env included. Otherwise T-1 is
+    found on some other root's holiday calendar."""
+    data = tmp_path / "data"
+    (data / "_meta").mkdir(parents=True)
+    # A closure on an ordinary Wednesday that only this root's calendar knows,
+    # so the test cannot pass by accident against any other calendar.
+    (data / "_meta" / "holidays.json").write_text(json.dumps([
+        {"date": "2026-07-15", "exchange": "NYSE", "name": "test closure",
+         "status": "closed"},
+    ]), encoding="utf-8")
+    (tmp_path / ".env").write_text(f"DATA_ROOT={data}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATA_ROOT", raising=False)
+    # Where a bare previous_trading_day(today) would look: an empty root,
+    # never the box's real one.
+    monkeypatch.setattr(market_gate, "_default_data_root",
+                        lambda: tmp_path / "not-configured")
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 7, 16))
+    seen = _capture_argv(MODULES[job], monkeypatch)
+    MODULES[job].main([])
+    assert seen["argv"] == ["--date", "2026-07-14"]

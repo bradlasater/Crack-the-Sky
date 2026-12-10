@@ -245,6 +245,34 @@ def test_the_configured_flex_host_is_trusted(monkeypatch, tmp_path) -> None:
     assert "FlexQueryResponse" in job.fetch_statement(settings, _logger())
 
 
+def test_a_configured_base_on_another_port_can_fetch_from_itself(
+    monkeypatch, tmp_path
+) -> None:
+    """With no <Url> the job falls back to the base; its port must be allowed."""
+    base = "https://flex-proxy.example.org:8443/FlexWebService"
+    called: list[str] = []
+
+    def fake_get(u, params):
+        called.append(u)
+        if u.endswith("/SendRequest"):
+            return ("<FlexStatementResponse><Status>Success</Status>"
+                    "<ReferenceCode>R1</ReferenceCode></FlexStatementResponse>")
+        return FIXTURE.read_text()
+
+    monkeypatch.setattr(job, "_get", fake_get)
+    settings = _settings(tmp_path, ibkr_flex_base=base)
+    assert "FlexQueryResponse" in job.fetch_statement(settings, _logger())
+    assert called[-1] == base + job.GET_PATH
+    # The port belongs to the configured host only, not to the known hosts.
+    monkeypatch.setattr(
+        job, "_get",
+        lambda u, p: _sent(url="https://ndcdyn.interactivebrokers.com:8443/x")
+        if u.endswith("/SendRequest") else FIXTURE.read_text(),
+    )
+    with pytest.raises(job.FlexError, match="refusing"):
+        job.fetch_statement(settings, _logger())
+
+
 def test_empty_statement_is_not_a_failure() -> None:
     """A day with no fills is normal and must not page anyone."""
     empty = ('<FlexQueryResponse><FlexStatements count="1"><FlexStatement '

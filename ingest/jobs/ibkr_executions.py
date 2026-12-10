@@ -95,7 +95,12 @@ def _check_statement_url(url: str, base: str) -> None:
     operator's choice) and the hosts IBKR serves Flex statements from.
     """
     parts = urlsplit(url)
-    trusted_hosts = KNOWN_FLEX_HOSTS | {urlsplit(base).hostname}
+    base_parts = urlsplit(base)
+    # host -> the one port allowed on it. The configured base keeps its own
+    # port, so a base on a non-default port can still fetch from itself.
+    trusted: dict[str, int] = dict.fromkeys(KNOWN_FLEX_HOSTS, 443)
+    if base_parts.hostname:
+        trusted[base_parts.hostname] = base_parts.port or 443
     try:
         port = parts.port or 443
     except ValueError:  # a port that is not a number
@@ -103,12 +108,12 @@ def _check_statement_url(url: str, base: str) -> None:
     if not (
         parts.scheme == "https"
         and parts.username is None
-        and parts.hostname in trusted_hosts
-        and port == 443
+        and parts.hostname in trusted
+        and port == trusted[parts.hostname]
     ):
         raise FlexError(
             f"refusing to send the Flex token to {_safe_url(url)}: only https "
-            f"on {sorted(h for h in trusted_hosts if h)} is allowed"
+            f"on {sorted(trusted)} is allowed"
         )
 
 

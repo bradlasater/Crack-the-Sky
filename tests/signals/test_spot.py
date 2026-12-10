@@ -259,6 +259,17 @@ def test_calibrate_without_a_calendar_uses_weekday_adjacency() -> None:
     assert report["median_abs_daily_move"] == pytest.approx(1.0)  # 09-01 -> 09-02
 
 
+def test_calibrate_skips_a_bar_row_without_a_usable_date() -> None:
+    """A row with no date says nothing about adjacency. It must not end the
+    report, as it did not before the adjacency check existed."""
+    rows = [{"date": None, "spot": 99.0, "src": SRC_BARS, "resid": 0.5},
+            {"date": "garbage", "spot": 98.0, "src": SRC_BARS, "resid": 0.5},
+            *_gappy_rows()]
+    for calendar in (None, _sept_calendar()):
+        report = calibrate(rows, calendar)
+        assert report["median_abs_daily_move"] == pytest.approx(1.0)
+
+
 def test_rewrite_calibration_reads_the_warehouse_calendar(tmp_path) -> None:
     """With the calendar on disk, the move across Labor Day is a daily move."""
     settings = Settings(massive_api_key="k", data_root=tmp_path)

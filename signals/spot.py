@@ -249,9 +249,17 @@ def _next_session(
     in: a holiday then looks like a gap, which only drops a real daily move.
     It never counts a two-session move as one, which is the error that
     matters here.
+
+    A row with no usable date proves nothing about adjacency, so its moves
+    are dropped instead of ending the whole report. A date the calendar does
+    not cover still raises, as it does in har_rv: that means a calendar job
+    has stopped, which is worth being loud about.
     """
-    a = date.fromisoformat(str(prev.get("date"))[:10])
-    b = date.fromisoformat(str(cur.get("date"))[:10])
+    try:
+        a = date.fromisoformat(str(prev.get("date"))[:10])
+        b = date.fromisoformat(str(cur.get("date"))[:10])
+    except ValueError:
+        return False
     if calendar is not None:
         return calendar.sessions_between(a, b) == 1
     nxt = a + timedelta(days=1)

@@ -107,12 +107,8 @@
         </thead>
         <tbody>
           <tr>
-            <td class="job">vol_surface archive</td>
-            <td>The SVI fit gives different parameters at a different BLAS thread count, with an equally good fit. New rows stamp the count in <code>blas_threads</code>, but older production partitions have no such column, and the code fails loudly on a missing column. The fix is the staging rebuild in decision 5 of <code>docs/plans/trading-day-calendar.md</code>, which <code>IMPROVEMENTS.md</code> still lists as not done. Until it runs, the archive can be reproduced only from the day the pin landed.</td>
-          </tr>
-          <tr>
             <td class="job">scripts/cronjob.sh</td>
-            <td>The BLAS pin of 8 threads is a fallback (<code>: "${VAR:=8}"</code>), and the units load <code>.env</code>. A thread variable added to <code>.env</code> would quietly change every scheduled fit while the source still says 8. Only <code>vol_surface</code> and <code>rv_forecast</code> record the count in <code>blas_threads</code>. <code>.env</code> sets no thread variable today.</td>
+            <td>The SVI fit lands on different parameters at a different BLAS thread count, so the pin of 8 threads is what makes <code>vol_surface</code> reproducible. But the pin is a fallback (<code>: "${VAR:=8}"</code>), and the units load <code>.env</code>. A thread variable added to <code>.env</code> would quietly change every scheduled fit while the source still says 8. Only <code>vol_surface</code> and <code>rv_forecast</code> record the count in <code>blas_threads</code>. <code>.env</code> sets no thread variable today.</td>
           </tr>
         </tbody>
       </table>
@@ -123,7 +119,10 @@
         <code>grouped_daily</code> staying green with none of its tickers,
         the <code>cronjob.sh</code> exit-99 collision, the early-close stray
         sweeps (now a separate <code>post_close</code> bucket), the
-        <code>coverage_audit</code> / <code>reconcile</code> T-1 root, the two
+        <code>coverage_audit</code> / <code>reconcile</code> T-1 root (only
+        those two jobs; <code>IMPROVEMENTS.md</code> lists the others), the
+        unpinned <code>vol_surface</code> archive (rebuilt at 8 threads on
+        2026-09-08), the two
         OPRA year decoders, and the smaller items (<code>trades_cursor.json</code>
         growth, the first-run <code>contracts_sync</code> baseline, CRR bump
         cost, the holiday cache, the macOS coreutils split). Read the file

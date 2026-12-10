@@ -43,6 +43,15 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   it at 1 thread but does at 8 and at 32, so an ambient value in the operator's
   shell beat both writers' fallback assignment (`setdefault` / `:=`) and no
   column exists to say what it was.
+  **Done 2026-09-08** (the text above was not updated at the time): the
+  decision-5 second pass rebuilt the archive at the pinned 8 threads and
+  swapped it in, so every production `vol_surface` partition carries
+  `blas_threads`. The one unpinned session, 2026-09-14 (rewritten by hand on
+  2026-09-19), was refit under the pin on 2026-09-26 with every SVI parameter
+  unchanged. The owner's record of this is in
+  `docs/plans/trading-day-calendar.md` on branch `feat/vol-features-v0`. What
+  stays open is the next entry: the pin is a fallback that `.env` can
+  override.
 - `signals/har_rv.py` + `ingest/schemas/__init__.py` — **fixed**: `rv_forecast`
   was not drift-proof. The daily row was written by hand with no BLAS pin while
   `scripts/build_rv_forecast.py` pinned 8, and the schema had no column to show
@@ -224,7 +233,8 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   **Only these two jobs were fixed.** The 2026-12-10 audit found the same bug
   in the other jobs whose `main()` adds a default T-1 date (term_structure,
   surface, spy_spot, rv_forecast, grouped_daily, underlying_bars,
-  flatfile_pull and history_audit). It affects hand runs only:
+  flatfile_pull, and history_audit's `main()`, although its audit loop does
+  pass the root). It affects hand runs only:
   the systemd units load `.env` into the environment. Being fixed on branch
   `chore/quality-pass`.
 - `ingest/jobs/history_audit.py:280` — **fixed**: the hand-rolled loop now

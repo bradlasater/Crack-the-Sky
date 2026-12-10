@@ -111,7 +111,7 @@ count is plausible, not that it is un-duplicated.
 
 Making a late dataset fail the run would have multiplied that by the whole
 restart budget: every one of the 8 retries re-writes each sibling that *did*
-land. So step 3b below is not optional.
+land. So step 2b below is not optional.
 
 ## Decision 1 (resolved as A + C) — the retry budget does not cover the failure
 

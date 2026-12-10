@@ -8,10 +8,8 @@ Status: **steps 1–3 landed and the daycount swap is done; the `blas_threads`
 recut is landed in code, and its staging rebuild + swap is the remaining owner
 operation.** Production `clean/atm_term_structure` and `clean/vol_surface`
 were swapped to the stamped hybrid archive on 2026-09-07; the pre-swap ACT/365
-trees were retained as `clean/atm_term_structure.act365` and
-`clean/vol_surface.act365` (**update 2026-09-21:** both, and
-`clean/vol_surface.pre-blas-stamp`, have since been removed; see
-`docs/plans/outstanding-corrections.md`). The *code* now also stamps `blas_threads` on every
+trees are retained as `clean/atm_term_structure.act365` and
+`clean/vol_surface.act365`. The *code* now also stamps `blas_threads` on every
 `vol_surface` row it writes (finding 7 — the fit is reproducible only while
 the pinned thread count is recorded with the row). No production partition
 carries that column yet: the schema is fail-loud on a missing column, so
@@ -20,6 +18,15 @@ until the decision-5 procedure runs a second time for the recut —
 see "Second pass" under decision 5. `atm_term_structure` needs no second pass:
 it is a scalar Brent inversion with no BLAS underneath, so there is no thread
 count to record.
+
+**Update — the status above is out of date.** The `blas_threads` recut (the
+decision-5 second pass) ran on 2026-09-08: the archive was rebuilt at the
+pinned 8 threads and swapped in, so every production `vol_surface` partition
+carries the stamp. The one unpinned session, 2026-09-14, was refit under the
+pin on 2026-09-26 with every SVI parameter unchanged. The `.act365` and
+`.pre-blas-stamp` rollback trees were deleted on 2026-09-21 (see
+`docs/plans/outstanding-corrections.md`). What remains open is step 4 (the
+live path), gated on decision 2.
 
 Three things had already cleared before this cutover: the BLAS thread pin
 (finding 7) makes the archive reproducible enough to diff a rebuild against,

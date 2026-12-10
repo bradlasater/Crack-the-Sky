@@ -120,6 +120,5 @@ job or a script, not just a module.
 (risk engine, OMS, ledger, kill switches). All are blocked on decisions
 1–3 and none is load-bearing for proving edge. Also keep one eye on
 `IMPROVEMENTS.md` — its open items (half-day `expiry_instant` pricing on the
-live path, the `vol_surface` archive that is not yet reproducible, the BLAS
-pin that `.env` can override) are worth interleaving when a build item is
-soaking.
+live path, the BLAS pin that `.env` can override) are worth interleaving when
+a build item is soaking.

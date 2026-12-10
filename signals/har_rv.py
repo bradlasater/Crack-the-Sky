@@ -73,6 +73,7 @@ the row is pinned like the scheduled one. Archive:
 
 from __future__ import annotations
 
+import argparse
 import math
 import sys
 from collections.abc import Mapping, Sequence
@@ -82,7 +83,7 @@ from typing import Any
 
 import numpy as np
 
-from ingest.common import landing, market_gate
+from ingest.common import config, landing, market_gate
 from ingest.common.cli import run_job
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
@@ -192,7 +193,10 @@ def _target(rv: np.ndarray, j: int, h: int) -> float | None:
 
 
 def _fit(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
-    """OLS coefficients and residual sd (ddof = n - p) of one HAR fit."""
+    """OLS coefficients and residual sd ``sqrt(RSS / (n - p))`` of one HAR fit.
+
+    ``n - p`` is the degrees of freedom; in numpy terms that is ``ddof = p``.
+    """
     beta, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
     resid = y - X @ beta
     dof = len(y) - X.shape[1]
@@ -328,7 +332,9 @@ def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     return path
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     rows = build_for_date(settings, d)
     if not rows:
@@ -365,7 +371,12 @@ def main(argv: list[str] | None = None) -> int:
     """
     argv = list(argv) if argv is not None else sys.argv[1:]
     if not any(a == "--date" or a.startswith("--date=") for a in argv):
-        prev = market_gate.previous_trading_day(market_gate.today_et())
+        # main() runs before run_job's Settings.load(), so read DATA_ROOT the
+        # way Settings.load() does: a root set only in .env must give the
+        # holiday calendar that T-1 is found on.
+        prev = market_gate.previous_trading_day(
+            market_gate.today_et(), config.default_data_root()
+        )
         argv += ["--date", prev.isoformat()]
     return run_job(JOB, _main_fn, argv)
 

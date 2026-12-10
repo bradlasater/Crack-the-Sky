@@ -37,7 +37,7 @@ import json
 import math
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.jobs import latest_clean_records, partition_dates, read_partition
 from pricing.bsm import resolve_q
+from pricing.calendar import CalendarSourceError, SessionCalendar, load_session_calendar
 from pricing.daycount import (
     DayCountStampError,
     discount_year_fraction,
@@ -237,15 +238,45 @@ def _lag1_autocorr(values: list[float]) -> float | None:
     return cov / math.sqrt(var_x * var_y)
 
 
-def calibrate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Overlap residual stats + whether Stage 1.1 needs a Roll-style debias."""
+def _next_session(
+    prev: Mapping[str, Any], cur: Mapping[str, Any], calendar: SessionCalendar | None
+) -> bool:
+    """True when ``cur`` is dated the session right after ``prev``.
+
+    With a calendar this is the test :func:`signals.har_rv.realized_variances`
+    uses. Without one (a fresh box or a test root), the next weekday stands
+    in: a holiday then looks like a gap, which only drops a real daily move.
+    It never counts a two-session move as one, which is the error that
+    matters here.
+    """
+    a = date.fromisoformat(str(prev.get("date"))[:10])
+    b = date.fromisoformat(str(cur.get("date"))[:10])
+    if calendar is not None:
+        return calendar.sessions_between(a, b) == 1
+    nxt = a + timedelta(days=1)
+    while not market_gate.is_weekday(nxt):
+        nxt += timedelta(days=1)
+    return nxt == b
+
+
+def calibrate(
+    rows: Sequence[Mapping[str, Any]], calendar: SessionCalendar | None = None
+) -> dict[str, Any]:
+    """Overlap residual stats + whether Stage 1.1 needs a Roll-style debias.
+
+    ``calendar`` decides which rows are adjacent sessions; see
+    :func:`_next_session` for what happens without one.
+    """
     ordered = sorted(rows, key=lambda r: str(r.get("date") or ""))
     overlap = [r for r in ordered if r.get("resid") is not None]
     abs_err = [abs(float(r["resid"])) for r in overlap]
     signed = [float(r["resid"]) for r in overlap]
-    # Only consecutive *calendar-adjacent bar rows* count as a daily move.
-    # Dropping parity fills first would treat two bars with a hole between
-    # them as a one-day change and inflate median_abs_daily_move.
+    # Only two bar rows on adjacent sessions make a daily move. Two bars with
+    # a parity fill or a missing session between them are a multi-day move,
+    # and counting it as daily inflates median_abs_daily_move, which makes
+    # the Roll-debias decision lean toward "no". Moves across a gap are
+    # dropped, not scaled by sqrt(gap): that would assume a random walk the
+    # calibration is meant to measure, not take for granted.
     moves: list[float] = []
     for i in range(1, len(ordered)):
         prev, cur = ordered[i - 1], ordered[i]
@@ -254,6 +285,7 @@ def calibrate(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             and cur.get("src") == SRC_BARS
             and prev.get("spot") is not None
             and cur.get("spot") is not None
+            and _next_session(prev, cur, calendar)
         ):
             moves.append(abs(float(cur["spot"]) - float(prev["spot"])))
     median_err = _median(abs_err)
@@ -301,11 +333,20 @@ def write_calibration(
 
 
 def rewrite_calibration(settings: Settings) -> dict[str, Any]:
-    """Re-read every landed ``spy_spot`` partition and rewrite the report."""
+    """Re-read every landed ``spy_spot`` partition and rewrite the report.
+
+    The session calendar is loaded the way ``har_rv.read_series`` loads it:
+    no calendar files at all means no calendar, but a calendar that cannot
+    answer for a date in the series raises rather than guessing.
+    """
+    try:
+        calendar: SessionCalendar | None = load_session_calendar(settings.data_root)
+    except CalendarSourceError:
+        calendar = None
     rows: list[dict[str, Any]] = []
     for d in partition_dates(settings, DATASET):
         rows.extend(read_partition(settings, DATASET, d))
-    report = calibrate(rows)
+    report = calibrate(rows, calendar)
     write_calibration(settings, report)
     return report
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import date
 
@@ -10,6 +11,7 @@ import pytest
 from ingest.common import landing
 from ingest.common.config import Settings
 from ingest.schemas import SCHEMAS
+from pricing.calendar import SessionCalendar
 from signals.spot import (
     ROLL_DEBIAS_FRAC,
     SRC_BARS,
@@ -217,6 +219,65 @@ def test_calibrate_ignores_moves_across_parity_gaps() -> None:
     report = calibrate(rows)
     assert report["n_bars"] == 2
     assert report["median_abs_daily_move"] is None
+
+
+# Tue 09-01 .. Thu 09-10, 2026. 09-03 and 09-09 are sessions with no
+# spy_spot row; Mon 09-07 is Labor Day. The two moves across a missing
+# session are 9 dollars each, the true daily moves 1 dollar.
+_GAPPY = [("2026-09-01", 100.0), ("2026-09-02", 101.0), ("2026-09-04", 110.0),
+          ("2026-09-08", 111.0), ("2026-09-10", 120.0)]
+
+
+def _gappy_rows() -> list[dict]:
+    return [{"date": d, "spot": s, "src": SRC_BARS, "resid": 0.5} for d, s in _GAPPY]
+
+
+def _sept_calendar() -> SessionCalendar:
+    attested = {date(2026, 9, day): True for day in (1, 2, 3, 4, 8, 9, 10)}
+    attested[date(2026, 9, 7)] = False
+    return SessionCalendar(sessions=attested, holidays=frozenset(),
+                           early_closes=frozenset(), forward_from=date(2026, 9, 11),
+                           forward_through=date(2026, 12, 31))
+
+
+def test_calibrate_drops_moves_across_a_missing_session() -> None:
+    """A move across a session with no row is a two-session move. Counting it
+    as a daily move inflates the median move, which shrinks error_vs_move
+    and pushes the Roll-debias decision toward "no"."""
+    report = calibrate(_gappy_rows(), _sept_calendar())
+    # 09-01 -> 09-02 and 09-04 -> 09-08 (across the holiday) only.
+    assert report["median_abs_daily_move"] == pytest.approx(1.0)
+    assert report["error_vs_move"] == pytest.approx(0.5)
+    assert report["roll_debias_required"] is True
+
+
+def test_calibrate_without_a_calendar_uses_weekday_adjacency() -> None:
+    """No calendar (a fresh box): the next weekday stands in for the next
+    session. The holiday then looks like a gap too, which only drops a real
+    move; a two-session move is still never counted as one."""
+    report = calibrate(_gappy_rows())
+    assert report["median_abs_daily_move"] == pytest.approx(1.0)  # 09-01 -> 09-02
+
+
+def test_rewrite_calibration_reads_the_warehouse_calendar(tmp_path) -> None:
+    """With the calendar on disk, the move across Labor Day is a daily move."""
+    settings = Settings(massive_api_key="k", data_root=tmp_path)
+    meta = tmp_path / "_meta"
+    meta.mkdir()
+    (meta / "trading_days.json").write_text(json.dumps(
+        {d.isoformat(): v for d, v in _sept_calendar().sessions.items()}),
+        encoding="utf-8")
+    (meta / "holidays.json").write_text(json.dumps([
+        {"date": "2026-11-26", "exchange": "NYSE", "name": "Thanksgiving",
+         "status": "closed"}]), encoding="utf-8")
+    (tmp_path / "raw" / "holidays" / "dt=2026-09-11").mkdir(parents=True)
+    # Only the holiday-spanning pair: a daily move with the calendar, a gap
+    # under the weekday stand-in.
+    for d, s in _GAPPY[2:4]:
+        write_row(settings, date.fromisoformat(d),
+                  {"date": d, "spot": s, "src": SRC_BARS, "resid": 0.5})
+    report = rewrite_calibration(settings)
+    assert report["median_abs_daily_move"] == pytest.approx(1.0)
 
 
 def test_calibrate_empty() -> None:

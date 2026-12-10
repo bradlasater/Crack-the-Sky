@@ -35,7 +35,8 @@ On the unattended run (no explicit ``--date``) the job first sweeps the last
 missing, so a day left partial by a late publish heals the next morning
 instead of waiting for a human. ``--no-backfill`` skips it. If one pull in
 that sweep raises (a corrupt object, say), the sweep logs it and goes on, the
-T-1 pull still runs, and then the run fails with ``FlatfilePullError``.
+T-1 pull still runs, and then the run fails: with ``FlatfilePullError``, or
+with the error itself when it is an S3 blip that run_job retries.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 
 from ingest import schemas
 from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
+from ingest.common.cli import _is_retryable, run_job
 from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.s3 import s3_client
@@ -85,6 +86,9 @@ CHUNK = 1024 * 1024
 # about. Ten covers a two-week vendor hiccup without turning a cold archive
 # into a re-pull of everything.
 BACKFILL_LOOKBACK = 10
+
+# How many backfill errors the FlatfilePullError message names.
+MAX_ERRORS_SHOWN = 5
 
 # Why a dataset produced no manifest entry. Only LATE is worth failing the run
 # over: the vendor has not published yet but will, so a retry can still win.
@@ -718,7 +722,7 @@ def incomplete_recent_days(
 
 def _backfill(s3: Any, settings: Settings, before: date,
               logger: JsonlLogger, args: Any,
-              errors: list[str] | None = None) -> dict[str, int]:
+              errors: list[tuple[str, Exception]] | None = None) -> dict[str, int]:
     """Re-pull datasets missing from recent session days; returns counters.
 
     This is the fix for the class of bug rather than the instance. On
@@ -735,11 +739,11 @@ def _backfill(s3: Any, settings: Settings, before: date,
 
     An exception from one (day, dataset) is not a miss, though: it is a bad
     object or a bug, and the vendor will not fix it by publishing. It is
-    counted in ``backfill_failed`` and its text is appended to ``errors``,
-    and the sweep goes on. ``_main`` then fails the run after the T-1 pull,
-    so the T-1 data still lands and the error is still loud. Broken S3 keys
-    still exit 3 at once: ``_creds_fail`` raises SystemExit, which is not
-    caught here.
+    counted in ``backfill_failed``, appended to ``errors`` as ``(where,
+    exception)``, and the sweep goes on. ``_main`` then fails the run after
+    the T-1 pull, so the T-1 data still lands and the error is still loud.
+    Broken S3 keys still exit 3 at once: ``_creds_fail`` raises SystemExit,
+    which is not caught here.
 
     Always logs ``flatfile_backfill_swept`` and always returns counters, even
     when it finds nothing. A silent no-op is the expected result on a healthy
@@ -768,7 +772,7 @@ def _backfill(s3: Any, settings: Settings, before: date,
                 logger.log("flatfile_backfill_failed", dataset=dataset,
                            date=day.isoformat(), reason="error", error=error)
                 if errors is not None:
-                    errors.append(f"{day.isoformat()} {dataset}: {error}")
+                    errors.append((f"{day.isoformat()} {dataset}", exc))
                 continue
             if result.entry is not None:
                 filled += 1
@@ -787,7 +791,7 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
 
     # Heal recent partial days before pulling today's. Ordered this way so a
     # backfill still happens on a day the target itself fails.
-    backfill_errors: list[str] = []
+    backfill_errors: list[tuple[str, Exception]] = []
     swept = (_backfill(s3, settings, d, logger, args, backfill_errors)
              if getattr(args, "backfill", False) and not args.dry_run else {})
 
@@ -807,6 +811,13 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
         # job_error instead of job_end on an exception, and this incident was
         # read off exactly these fields four days after the fact.
         logger.log("flatfile_summary", date=d.isoformat(), **summary)
+        transient = [exc for _, exc in backfill_errors if _is_retryable(exc)]
+        if transient and not late:
+            # Before the sweep caught errors, an S3 blip here reached run_job,
+            # which retries the whole run after a short wait. Keep that: T-1
+            # was pulled already, so the retry only repeats the sweep. Not when
+            # T-1 is late, which systemd's restart handles, not a 30s wait.
+            raise transient[0]
         problems = []
         if late:
             problems.append(
@@ -814,9 +825,15 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
                 f"{RETRY_UNTIL_ET:%H:%M} ET: {', '.join(late)}"
             )
         if backfill_errors:
+            # Only the first few: this text becomes the /fail ping body, which
+            # has a size limit. Each error is in its flatfile_backfill_failed
+            # log event as well.
+            shown = "; ".join(f"{where}: {type(exc).__name__}: {exc}"
+                              for where, exc in backfill_errors[:MAX_ERRORS_SHOWN])
+            more = len(backfill_errors) - MAX_ERRORS_SHOWN
             problems.append(
-                f"{len(backfill_errors)} backfill pull(s) raised: "
-                + "; ".join(backfill_errors)
+                f"{len(backfill_errors)} backfill pull(s) raised: {shown}"
+                + (f" (+{more} more)" if more > 0 else "")
             )
         raise FlatfilePullError("; ".join(problems))
     return summary

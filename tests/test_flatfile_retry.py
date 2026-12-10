@@ -413,11 +413,12 @@ def test_one_bad_object_does_not_stop_the_sweep(tmp_path: Path, clock) -> None:
     s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
                     present={("minute_aggs_v1", day), ("day_aggs_v1", day)})
     log = _RecordingLog()
-    errors: list[str] = []
+    errors: list[tuple[str, Exception]] = []
     out = fp._backfill(s3, _settings(tmp_path), TARGET, log, _args(), errors)
     assert out == {"backfilled": 1, "backfill_failed": 1}
     assert ("day_aggs_v1", day) in s3.gets
-    assert len(errors) == 1 and "minute_aggs_v1" in errors[0] and day in errors[0]
+    assert [where for where, _ in errors] == [f"{day} minute_aggs_v1"]
+    assert isinstance(errors[0][1], gzip.BadGzipFile)
     failed = [kw for event, kw in log.events if event == "flatfile_backfill_failed"]
     assert failed == [{"dataset": "minute_aggs_v1", "date": day, "reason": "error",
                        "error": failed[0]["error"]}]
@@ -460,6 +461,54 @@ def test_a_bad_backfill_object_and_a_late_t1_are_both_named(
     msg = str(exc.value)
     assert "still unpublished" in msg and "day_aggs_v1" in msg
     assert "backfill" in msg and day in msg
+
+
+def test_a_transient_backfill_error_keeps_run_jobs_retry(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    """An S3 blip in the sweep still reaches run_job, which retries the run.
+
+    It is raised as itself, after T-1 has landed, so cli._is_retryable sees
+    a 503 and backs off rather than paging on the first try.
+    """
+    from ingest.common import cli
+
+    class _Blip(FakeS3):
+        def head_object(self, Bucket: str, Key: str):  # noqa: N803 - boto3 kwarg
+            if self._parse(Key) == ("minute_aggs_v1", LATE_DAY.isoformat()):
+                raise ClientError(
+                    {"Error": {"Code": "SlowDown"},
+                     "ResponseMetadata": {"HTTPStatusCode": 503}}, "HeadObject")
+            return super().head_object(Bucket, Key)
+
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    s3 = _Blip(present={("day_aggs_v1", LATE_DAY.isoformat()),
+                        *((ds, TARGET.isoformat()) for ds in fp.DATASETS)})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(ClientError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    assert cli._is_retryable(exc.value)
+    for ds in fp.DATASETS:
+        assert TARGET.isoformat() in fp.manifest_dates(tmp_path, ds)
+
+
+def test_the_error_message_names_only_the_first_few(tmp_path: Path, clock,
+                                                    monkeypatch) -> None:
+    """The message becomes the /fail ping body, which has a size limit."""
+    days = [date(2026, 9, d) for d in (1, 2, 3, 4, 8, 9, 10)]
+    _write_manifest(tmp_path, [("trades_v1", day.isoformat()) for day in days])
+    s3 = _CorruptS3(corrupt={("day_aggs_v1", day.isoformat()) for day in days},
+                    present={("day_aggs_v1", day.isoformat()) for day in days}
+                    | {(ds, TARGET.isoformat()) for ds in fp.DATASETS})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    msg = str(exc.value)
+    # Each day misses two datasets: day_aggs_v1 is corrupt (an error) and
+    # minute_aggs_v1 is a 404 (a miss, which is not in the message).
+    assert msg.startswith("7 backfill pull(s) raised: ")
+    assert msg.count("BadGzipFile") == fp.MAX_ERRORS_SHOWN
+    assert msg.endswith(f"(+{7 - fp.MAX_ERRORS_SHOWN} more)")
 
 
 def test_a_disabled_sweep_is_not_a_zero(tmp_path: Path, clock, monkeypatch) -> None:

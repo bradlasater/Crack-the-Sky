@@ -7,6 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pyarrow.parquet as pq
 import pytest
 
 from ingest.common import landing
@@ -939,3 +940,86 @@ def test_below_intrinsic_rejects_are_counted_inside_uninvertible(tmp_path: Path)
     assert counts.n_uninvertible == 1
     assert counts.n_below_intrinsic == 1
     assert counts.n_stale == 0
+
+
+# ---------------------------------------------------------------------------
+# CLI with no --asof-ns: one as-of instant for the whole chain (B13)
+# ---------------------------------------------------------------------------
+
+
+def _cli_no_asof(tmp_path: Path, out: Path) -> int:
+    return main(
+        [
+            "--date", DT.isoformat(),
+            "--r", str(R),
+            "--roots", "SPXW",
+            "--data-root", str(tmp_path),
+            "--output", str(out),
+        ]
+    )
+
+
+def test_cli_without_asof_prices_at_the_latest_file_stamp(tmp_path: Path) -> None:
+    """With no --asof-ns, T and trade age are measured from one instant.
+
+    The quote's own stamp falls back to the trade time when there is no
+    underlying stamp (SPX has none on this tier), so pricing each row at its
+    own asof measured T from the trade and made every trade 0 minutes old.
+    The CLI now uses the newest snapshot/forwards file stamp it reads.
+    """
+    traded_ns = ASOF_NS - 30 * 60_000_000_000  # 30 min before the sweep
+    rec = _spxw_snap(_spxw_last(asof_ns=ASOF_NS))
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = traded_ns
+    _write(
+        tmp_path,
+        snap=[rec],
+        fwd=[forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    row = pq.read_table(out).to_pylist()[0]
+    assert row["asof_ns"] == ASOF_NS
+    assert row["T"] == pytest.approx(year_fraction(parse_opra(SPXW), ASOF_NS), rel=1e-12)
+    assert row["own_iv"] == pytest.approx(SIGMA, rel=1e-6)
+
+
+def test_cli_without_asof_ages_trades_against_the_file_stamp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A trade 3 h older than the sweep is stale, even with no --asof-ns."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 3 * HOUR_NS
+    _write(
+        tmp_path,
+        snap=[rec],
+        fwd=[forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    assert _cli_no_asof(tmp_path, tmp_path / "greeks.parquet") == 1
+    assert "stale=1" in capsys.readouterr().err
+
+
+def test_cli_default_asof_covers_a_forwards_file_written_after_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    """The sweep writes forwards a few ms after the snapshot file. The
+    default as-of is the newest stamp across both, so the newest forwards
+    file is still read, exactly as before."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 60_000_000_000
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-SPX-{ASOF_MS}.parquet"),
+        "option_snapshots",
+        [rec],
+    )
+    write_records(
+        partition_path(tmp_path, "forwards", DT, f"snapshot_sweep-SPX-{ASOF_MS + 7}.parquet"),
+        "forwards",
+        [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    row = pq.read_table(out).to_pylist()[0]
+    assert row["asof_ns"] == (ASOF_MS + 7) * 1_000_000

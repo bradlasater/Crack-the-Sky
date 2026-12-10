@@ -106,7 +106,7 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from marketdata.catalog import CatalogError, SchemaError, read_asof
+from marketdata.catalog import CatalogError, SchemaError, files_by_underlying, read_asof
 from marketdata.opra import ALLOWED_ROOTS, settlement_time_et
 from marketdata.types import (
     Contract,
@@ -620,6 +620,11 @@ def greeks_asof(
     Expired (T≤0) rows and rows with no last/close are omitted; an empty
     result is an error. Pass ``counts`` to recover those skip tallies.
 
+    With ``asof_ns=None`` the newest file per underlying is read and each row
+    is priced at its quote's own stamp, which can be the trade time (see
+    :func:`latest_stamp_ns`). Pass one explicit instant when T and the trade
+    age matter; the CLI does.
+
     Each row's sigma is inverted with the engine that row is priced with, so
     an American row round-trips through the tree rather than through closed
     form; ``iv_engine`` records which. ``european_iv=True`` forces the
@@ -866,6 +871,33 @@ def greeks_asof(
     return pa.Table.from_pylist(rows, schema=CHAIN_SCHEMA)
 
 
+def latest_stamp_ns(
+    dt: date, data_root: str | os.PathLike[str] | None = None
+) -> int:
+    """Newest file stamp (ns epoch) among the snapshot and forwards files.
+
+    The CLI's default as-of. :func:`greeks_asof` with ``asof_ns=None`` prices
+    each row at the quote's own stamp, and that stamp falls back to the
+    trade time when the snapshot has no underlying stamp (all of SPX on this
+    tier, see :func:`marketdata.types.quotes_from_snapshot_rows`). T is then
+    measured from the trade, and every trade looks 0 minutes old, so the
+    stale-trade filter never fires. One instant for the whole chain fixes
+    both. The newest stamp across both datasets is used because the sweep
+    writes the forwards file a few ms after the snapshot file, and every
+    file at or before it is exactly the set ``asof_ns=None`` would read.
+    """
+    newest: int | None = None
+    for dataset in ("option_snapshots", "forwards"):
+        by_underlying, _unstamped = files_by_underlying(dataset, dt, data_root)
+        for path in by_underlying.values():
+            # files_by_underlying only returns stamped names, so this parses.
+            ms = int(path.stem.rsplit("-", 1)[1])
+            newest = ms if newest is None else max(newest, ms)
+    if newest is None:
+        raise CatalogError(f"no stamped snapshot or forwards file for {dt}")
+    return newest * 1_000_000
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI: compute own IV and Greeks as-of a calendar date. Exit 1 on failure."""
     parser = argparse.ArgumentParser(
@@ -882,7 +914,10 @@ def main(argv: list[str] | None = None) -> int:
         "--asof-ns",
         type=int,
         default=None,
-        help="as-of instant (ns epoch); default = latest file per underlying",
+        help=(
+            "as-of instant (ns epoch); default = the newest snapshot or "
+            "forwards file stamp for --date, used for every row"
+        ),
     )
     parser.add_argument(
         "--r",
@@ -966,9 +1001,12 @@ def main(argv: list[str] | None = None) -> int:
         else int(args.max_trade_age_min * 60 * 1e9)
     )
     try:
+        asof_ns = (
+            args.asof_ns if args.asof_ns is not None else latest_stamp_ns(dt, args.data_root)
+        )
         table = greeks_asof(
             dt,
-            asof_ns=args.asof_ns,
+            asof_ns=asof_ns,
             r=args.r,
             data_root=args.data_root,
             roots=roots,
@@ -991,7 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         iv_engines[str(name)] = iv_engines.get(str(name), 0) + 1
     print(
         f"PASS  rows={table.num_rows}  engines={engines}  iv_engines={iv_engines}  "
-        f"date={dt.isoformat()}  asof_ns={args.asof_ns}",
+        f"date={dt.isoformat()}  asof_ns={asof_ns}",
         file=sys.stderr,
     )
     if args.output:

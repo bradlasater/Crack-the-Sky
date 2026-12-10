@@ -108,8 +108,9 @@
       <p>The timers are the only schedule. A crontab installed from the repo ran the same
       jobs before them and stayed installed alongside them through the cutover, so that a
       timer problem could not stop collection; it was removed on 2026-09-10 after the bake.
-      Both paths went through <code>scripts/cronjob.sh</code> and shared
-      <code>/tmp/massive-&lt;job&gt;.lock</code>, so each scheduled minute one path ran and the
+      Both paths went through <code>scripts/cronjob.sh</code> and shared one lock file per
+      job (then <code>/tmp/massive-&lt;job&gt;.lock</code>; see
+      <a href="box-operations.html#box-timers">job locks</a> for where it lives now), so each scheduled minute one path ran and the
       other logged <code>job_skipped</code> and exited 0 — visible in
       <code>/data/massive/logs/cron.log</code> as exactly one skip per scheduled fire per job
       (423 for <code>snapshot_sweep</code> on each of 2026-09-08 and 2026-09-09), which is what
@@ -134,6 +135,7 @@
       <code>massive-snapshot-sweep-eod</code> runs <code>snapshot_sweep --eod</code>.</p>
       <ul>
         <li><code>Type=oneshot</code> services through <code>scripts/cronjob.sh</code>; logs still append to <code>/data/massive/logs/cron.log</code>, and journald keeps unit start/stop/exit status — <code>journalctl --user -u massive-coverage-audit</code>.</li>
+        <li>Job locks: <code>cronjob.sh</code> takes a non-blocking lock per job, <code>massive-&lt;job&gt;.lock</code>, in a directory only this user can use (mode 700). The directory is <code>$XDG_RUNTIME_DIR/locks</code> when that variable is set and names a directory this user owns, which is true for the systemd user units and a login shell. Otherwise it is <code>~/.cache/crack-the-sky/locks</code>. The locks used to be in <code>/tmp</code>, where another local user could create the file first and make every run skip. Run a job by hand from a login shell, so it takes the same lock as the timer. A shell without its own <code>XDG_RUNTIME_DIR</code> (a plain <code>su</code>, for example) uses the cache path and does not share the lock.</li>
         <li><code>AccuracySec=1s</code> + <code>Persistent=false</code> + <code>RandomizedDelaySec=0</code> on every timer. The 1s accuracy was load-bearing for the crontab overlap (systemd's default is 1&nbsp;min — a timer firing up to 60s late would have double-captured <code>snapshot_sweep</code>) and stays load-bearing without it: a sweep is stamped with the minute it claims to sample, so a minute of slack lets a fire slide into the next minute's slot, which <code>coverage_audit</code> reads as a gap plus a stray. No persistence because a missed sweep is worthless an hour later and catch-up would stampede the day's backlog after a reboot.</li>
         <li><code>Restart=on-failure</code> with <code>StartLimitBurst=3</code> / <code>StartLimitIntervalSec=1800</code> only on low-frequency jobs — cross-run retry, the thing cron never had. Those are the defaults; <code>flatfile_pull</code> carries 8 starts 1800s apart (through ~15:30 ET), and <code>term_structure</code>, <code>surface</code> and <code>coverage_audit</code>, which read what it lands, carry 9 so their last retry always follows its last (see the <code>$comment</code> in <code>deploy/schedule.json</code>). The 1/min and 5/min jobs get no retry: the next tick is closer than any sane delay.</li>
         <li><code>OnFailure=massive-alert@&lt;check-slug&gt;.service</code> pings the check's <code>/fail</code> for deaths the job cannot report itself (OOM kill, unit start failure, exhausted restarts). Ordinary non-zero exits already ping <code>/fail</code> from the job.</li>
@@ -161,7 +163,20 @@ loginctl enable-linger brad-lasater          # survives logout/reboot</code></pr
       the runner:</p>
       <ul>
         <li><code>box.yml</code> has no <code>pull_request</code> trigger, so a fork PR does not
-        start a <code>box.yml</code> run. Own branches still build on <code>push</code>.</li>
+        start a <code>box.yml</code> run. Own branches still build on <code>push</code>.
+        This alone is not enough: a fork PR runs the fork's own workflow files, so the fork
+        can add a job for this runner.</li>
+        <li>A job-started hook, <code>deploy/runner/job-started.sh</code>, runs before every
+        job on the runner. It allows a job only for a <code>push</code>, <code>schedule</code>
+        or <code>workflow_dispatch</code> event in this repository, and fails every other job
+        (<code>pull_request</code>, for example) before any step runs. It is installed once on
+        the box, outside the repo checkout; see
+        <a href="../deploy/runner/README.md"><code>deploy/runner/README.md</code></a>.</li>
+        <li>The owner must also set the GitHub repo setting Settings → Actions → General →
+        “Fork pull request workflows from outside collaborators” →
+        <strong>“Require approval for all outside collaborators”</strong>. Then no workflow
+        from a fork PR starts until the owner approves it. Only the owner can change this
+        setting, and the hook does not replace it.</li>
         <li>The <code>live</code> job keeps a same-repo <code>if:</code> guard, so adding the
         <code>pull_request</code> trigger back later cannot quietly reopen the hole.</li>
         <li><code>push</code> needs write access to the repo, and the owner's GitHub account uses 2FA.</li>

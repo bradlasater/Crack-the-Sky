@@ -286,13 +286,13 @@ def _flatfile_covered(settings: Settings, day: date, completed: set[str]) -> boo
 
     Both halves are required, and neither is sufficient.
 
-    ``landing.write_clean`` writes straight to the final ``.parquet`` path --
-    no temp-then-rename -- and ``flatfile_pull`` appends its manifest entry
-    only afterwards. The two jobs also overlap: flatfile_pull runs at 11:05
-    and this one runs every five minutes straight through it. So a bare glob
-    can match a half-written or failed-mid-write file, and dropping REST rows
-    on the strength of that -- then persisting cursors past them -- would
-    leave no usable copy of those trades anywhere.
+    ``landing.write_clean`` publishes the ``.parquet`` file under its final
+    name only when it is complete, but ``flatfile_pull`` adds its manifest
+    entry later, and can still fail between the two steps. The two jobs also
+    overlap: flatfile_pull runs at 11:05 and this one runs every five minutes
+    straight through it. So a file on disk does not yet prove the pull
+    finished, and dropping REST rows on the strength of it -- then saving
+    cursors past them -- could leave no usable copy of those trades anywhere.
 
     The manifest entry is the completion record, so require it too. Requiring
     only the manifest would be wrong in the other direction: an entry with the

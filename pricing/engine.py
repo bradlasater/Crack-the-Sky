@@ -282,6 +282,13 @@ def _bump_greeks(
     # instead of the greek. The step is always taken from the base S (or K),
     # so speed's shifted gammas share it. The cap keeps S - 3h (the lowest point
     # speed reaches) positive on very coarse trees.
+    #
+    # Limit: on a coarse tree (the chain's 51 steps) zomma and color for a
+    # contract far from the money can still be several times off, because
+    # only a few terminal nodes lie past the strike. Using the base step for
+    # the bumped trees does not help there and makes vanna and charm much
+    # worse near the money (measured against BSM on q=0 calls), so the
+    # per-tree step stays. Read those two greeks with care below ~200 steps.
     def h_grid(level: float, sig: float, T_: float) -> float:
         return max(level * min(2.0 * sig * math.sqrt(T_ / n_steps), 0.25), 1e-6)
 
@@ -344,6 +351,10 @@ def _bump_greeks(
     gamma = gamma_at()
 
     hK = h_grid(K, sigma, T)
+    # dual_gamma uses the plain 3-point stencil (gamma uses 5 points), so on
+    # a 51-step tree it reads about 1.5-3% low. It is only used when
+    # conventions.gamma_kind is "dual" (not the default), and a wider stencil
+    # would cost two more trees per contract.
     kp, km = v(K_=K + hK), v(K_=K - hK)
     dual_delta = (kp - km) / (2.0 * hK)
     dual_gamma = (kp - 2.0 * px + km) / (hK**2)

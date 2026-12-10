@@ -24,7 +24,7 @@ def _settings(tmp_path: Path, **kw) -> Settings:
     return dataclasses.replace(
         Settings(massive_api_key="k", data_root=tmp_path, log_root=tmp_path / "logs",
                  ibkr_flex_token="TOKEN", ibkr_flex_query_id="123456",
-                 ibkr_account_id="U27766163"),
+                 ibkr_account_id="U00000001"),
         **kw,
     )
 
@@ -98,7 +98,7 @@ def test_reconstructed_tickers_pass_the_repo_root_filter() -> None:
 
 def test_parses_trades_and_filters_by_account() -> None:
     xml_text = FIXTURE.read_text()
-    rows = job.parse_trades(xml_text, "U27766163")
+    rows = job.parse_trades(xml_text, "U00000001")
     assert len(rows) == 2, "the U99999999 row belongs to another account"
     assert {r["trade_id"] for r in rows} == {"7712345", "7712346"}
 
@@ -108,7 +108,7 @@ def test_parses_all_accounts_when_unfiltered() -> None:
 
 
 def test_fields_are_mapped_and_typed() -> None:
-    rows = {r["trade_id"]: r for r in job.parse_trades(FIXTURE.read_text(), "U27766163")}
+    rows = {r["trade_id"]: r for r in job.parse_trades(FIXTURE.read_text(), "U00000001")}
     buy = rows["7712345"]
     assert buy["opra_ticker"] == "O:SPXW260918P07600000"
     assert buy["quantity"] == 2.0
@@ -180,9 +180,9 @@ def test_gives_up_rather_than_polling_forever(monkeypatch, tmp_path) -> None:
 def test_empty_statement_is_not_a_failure() -> None:
     """A day with no fills is normal and must not page anyone."""
     empty = ('<FlexQueryResponse><FlexStatements count="1"><FlexStatement '
-             'accountId="U27766163"><Trades/></FlexStatement></FlexStatements>'
+             'accountId="U00000001"><Trades/></FlexStatement></FlexStatements>'
              '</FlexQueryResponse>')
-    assert job.parse_trades(empty, "U27766163") == []
+    assert job.parse_trades(empty, "U00000001") == []
 
 
 # ---------------------------------------------------------------------------
@@ -237,13 +237,13 @@ def test_network_errors_never_carry_the_token(monkeypatch, tmp_path) -> None:
 def test_row_without_account_id_is_excluded_when_filtering() -> None:
     """Absent accountId must not bypass the filter it is supposed to satisfy."""
     xml_text = (
-        '<FlexQueryResponse><FlexStatements><FlexStatement accountId="U27766163">'
+        '<FlexQueryResponse><FlexStatements><FlexStatement accountId="U00000001">'
         '<Trades>'
         '<Trade tradeID="1" symbol="X" assetCategory="STK" quantity="1"/>'
-        '<Trade accountId="U27766163" tradeID="2" symbol="Y" assetCategory="STK" quantity="1"/>'
+        '<Trade accountId="U00000001" tradeID="2" symbol="Y" assetCategory="STK" quantity="1"/>'
         '</Trades></FlexStatement></FlexStatements></FlexQueryResponse>'
     )
-    kept = job.parse_trades(xml_text, "U27766163")
+    kept = job.parse_trades(xml_text, "U00000001")
     assert [r["trade_id"] for r in kept] == ["2"]
     # Unfiltered still sees both.
     assert len(job.parse_trades(xml_text)) == 2
@@ -314,7 +314,7 @@ def test_non_dry_run_lands_raw_xml_verbatim_and_clean_parquet(monkeypatch, tmp_p
 def test_a_day_with_no_fills_writes_nothing_and_succeeds(monkeypatch, tmp_path) -> None:
     import argparse
 
-    empty = ('<FlexQueryResponse><FlexStatements><FlexStatement accountId="U27766163" '
+    empty = ('<FlexQueryResponse><FlexStatements><FlexStatement accountId="U00000001" '
              'fromDate="20260828" toDate="20260828"><Trades/></FlexStatement>'
              '</FlexStatements></FlexQueryResponse>')
     monkeypatch.setattr(job, "fetch_statement", lambda s, log: empty)
@@ -360,7 +360,7 @@ def test_option_rows_that_never_resolve_are_a_misconfigured_query() -> None:
 
 
 def test_the_guard_accepts_a_well_formed_statement() -> None:
-    job.check_parsed(job.parse_trades(FIXTURE.read_text(), "U27766163"))
+    job.check_parsed(job.parse_trades(FIXTURE.read_text(), "U00000001"))
 
 
 def test_an_empty_statement_passes_the_guard() -> None:

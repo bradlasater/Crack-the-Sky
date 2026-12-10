@@ -107,7 +107,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from marketdata.catalog import CatalogError, SchemaError, files_by_underlying, read_asof
-from marketdata.opra import ALLOWED_ROOTS, settlement_time_et
+from marketdata.opra import ALLOWED_ROOTS, root_underlying, settlement_time_et
 from marketdata.types import (
     Contract,
     Forward,
@@ -874,7 +874,9 @@ def greeks_asof(
 
 
 def latest_stamp_ns(
-    dt: date, data_root: str | os.PathLike[str] | None = None
+    dt: date,
+    data_root: str | os.PathLike[str] | None = None,
+    roots: tuple[str, ...] | None = None,
 ) -> int:
     """Newest file stamp (ns epoch) among the snapshot and forwards files.
 
@@ -887,16 +889,30 @@ def latest_stamp_ns(
     both. The newest stamp across both datasets is used because the sweep
     writes the forwards file a few ms after the snapshot file, and every
     file at or before it is exactly the set ``asof_ns=None`` would read.
+
+    ``roots`` keeps only files of the underlyings those roots trade on, so
+    ``--roots SPY`` is not aged against an SPX sweep that landed later. A
+    file name with no underlying label is always kept, because it may hold
+    any root. The sweep writes labels like ``I:SPX``; the ``I:`` index
+    prefix is dropped before matching.
     """
+    wanted = None if roots is None else {root_underlying(root) for root in roots}
     newest: int | None = None
     for dataset in ("option_snapshots", "forwards"):
         by_underlying, _unstamped = files_by_underlying(dataset, dt, data_root)
-        for path in by_underlying.values():
+        for label, path in by_underlying.items():
+            if (
+                wanted is not None
+                and label is not None
+                and label.removeprefix("I:") not in wanted
+            ):
+                continue
             # files_by_underlying only returns stamped names, so this parses.
             ms = int(path.stem.rsplit("-", 1)[1])
             newest = ms if newest is None else max(newest, ms)
     if newest is None:
-        raise CatalogError(f"no stamped snapshot or forwards file for {dt}")
+        scope = "" if roots is None else f" (roots {','.join(roots)})"
+        raise CatalogError(f"no stamped snapshot or forwards file for {dt}{scope}")
     return newest * 1_000_000
 
 
@@ -1004,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         asof_ns = (
-            args.asof_ns if args.asof_ns is not None else latest_stamp_ns(dt, args.data_root)
+            args.asof_ns if args.asof_ns is not None else latest_stamp_ns(dt, args.data_root, roots)
         )
         table = greeks_asof(
             dt,

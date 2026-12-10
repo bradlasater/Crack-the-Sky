@@ -13,7 +13,7 @@ import pytest
 
 from ingest.common import landing
 from ingest.schemas import SCHEMAS
-from marketdata.catalog import SchemaError
+from marketdata.catalog import CatalogError, SchemaError
 from marketdata.opra import parse_opra
 from pricing.bsm import price as bsm_price
 from pricing.engine import crr_price
@@ -23,6 +23,7 @@ from pricing.from_market import (
     ChainError,
     greeks_asof,
     index_forwards,
+    latest_stamp_ns,
     main,
     year_fraction,
 )
@@ -1028,6 +1029,44 @@ def test_cli_default_asof_covers_a_forwards_file_written_after_the_snapshot(
     row = pq.read_table(out).to_pylist()[0]
     assert row["asof_ns"] == (ASOF_MS + 7) * 1_000_000
 
+
+def test_cli_default_asof_ignores_files_of_roots_not_asked_for(tmp_path: Path) -> None:
+    """``--roots SPXW`` takes its as-of from SPX files only. A SPY sweep
+    that landed 20 minutes later must not age the SPX trades (the stale
+    filter would then drop the only row and exit 1). The real sweep labels
+    the index file ``I:SPX``, so that spelling must match SPXW too."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 60_000_000_000
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-I:SPX-{ASOF_MS}.parquet"),
+        "option_snapshots",
+        [rec],
+    )
+    later_ms = ASOF_MS + 20 * 60 * 1000
+    spy = dict(rec)
+    spy["ticker"] = "O:SPY260918C00500000"
+    spy["underlying_ticker"] = "SPY"
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-SPY-{later_ms}.parquet"),
+        "option_snapshots",
+        [spy],
+    )
+    write_records(
+        partition_path(tmp_path, "forwards", DT, f"snapshot_sweep-I:SPX-{ASOF_MS}.parquet"),
+        "forwards",
+        [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    assert latest_stamp_ns(DT, tmp_path) == later_ms * 1_000_000
+    assert latest_stamp_ns(DT, tmp_path, ("SPXW",)) == ASOF_NS
+    assert latest_stamp_ns(DT, tmp_path, ("SPY",)) == later_ms * 1_000_000
+    with pytest.raises(CatalogError, match=r"^no stamped snapshot or forwards file for 2026-.* \(roots VIX\)$"):
+        latest_stamp_ns(DT, tmp_path, ("VIX",))
+
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    rows = pq.read_table(out).to_pylist()
+    assert [row["asof_ns"] for row in rows] == [ASOF_NS]
 
 
 # ---------------------------------------------------------------------------

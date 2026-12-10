@@ -92,6 +92,14 @@ def expiry_year(yy: int) -> int:
     return 2000 + yy
 
 
+def root_underlying(root: str) -> str:
+    """Underlying an allowed root trades on (``SPXW`` -> ``SPX``).
+
+    Raises KeyError for a root outside :data:`ALLOWED_ROOTS`.
+    """
+    return _ROOT_META[root][0]
+
+
 def ticker_root(ticker: str) -> str | None:
     """OPRA root of an option ticker (``O:SPXW26...`` -> ``SPXW``), else None.
 

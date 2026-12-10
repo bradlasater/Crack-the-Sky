@@ -649,6 +649,40 @@ def _hold_liveness(settings: Settings, run_date: date, logger: JsonlLogger,
     return rounds
 
 
+def _ended_ok_today(logger: JsonlLogger) -> bool:
+    """True when the latest ``job_end`` in today's run logs was a success.
+
+    systemd restarts this job 10 s after a failed exit. At the end of the
+    window that restart finds the window closed, and it used to ping success,
+    which turned the failed capture green 10 s after it paged. The run logs
+    for this date sit next to this run's own log, so read them: only a run
+    that really ended well may be reported again as a success. A log written
+    before ``job_end`` carried ``ok`` counts as not successful, which only
+    means no extra green ping.
+    """
+    if logger.path is None:
+        return False
+    last: dict[str, Any] | None = None
+
+    def epoch(path: Path) -> tuple[int, str]:
+        return (int(path.stem) if path.stem.isdigit() else -1, path.name)
+
+    for path in sorted(logger.path.parent.glob("*.log"), key=epoch):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("event") == "job_end" \
+                    and rec.get("job") == JOB:
+                last = rec
+    return bool(last and last.get("ok") is True)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``python -m ingest.jobs.ws_minute_bars``."""
     parser = build_parser(JOB)
@@ -695,7 +729,16 @@ def main(argv: list[str] | None = None) -> int:
                                         data_root=settings.data_root)
         deadline = _window(run_date, settings, args.force, args.duration_minutes, logger)
         if deadline is None:
-            settle(True, "capture window already closed for today")
+            # Exit 0 either way, so systemd stops restarting the unit. Ping
+            # success only when today's capture really ended well: this is
+            # also the path of the restart 10 s after a failed capture, and a
+            # green ping there would clear the page that capture just sent.
+            if _ended_ok_today(logger):
+                settle(True, "capture window already closed; today's capture ended ok")
+            else:
+                logger.log("ws_window_closed_unsettled",
+                           reason="no successful capture logged for this date; "
+                                  "leaving the check as the last run left it")
             return 0
         underlyings = parse_underlyings(args.underlying, DEFAULT_UNDERLYINGS)
         try:
@@ -721,8 +764,11 @@ def main(argv: list[str] | None = None) -> int:
             writer.stop()
             writer.join(timeout=30)
         duration_s = round(time.monotonic() - started, 3)
+        # ``ok`` is what a later run on the closed window reads back
+        # (see _ended_ok_today); it matches the terminal ping below.
+        ok = writer.rows_written > 0 and not writer.errors
         logger.log("job_end", job=JOB, rows=writer.rows_written, duration_s=duration_s,
-                   **stats)
+                   ok=ok, **stats)
         # A capture window that ends with zero rows is a failure, not a
         # success: the subscription ACKed and nothing arrived. So is any
         # record lost to a writer error: with later records landing, a green

@@ -815,3 +815,91 @@ def test_ctrl_c_during_the_hold_stops_it(tmp_path, monkeypatch):
     assert wsjob.main([]) == 0
     run = [suffix for _, slug, suffix, _ in pings if slug == RUN_SLUG]
     assert run == ["/start", ""]
+
+
+# ---------------------------------------------------------------------------
+# A restart after the window closes must not turn a failed capture green
+#
+# A failed capture exits 1 at the window end, and systemd restarts the unit
+# 10 s later (Restart=on-failure). The restarted run finds the window closed.
+# ---------------------------------------------------------------------------
+
+REGULAR_DAY = date(2026, 11, 25)
+
+
+def _run_suffixes(pings, since) -> list[str]:
+    return [suffix for t, slug, suffix, _ in pings if slug == RUN_SLUG and t >= since]
+
+
+def test_a_restart_after_a_failed_capture_does_not_turn_it_green(tmp_path, monkeypatch):
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(REGULAR_DAY, 16, 30))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=0))
+    assert wsjob.main([]) == 1
+    assert _run_suffixes(pings, _et(REGULAR_DAY, 16, 30)) == ["/start", "/fail"]
+
+    clock["now"] = restart = _et(REGULAR_DAY, 16, 35, 10)
+    assert wsjob.main([]) == 0, "exit 0 so systemd stops restarting"
+    assert _run_suffixes(pings, restart) == ["/start"], "no green ping after a /fail"
+
+
+def test_a_restart_after_writer_errors_does_not_turn_it_green(tmp_path, monkeypatch):
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(REGULAR_DAY, 16, 30))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=2))
+    orig_open = wsjob.HourlyJsonlWriter._open
+    attempts = {"n": 0}
+
+    def flaky_open(self, hour):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OSError("disk full")
+        orig_open(self, hour)
+
+    monkeypatch.setattr(wsjob.HourlyJsonlWriter, "_open", flaky_open)
+    assert wsjob.main([]) == 1
+
+    clock["now"] = restart = _et(REGULAR_DAY, 16, 35, 10)
+    assert wsjob.main([]) == 0
+    assert _run_suffixes(pings, restart) == ["/start"]
+
+
+def test_a_rerun_after_a_good_capture_stays_green(tmp_path, monkeypatch):
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(REGULAR_DAY, 16, 30))
+    monkeypatch.setattr(wsjob, "select_tickers", lambda *a, **k: ["O:SPY1"])
+    monkeypatch.setattr(wsjob, "_capture", _fake_capture(clock, rows=3))
+    assert wsjob.main([]) == 0
+
+    clock["now"] = rerun = _et(REGULAR_DAY, 17, 0)
+    assert wsjob.main([]) == 0
+    assert _run_suffixes(pings, rerun) == ["/start", ""]
+
+
+def test_window_closed_with_no_capture_today_sends_no_green(tmp_path, monkeypatch):
+    """Nothing ran today, so there is no success to report."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(REGULAR_DAY, 17, 0))
+    assert wsjob.main([]) == 0
+    assert _run_suffixes(pings, _et(REGULAR_DAY, 0, 0)) == ["/start"]
+    log_dir = tmp_path / "logs" / wsjob.JOB / f"dt={REGULAR_DAY.isoformat()}"
+    events = [json.loads(line)["event"]
+              for path in log_dir.glob("*.log")
+              for line in path.read_text(encoding="utf-8").splitlines()]
+    assert "ws_window_closed_unsettled" in events, "the log must say why"
+
+
+def test_the_latest_job_end_decides(tmp_path):
+    """A good test run in the morning must not cover a failed run at 16:35."""
+    log_dir = tmp_path / wsjob.JOB / f"dt={REGULAR_DAY.isoformat()}"
+    log_dir.mkdir(parents=True)
+    ok = {"event": "job_end", "job": wsjob.JOB, "ok": True}
+    bad = {"event": "job_end", "job": wsjob.JOB, "ok": False}
+    (log_dir / "1000.log").write_text(json.dumps(ok) + "\n", encoding="utf-8")
+    (log_dir / "999.log").write_text("not json\n", encoding="utf-8")
+    (log_dir / "2000.log").write_text(json.dumps(bad) + "\n", encoding="utf-8")
+    logger = JsonlLogger(path=log_dir / "3000.log", echo=False)
+    try:
+        assert wsjob._ended_ok_today(logger) is False
+        (log_dir / "10000.log").write_text(json.dumps(ok) + "\n", encoding="utf-8")
+        assert wsjob._ended_ok_today(logger) is True, "numeric order, not text order"
+    finally:
+        logger.close()

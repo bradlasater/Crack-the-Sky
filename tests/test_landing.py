@@ -293,6 +293,36 @@ def test_a_failed_clean_write_leaves_no_parquet_behind(
     assert list(_part(tmp_path).iterdir()) == [], "the temporary file is removed"
 
 
+def test_clean_write_never_overwrites_a_name_claimed_during_the_write(
+    tmp_path: Path, monkeypatch, frozen_ms: None
+) -> None:
+    """The final name is free when it is picked, but the write takes time.
+
+    If another writer lands the same name meanwhile, ``os.replace`` would
+    overwrite that file and lose its rows without an error. The name is
+    claimed without overwriting, and the stamp moves on, as on other
+    same-millisecond collisions.
+    """
+    import pyarrow.parquet as pq
+
+    real_write = pq.write_table
+    part = _part(tmp_path)
+    taken = part / "dividends_sync-SPY-1788298047097.parquet"
+
+    def _slow_write(table, where, *a, **k):
+        real_write(table, where, *a, **k)
+        taken.write_bytes(b"other writer")
+
+    monkeypatch.setattr(pq, "write_table", _slow_write)
+    path = landing.write_clean("dividends", DT, [_dividend(1.0)],
+                               job="dividends_sync-SPY", data_root=tmp_path)
+
+    assert taken.read_bytes() == b"other writer"
+    assert path == part / "dividends_sync-SPY-1788298047098.parquet"
+    assert pq.read_table(path).column("cash_amount").to_pylist() == [1.0]
+    assert sorted(part.iterdir()) == [taken, path]
+
+
 def test_clean_write_lands_under_the_final_name(tmp_path: Path) -> None:
     import pyarrow.parquet as pq
 

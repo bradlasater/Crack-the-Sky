@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 from datetime import date
 from pathlib import Path
@@ -63,24 +64,36 @@ def _unique_clean_path(out_dir: Path, job: str) -> Path:
     return path
 
 
-def _write_parquet_atomic(table: Any, path: Path) -> None:
-    """Write ``table`` to ``path`` so that readers never see a partial file.
+def _write_parquet_atomic(table: Any, out_dir: Path, job: str) -> Path:
+    """Write ``table`` as a new ``{job}-{epoch_ms}.parquet``; returns the path.
 
     Readers load every ``*.parquet`` in a partition, so a crash in the middle
     of a write used to leave a broken file that made every later read of that
-    day raise. The temporary name is hidden and does not end in ``.parquet``,
-    so no reader picks it up. It is in the same folder, so ``os.replace`` is
-    an atomic rename on the same filesystem.
+    day raise. The table goes to a hidden temporary name that does not end in
+    ``.parquet``, so no reader picks it up, and then appears under its final
+    name in one step.
+
+    That step is a hard link, not ``os.replace``. The name is picked before
+    the write (so the stamp is the start time, as before), and a write can
+    take a while. If another writer lands the same name meanwhile,
+    ``os.replace`` would overwrite its file without an error; ``os.link``
+    fails instead, and the stamp moves on. quarantine_prior already relies on
+    hard links under DATA_ROOT.
     """
     import pyarrow.parquet as pq
 
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    path = _unique_clean_path(out_dir, job)
+    tmp = out_dir / f".{job}-{uuid.uuid4().hex}.tmp"
     try:
         pq.write_table(table, tmp)
-        os.replace(tmp, path)
-    except BaseException:
+        while True:
+            try:
+                os.link(tmp, path)
+                return path
+            except FileExistsError:
+                path = _unique_clean_path(out_dir, job)
+    finally:
         tmp.unlink(missing_ok=True)
-        raise
 
 
 def write_raw(
@@ -165,9 +178,7 @@ def write_clean(
     day = dt.isoformat() if isinstance(dt, date) else str(dt)
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _unique_clean_path(out_dir, job)
-    _write_parquet_atomic(table, path)
-    return path
+    return _write_parquet_atomic(table, out_dir, job)
 
 
 def write_clean_table(
@@ -192,9 +203,7 @@ def write_clean_table(
     day = dt.isoformat() if isinstance(dt, date) else str(dt)
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _unique_clean_path(out_dir, job)
-    _write_parquet_atomic(table, path)
-    return path
+    return _write_parquet_atomic(table, out_dir, job)
 
 
 def clean_files(

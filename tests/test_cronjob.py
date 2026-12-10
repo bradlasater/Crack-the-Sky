@@ -11,12 +11,28 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import uuid
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 CRONJOB = REPO / "scripts" / "cronjob.sh"
+
+
+@pytest.fixture(autouse=True)
+def _runtime_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Every run gets its own XDG_RUNTIME_DIR, so locks stay in tmp_path."""
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg))
+    return xdg
+
+
+def _lock(job: str) -> Path:
+    return Path(os.environ["XDG_RUNTIME_DIR"]) / "locks" / f"massive-{job}.lock"
 
 
 def _job_name() -> str:
@@ -61,8 +77,8 @@ def test_command_exit_0_is_success() -> None:
 
 def test_lock_open_failure_is_not_a_skip() -> None:
     job = _job_name()
-    lock = Path(f"/tmp/massive-{job}.lock")
-    lock.mkdir()
+    lock = _lock(job)
+    lock.mkdir(parents=True)
     try:
         result = _run(job, "true")
         assert result.returncode != 0
@@ -87,7 +103,8 @@ def test_flock_operational_error_is_not_a_skip(tmp_path: Path) -> None:
 
 def test_lock_held_logs_skip_and_exits_0() -> None:
     job = _job_name()
-    lock = f"/tmp/massive-{job}.lock"
+    lock = _lock(job)
+    lock.parent.mkdir(mode=0o700)
     holder = subprocess.Popen(
         ["bash", "-c", f"exec 9>'{lock}'; flock 9; printf 'HELD\\n'; sleep 60"],
         stdout=subprocess.PIPE,
@@ -266,7 +283,8 @@ def test_python_job_does_not_get_wrapper_ping(tmp_path: Path) -> None:
 
 def test_skip_does_not_ping(tmp_path: Path) -> None:
     job = _job_name()
-    lock = f"/tmp/massive-{job}.lock"
+    lock = _lock(job)
+    lock.parent.mkdir(mode=0o700)
     bin_dir, log = _fake_curl(tmp_path)
     script = _sh(tmp_path, 0)
     holder = subprocess.Popen(
@@ -299,3 +317,33 @@ def test_wrapper_slug_matches_python_healthcheck_slug() -> None:
 
     assert healthcheck_slug("prune") == "massive-prune"
     assert healthcheck_slug("snapshot_sweep") == "massive-snapshot-sweep"
+
+
+def test_lock_lives_in_a_private_runtime_dir(_runtime_dir: Path) -> None:
+    """A predictable name in world-writable /tmp let any local user hold the
+    lock first and make every run of the job skip."""
+    job = _job_name()
+    result = _run(job, "true")
+    assert result.returncode == 0, result.stderr
+    locks = _runtime_dir / "locks"
+    assert (locks / f"massive-{job}.lock").is_file()
+    assert stat.S_IMODE(locks.stat().st_mode) == 0o700
+    assert not Path(f"/tmp/massive-{job}.lock").exists()
+
+
+def test_lock_falls_back_to_the_cache_dir(tmp_path: Path) -> None:
+    job = _job_name()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = os.environ.copy()
+    env.pop("XDG_RUNTIME_DIR", None)
+    env["HOME"] = str(home)
+    result = subprocess.run(
+        ["bash", str(CRONJOB), job, "true"],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    locks = home / ".cache" / "crack-the-sky" / "locks"
+    assert (locks / f"massive-{job}.lock").is_file()
+    assert stat.S_IMODE(locks.stat().st_mode) == 0o700
+    assert not Path(f"/tmp/massive-{job}.lock").exists()

@@ -54,7 +54,18 @@ fi
 
 JOB="$1"
 shift
-LOCK="/tmp/massive-${JOB}.lock"
+# Locks live in a directory only this user can write. In world-writable /tmp,
+# under a predictable name, another local user could create or hold the file
+# first and make every run of the job skip. XDG_RUNTIME_DIR (/run/user/<uid>)
+# is set for systemd user services and for login sessions; the cache path is
+# the fallback when it is not.
+# Changing this path moves the lock: during the deploy, a job run by hand and
+# a timer run could take different lock files and overlap. Deploy between
+# sessions, when no job is running. For the same reason, run jobs by hand from
+# a login shell: a shell without XDG_RUNTIME_DIR (for example after a plain
+# `su`) uses the cache path and does not share the timer's lock.
+LOCK_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache/crack-the-sky}/locks"
+LOCK="$LOCK_DIR/massive-${JOB}.lock"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Python jobs ping from ingest.common.cli.run_job. Bash jobs (prune) do not,
@@ -120,6 +131,13 @@ _hc_ping() {
     echo "warning: healthcheck ping failed" >&2
   return 0
 }
+
+# -m 700 applies only when mkdir creates the directory; the umask covers
+# the cache-path parents it may create on the way.
+if ! (umask 077 && mkdir -p -m 700 "$LOCK_DIR"); then
+  echo "error: cannot create lock directory $LOCK_DIR" >&2
+  exit 1
+fi
 
 # Hold the lock on this shell's fd 9, then run the command in this same
 # process. The command's exit status cannot be confused with "lock not taken".

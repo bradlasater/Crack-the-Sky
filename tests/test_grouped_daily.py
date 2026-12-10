@@ -95,3 +95,21 @@ def test_keep_all_matches_everything(tmp_path, monkeypatch):
     body = {"results": [_bar("AAPL"), _bar("MSFT")]}
     summary = _run(tmp_path, monkeypatch, body, keep_all=True)
     assert summary == {"rows": 2}
+
+
+def test_rerun_for_the_same_session_replaces_the_clean_file(tmp_path, monkeypatch):
+    """After a Monday holiday, Tuesday's T-1 is Friday again.
+
+    The second run for that session used to add a second clean file of the
+    same bars, so a whole-partition read saw each bar twice. Raw is the
+    archive and keeps both payloads.
+    """
+    body = {"results": [_bar("AAPL"), _bar("SPY"), _bar("VIXY")]}
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+
+    clean = list((tmp_path / "clean" / gd.DATASET / "dt=2026-09-02").glob("*.parquet"))
+    assert len(clean) == 1
+    raw = list((tmp_path / "raw" / gd.DATASET / "dt=2026-09-02").glob("*.jsonl"))
+    lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in raw)
+    assert lines == 4

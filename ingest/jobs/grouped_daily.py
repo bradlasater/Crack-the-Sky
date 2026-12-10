@@ -92,8 +92,10 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, keep_all: bool):
         raw_path = landing.write_raw(
             DATASET, run_date, records, job=JOB, data_root=settings.data_root
         )
-        clean_path = landing.write_clean(
-            DATASET, run_date, records, job=JOB, data_root=settings.data_root
+        # Replace, do not add: after a Monday holiday Tuesday's T-1 is Friday
+        # again, and a second file would double every bar. Raw keeps both.
+        clean_path = landing.replace_clean(
+            DATASET, run_date, records, JOB, data_root=settings.data_root
         )
         logger.log("grouped_written", rows=len(records),
                    raw_path=str(raw_path), clean_path=str(clean_path))

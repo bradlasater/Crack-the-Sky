@@ -56,13 +56,18 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
         raw_bars = body.get("results") or []
         records = [_bar_record(ticker, b) for b in raw_bars]
         if not args.dry_run and records:
+            job = f"{JOB}-{ticker}"
             raw_path = landing.write_raw(
                 "underlying_minute_bars", run_date,
                 ({"ticker": ticker, **b} for b in raw_bars),
-                job=f"{JOB}-{ticker}",
+                job=job, data_root=settings.data_root,
             )
-            clean_path = landing.write_clean(
-                "underlying_minute_bars", run_date, records, job=f"{JOB}-{ticker}"
+            # Replace, do not add: after a Monday holiday Tuesday's T-1 is
+            # Friday again, and a second file would double every bar. Raw
+            # keeps both payloads.
+            clean_path = landing.replace_clean(
+                "underlying_minute_bars", run_date, records, job,
+                data_root=settings.data_root,
             )
             logger.log(
                 "underlying_bars_synced",

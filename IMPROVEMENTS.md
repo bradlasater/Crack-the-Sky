@@ -98,6 +98,12 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   1. Legitimate zero-row situations stay green: a holiday still exits 0 from
   the market gate, and an already-closed capture window returns 0 before any
   capture runs.
+  **Changed 2026-12-10** (`chore/quality-pass`): the closed-window run now
+  pings success only when the latest run for that date ended ok; otherwise it
+  logs `ws_window_closed_unsettled` and sends no ping, so the systemd restart
+  after a failed capture no longer clears the page. On a weekday holiday and
+  after an early close the job also pings `ws_minute_bars_alive` every 5
+  minutes until 15:57, so that check no longer pages on those days.
 - `ingest/jobs/eod_dayaggs_rest.py:91` — **fixed**: partial progress is
   persisted (endpoint strategy unchanged). The full-universe sweep
   checkpoints done tickers and counters to `_meta/dayaggs_checkpoint.json`
@@ -116,6 +122,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   command runs, so a wrapped process that exits 99 is no longer misreported
   as `job_skipped` and swallowed to 0. Contention is flock's `-E 99` on
   that fd; a missing `flock` or an unusable lock file stays nonzero.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): the locks moved out of
+  world-writable `/tmp` into a mode-700 directory,
+  `$XDG_RUNTIME_DIR/locks` (when this user owns it) or
+  `~/.cache/crack-the-sky/locks`, so another local user cannot hold a lock
+  and make a job skip.
 - `marketdata/opra.py:106` vs `ingest/jobs/__init__.py:85` — **fixed**: one
   shared decoder, `expiry_year()` in `marketdata/opra.py`, used by both
   `parse_opra` and `ingest.jobs.parse_option_ticker`. The convention chosen is
@@ -173,6 +184,10 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   across libm/Python builds — bit-exact goldens are not portable). The
   "roughly half" estimate was optimistic: 28 is the floor for the current
   finite-difference scheme; going lower would change the numerics.
+  **Superseded 2026-12-10** (`chore/quality-pass`): the spot and strike bumps
+  are now one tree node spacing wide, because the old `1e-4*S` bump made
+  gamma and the higher-order greeks noise. The cache still holds, and a call
+  now prices 36 trees; the golden values were regenerated.
 - `ingest/jobs/contracts_sync.py:55` — **fixed**: `_previous_tickers` now
   answers "not here" from the filenames before opening any parquet. Clean
   files are named `{job}-{underlying}-{epoch_ms}.parquet`, so a partition
@@ -202,6 +217,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   Day-to-day ingest stays serial: it is vendor-rate-bound (one shared
   bucket, 60 rps sustained and 40 burst by default), not compute-bound —
   parallelism only pays for backfills.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): backfill.sh exits 1 and
+  lists the dates that failed, instead of printing "done" and exiting 0. It,
+  refilter.sh and repair.sh run jobs with an empty `HEALTHCHECKS_PING_KEY`
+  and `HEALTHCHECKS_PING_URL`, so an operator run never pings the production
+  checks.
 
 ## Robustness / consistency
 
@@ -243,8 +263,10 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   surface, spy_spot, rv_forecast, grouped_daily, underlying_bars,
   flatfile_pull, and history_audit's `main()`, although its audit loop does
   pass the root). It affects hand runs only:
-  the systemd units load `.env` into the environment. Being fixed on branch
-  `chore/quality-pass`.
+  the systemd units load `.env` into the environment.
+  **Fixed 2026-12-10** on branch `chore/quality-pass`: every job listed above
+  now finds its T-1 default on the configured root, through
+  `cli.with_default_date` or `config.default_data_root()`.
 - `ingest/jobs/history_audit.py:280` — **fixed**: the hand-rolled loop now
   accepts `--start=X`/`--end=X` equals-forms alongside the space-separated
   ones. Done by extending the loop rather than the shared parser, matching
@@ -267,6 +289,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   UTF-8 encoding — 10,000 *bytes*, with any half-encoded tail character
   dropped — so a non-ASCII body can no longer exceed the Healthchecks 10 KB
   limit.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): the client sends the API
+  key to a followed `next_url` only when it is https on the host and port of
+  `MASSIVE_API_BASE`; any other URL raises `UntrustedURLError` before a
+  request is made. The IBKR Flex statement URL must likewise be https on
+  the `IBKR_FLEX_BASE` host or a known IBKR Flex host.
 
 ## Docs / site
 

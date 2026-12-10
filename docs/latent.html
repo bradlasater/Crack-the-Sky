@@ -119,8 +119,9 @@
         <code>grouped_daily</code> staying green with none of its tickers,
         the <code>cronjob.sh</code> exit-99 collision, the early-close stray
         sweeps (now a separate <code>post_close</code> bucket), the
-        <code>coverage_audit</code> / <code>reconcile</code> T-1 root (only
-        those two jobs; <code>IMPROVEMENTS.md</code> lists the others), the
+        T-1 default read from the wrong data root (first in
+        <code>coverage_audit</code> / <code>reconcile</code>, now in every job
+        that adds a T-1 <code>--date</code>), the
         unpinned <code>vol_surface</code> archive (rebuilt at 8 threads on
         2026-09-08), the two
         OPRA year decoders, and the smaller items (<code>trades_cursor.json</code>

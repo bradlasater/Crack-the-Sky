@@ -14,7 +14,7 @@ replacement file is written before the superseded ones are moved aside to
 Missing flat-file data for the date is not an error: the job logs a clear
 message and exits 0 (e.g. S3 creds not yet fixed, or flatfile_pull skipped).
 
-Default ``--date`` is the previous trading day (11:30 Tue-Sat cron targets
+Default ``--date`` is the previous trading day (11:30 Tue-Sat timer targets
 yesterday); pass ``--date`` explicitly to reconcile an older day.
 """
 

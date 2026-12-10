@@ -184,7 +184,7 @@ def _extra_checks_by_owner() -> dict[str, tuple[str, ...]]:
 def owned_extra_checks(job_name: str) -> tuple[str, ...]:
     """Extra checks this job must settle on a holiday skip.
 
-    cron fires Mon-Fri regardless of the market calendar. Job-owned extra
+    The timers fire on weekdays regardless of the market calendar. Job-owned extra
     checks still have weekday schedules, so a SystemExit(0) from
     ``require_trading_day`` that only settles the primary check would page
     them on every weekday holiday.
@@ -238,11 +238,13 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
     ``--force``) -> time ``main_fn`` -> log ``job_end`` -> healthcheck ping
     (``/fail`` suffix on exception).
 
-    Transient exceptions are retried in-process (see ``_retry_policy``):
-    cron has no backoff, so without this a one-off network blip waits a full
-    tick -- a full day for the T-1 jobs -- before trying again. Retries share
-    one Healthchecks run: a single ``/start`` up front and exactly one
-    terminal ping at the end. SystemExit (market gate, explicit exits) and
+    Transient exceptions are retried inside the run (see ``_retry_policy``).
+    The systemd units also restart a failed job, but a restart is a new run:
+    the failed run has already sent ``/fail``, so a one-off network blip
+    would still page. Some units also have no restart at all (``restart:
+    null`` in deploy/schedule.json). Retries inside the run share one
+    Healthchecks run: a single ``/start`` up front and exactly one terminal
+    ping at the end. SystemExit (market gate, explicit exits) and
     KeyboardInterrupt are never retried.
     """
     args = build_parser(job_name).parse_args(argv)
@@ -288,7 +290,7 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
                  body=f"{job_name} ok: rows={summary.get('rows', 0)} in {duration_s}s")
             break
         except SystemExit as exc:
-            # market_gate.require_trading_day() exits 0 on holidays, and cron fires
+            # market_gate.require_trading_day() exits 0 on holidays, and timers fire
             # on weekdays regardless of the market calendar. Without a terminal
             # ping here the check stays in "started" and Healthchecks reports a
             # hung run on every market holiday -- a false page roughly ten times a

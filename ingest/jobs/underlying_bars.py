@@ -8,7 +8,7 @@ Bar timestamps are stored exactly as delivered (``t`` = ms epoch ->
 
 NOTE (tier entitlement): same-day SPY minute aggs are 403 on the Options
 Developer plan ("plan doesn't include this data timeframe"); T-1 works. The
-cron schedule therefore runs this job once each morning with
+timer schedule therefore runs this job once each morning with
 ``--prev-trading-day`` (T-1 session) instead of intraday; the intraday SPY
 price comes from ``snapshot_sweep``'s ``underlying_price`` field.
 """
@@ -84,9 +84,9 @@ def main(argv: list[str] | None = None) -> None:
     """Entry point: ``python -m ingest.jobs.underlying_bars [--date D | --prev-trading-day]``.
 
     ``--prev-trading-day`` resolves ``--date`` to the previous trading day
-    (via :func:`market_gate.previous_trading_day`) unless ``--date`` was
-    given explicitly — same default pattern ``flatfile_pull`` uses, so the
-    08:05 Tue–Sat cron run always targets yesterday's session.
+    (via :func:`cli.with_default_date`) unless ``--date`` was given
+    explicitly, so the 08:05 Tue–Sat timer run always targets yesterday's
+    session.
     """
     argv, prev = strip_flag(list(sys.argv[1:] if argv is None else argv),
                             "--prev-trading-day")

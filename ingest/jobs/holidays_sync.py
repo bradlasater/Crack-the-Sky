@@ -6,7 +6,7 @@ Fetches ``/v1/marketstatus/upcoming`` and rewrites
 "status", "early_close"?}`` records). The raw response is also landed. A
 response with no holidays fails the run and leaves the old file in place.
 
-This job is cron'd on Sundays, so it always runs with ``--force`` injected:
+This job's timer fires on Sundays, so it always runs with ``--force`` injected:
 the trading-day gate would otherwise skip every non-weekday run.
 """
 

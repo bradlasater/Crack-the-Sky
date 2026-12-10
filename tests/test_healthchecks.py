@@ -434,7 +434,7 @@ def _slugs(rec: _Recorder) -> list[str]:
 def test_holiday_exit_still_sends_a_terminal_ping(tmp_path, monkeypatch, recorder):
     """A market holiday must not leave the check hung.
 
-    cron fires on weekdays regardless of the market calendar, so
+    The timers fire on weekdays regardless of the market calendar, so
     require_trading_day() raises SystemExit(0) roughly ten times a year. Without
     a terminal ping the check sits in 'started' and Healthchecks pages a hung
     run -- which is how alerting gets muted and stops working.
@@ -680,7 +680,7 @@ def test_terminal_ping_matrix(outcome, tmp_path, monkeypatch, recorder):
 
 
 # ---------------------------------------------------------------------------
-# In-run retry: cron has no backoff, so transient failures retry in-process
+# In-run retry: one Healthchecks run absorbs a transient failure, no page
 # ---------------------------------------------------------------------------
 
 def _run_settings(monkeypatch, tmp_path: Path) -> None:

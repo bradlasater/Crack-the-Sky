@@ -34,8 +34,10 @@
 # doing; it is a thread count, not a core count, and does not become
 # machine-dependent on a smaller host. Element-wise numpy (the CRR trees in
 # drift_check) does not go through BLAS, so this costs the other jobs nothing.
-# `:=` leaves a deliberate override in place; the units never set it, so
-# scheduled runs always get 8.
+# `:=` only fills a variable that is not already set, so an override wins.
+# The units load .env through EnvironmentFile, so a count set there (or in the
+# caller's environment) beats this fallback: scheduled runs get 8 unless .env
+# sets a different value.
 : "${OMP_NUM_THREADS:=8}"
 : "${OPENBLAS_NUM_THREADS:=8}"
 : "${MKL_NUM_THREADS:=8}"

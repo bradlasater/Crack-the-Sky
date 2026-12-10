@@ -840,7 +840,7 @@ def test_a_restart_after_a_failed_capture_does_not_turn_it_green(tmp_path, monke
 
     clock["now"] = restart = _et(REGULAR_DAY, 16, 35, 10)
     assert wsjob.main([]) == 0, "exit 0 so systemd stops restarting"
-    assert _run_suffixes(pings, restart) == ["/start"], "no green ping after a /fail"
+    assert _run_suffixes(pings, restart) == [], "no green ping, and no /start left hanging"
 
 
 def test_a_restart_after_writer_errors_does_not_turn_it_green(tmp_path, monkeypatch):
@@ -861,7 +861,7 @@ def test_a_restart_after_writer_errors_does_not_turn_it_green(tmp_path, monkeypa
 
     clock["now"] = restart = _et(REGULAR_DAY, 16, 35, 10)
     assert wsjob.main([]) == 0
-    assert _run_suffixes(pings, restart) == ["/start"]
+    assert _run_suffixes(pings, restart) == []
 
 
 def test_a_rerun_after_a_good_capture_stays_green(tmp_path, monkeypatch):
@@ -879,7 +879,7 @@ def test_window_closed_with_no_capture_today_sends_no_green(tmp_path, monkeypatc
     """Nothing ran today, so there is no success to report."""
     _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(REGULAR_DAY, 17, 0))
     assert wsjob.main([]) == 0
-    assert _run_suffixes(pings, _et(REGULAR_DAY, 0, 0)) == ["/start"]
+    assert _run_suffixes(pings, _et(REGULAR_DAY, 0, 0)) == []
     log_dir = tmp_path / "logs" / wsjob.JOB / f"dt={REGULAR_DAY.isoformat()}"
     events = [json.loads(line)["event"]
               for path in log_dir.glob("*.log")
@@ -903,3 +903,30 @@ def test_the_latest_job_end_decides(tmp_path):
         assert wsjob._ended_ok_today(logger) is True, "numeric order, not text order"
     finally:
         logger.close()
+
+
+@pytest.mark.parametrize("event", ["job_error", "job_interrupted"])
+def test_a_later_crash_is_not_covered_by_an_earlier_good_run(tmp_path, event):
+    """A crash logs job_error and no job_end. The good morning test run
+    before it must not make the restart after the crash ping green."""
+    log_dir = tmp_path / wsjob.JOB / f"dt={REGULAR_DAY.isoformat()}"
+    log_dir.mkdir(parents=True)
+    ok = {"event": "job_end", "job": wsjob.JOB, "ok": True}
+    (log_dir / "1000.log").write_text(json.dumps(ok) + "\n", encoding="utf-8")
+    (log_dir / "2000.log").write_text(
+        json.dumps({"event": event, "job": wsjob.JOB, "error": "boom"}) + "\n",
+        encoding="utf-8")
+    logger = JsonlLogger(path=log_dir / "3000.log", echo=False)
+    try:
+        assert wsjob._ended_ok_today(logger) is False
+    finally:
+        logger.close()
+
+
+def test_holiday_hold_is_skipped_for_a_duration_run(tmp_path, monkeypatch):
+    """A short --duration-minutes test on a holiday exits at the gate."""
+    _settings_, clock, pings = _clocked(monkeypatch, tmp_path, _et(HOLIDAY, 10, 0))
+    with pytest.raises(SystemExit):
+        wsjob.main(["--duration-minutes", "5"])
+    assert clock["now"] == _et(HOLIDAY, 10, 0)
+    assert not any(slug == ALIVE_SLUG for _, slug, _, _ in pings)

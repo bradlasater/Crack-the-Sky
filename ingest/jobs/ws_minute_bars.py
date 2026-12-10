@@ -651,16 +651,31 @@ def _hold_liveness(settings: Settings, run_date: date, logger: JsonlLogger,
     return rounds
 
 
+def _window_closed(run_date: date, settings: Settings, force: bool,
+                   duration_minutes: int | None) -> bool:
+    """True when :func:`_window` will say the capture window is over."""
+    if force or duration_minutes is not None:
+        return False
+    return market_gate.now_et() >= market_gate.option_capture_end_et(
+        run_date, settings.data_root)
+
+
+# The events that end a run in the run log. A crash logs job_error and no
+# job_end, so looking at job_end alone would let an earlier good run speak
+# for a later failed one.
+_TERMINAL_EVENTS = ("job_end", "job_error", "job_interrupted")
+
+
 def _ended_ok_today(logger: JsonlLogger) -> bool:
-    """True when the latest ``job_end`` in today's run logs was a success.
+    """True when the latest run that ended for this date ended with success.
 
     systemd restarts this job 10 s after a failed exit. At the end of the
     window that restart finds the window closed, and it used to ping success,
     which turned the failed capture green 10 s after it paged. The run logs
-    for this date sit next to this run's own log, so read them: only a run
-    that really ended well may be reported again as a success. A log written
-    before ``job_end`` carried ``ok`` counts as not successful, which only
-    means no extra green ping.
+    for this date sit next to this run's own log, so read them: only when the
+    latest terminal event is a ``job_end`` with ``ok`` true may the run be
+    reported again as a success. A log written before ``job_end`` carried
+    ``ok`` counts as not successful, which only means no extra green ping.
     """
     if logger.path is None:
         return False
@@ -679,10 +694,10 @@ def _ended_ok_today(logger: JsonlLogger) -> bool:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and rec.get("event") == "job_end" \
+            if isinstance(rec, dict) and rec.get("event") in _TERMINAL_EVENTS \
                     and rec.get("job") == JOB:
                 last = rec
-    return bool(last and last.get("ok") is True)
+    return bool(last and last.get("event") == "job_end" and last.get("ok") is True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -703,11 +718,21 @@ def main(argv: list[str] | None = None) -> int:
     # without them the one job that has historically produced nothing would
     # also be the one job that never reported.
     ping_url, autocreate = healthcheck_url(settings, JOB)
-    ping(ping_url, "/start", autocreate)
-    # Every exit path below must send a terminal ping. Several used not to --
-    # the market gate's SystemExit(0), a closed capture window, a missing
-    # contract universe, Ctrl-C, an unexpected exception -- and each of those
-    # left the check "started" until Healthchecks called it a hung run.
+    # A run that starts after the window closed, with no good capture logged
+    # for this date, has nothing to report (see the closed-window path
+    # below). It must not send /start either: a start with no terminal ping
+    # leaves the check "started", and Healthchecks pages a hung run hours later.
+    nothing_to_report = (
+        _window_closed(run_date, settings, args.force, args.duration_minutes)
+        and not _ended_ok_today(logger)
+    )
+    if not nothing_to_report:
+        ping(ping_url, "/start", autocreate)
+    # Every exit path below must send a terminal ping (except the one above
+    # that sent no /start). Several used not to -- the market gate's
+    # SystemExit(0), a closed capture window, a missing contract universe,
+    # Ctrl-C, an unexpected exception -- and each of those left the check
+    # "started" until Healthchecks called it a hung run.
     settled = False
 
     def settle(ok: bool, message: str) -> None:
@@ -721,7 +746,8 @@ def main(argv: list[str] | None = None) -> int:
         logger.log("job_start", job=JOB, date=run_date.isoformat(), force=args.force,
                    duration_minutes=args.duration_minutes,
                    contracts_limit=args.contracts_limit, underlying=args.underlying)
-        if (not args.force and market_gate.is_weekday(run_date)
+        if (not args.force and args.duration_minutes is None
+                and market_gate.is_weekday(run_date)
                 and not market_gate.is_trading_day(run_date, settings.data_root)):
             # A weekday holiday: the liveness check still expects pings until
             # 15:55. The primary check is settled after the hold, by the

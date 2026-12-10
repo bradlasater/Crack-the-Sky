@@ -240,3 +240,85 @@ def test_main_default_date_uses_the_configured_data_root(
                         lambda job, fn, argv: seen.setdefault("argv", argv))
     reconcile.main([])
     assert seen["argv"] == ["--date", "2026-09-04"]
+
+
+# ---------------------------------------------------------------------------
+# _main's skip and dry-run branches
+# ---------------------------------------------------------------------------
+
+class _EventLog(JsonlLogger):
+    """Keeps each logged event so a test can check which branch ran."""
+
+    def __init__(self) -> None:
+        super().__init__(path=None, echo=False)
+        self.events: list[str] = []
+
+    def log(self, event: str, **fields):
+        self.events.append(event)
+        return super().log(event, **fields)
+
+
+def _partition_files(root: Path) -> list[Path]:
+    part = root / "clean" / reconcile.CLEAN_DATASET / f"dt={RUN_DATE.isoformat()}"
+    return sorted(part.glob("*.parquet")) if part.is_dir() else []
+
+
+def test_no_flatfile_rows_skips_and_exits_green(tmp_path: Path, capsys) -> None:
+    """Flat files that have not landed yet are not an error.
+
+    The job says why it did nothing and leaves the partition alone: until
+    flatfile_pull runs, the websocket rows are the only copy of the day.
+    """
+    settings = _settings(tmp_path)
+    _seed_partition(tmp_path, [_bar("O:SPY1", "ws")])
+    before = _partition_files(tmp_path)
+    log = _EventLog()
+
+    out = reconcile._main(_args(), settings, log)
+
+    assert out == {"rows": 0, "reconciled": False}
+    assert "reconcile_skipped" in log.events
+    assert "nothing to reconcile" in capsys.readouterr().out
+    assert _partition_files(tmp_path) == before
+    assert not (tmp_path / "_quarantine").exists()
+
+
+def test_missing_partition_skips_and_exits_green(tmp_path: Path) -> None:
+    out = reconcile._main(_args(), _settings(tmp_path), _EventLog())
+    assert out == {"rows": 0, "reconciled": False}
+    assert _partition_files(tmp_path) == []
+
+
+def test_dry_run_reports_the_delta_but_writes_nothing(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _seed_partition(tmp_path, [
+        _bar("O:SPY1", "flatfile", 5), _bar("O:SPY2", "flatfile", 2),
+        _bar("O:SPY1", "ws", 4),
+    ])
+    before = _partition_files(tmp_path)
+    log = _EventLog()
+
+    out = reconcile._main(_args(dry_run=True), settings, log)
+
+    assert out["reconciled"] is False
+    assert out["rows"] == 2
+    # No raw WS capture is on disk, so the ws side falls back to the clean
+    # rows tagged src='ws'.
+    assert (out["ws_rows"], out["flatfile_rows"]) == (1, 2)
+    assert (out["delta_rows"], out["delta_volume"]) == (1, 3)
+    assert log.events[-2:] == ["reconcile_delta", "reconcile_dry_run"]
+    assert _partition_files(tmp_path) == before
+    assert not (tmp_path / "_quarantine").exists()
+
+
+def test_real_run_leaves_exactly_one_file(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    _seed_partition(tmp_path, [_bar("O:SPY1", "flatfile"), _bar("O:SPY2", "ws")])
+    _seed_partition(tmp_path, [_bar("O:SPY3", "flatfile")])
+
+    out = reconcile._main(_args(), settings, _EventLog())
+
+    assert out["reconciled"] is True
+    files = _partition_files(tmp_path)
+    assert len(files) == 1
+    assert files[0].name.startswith(f"{reconcile.JOB}-")

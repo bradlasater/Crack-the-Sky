@@ -57,7 +57,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 from ingest import schemas
 from ingest.common import landing, market_gate
 from ingest.common.cli import run_job
-from ingest.common.config import Settings
+from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.s3 import s3_client
 from ingest.jobs import OPTION_ROOTS, keep_ticker, strip_flag  # noqa: F401  (shared root filter)
@@ -817,8 +817,10 @@ def main(argv: list[str] | None = None) -> int:
     explicit_date = any(a == "--date" or a.startswith("--date=") for a in argv)
     if not explicit_date:
         # Resolve against DATA_ROOT without requiring full Settings (the
-        # market gate only needs the holidays cache location).
-        prev = previous_trading_day(market_gate.today_et())
+        # market gate only needs the holidays cache location). This runs
+        # before run_job's Settings.load(), so a DATA_ROOT that lives only in
+        # .env needs config.default_data_root.
+        prev = previous_trading_day(market_gate.today_et(), default_data_root())
         argv += ["--date", prev.isoformat()]
     def main_fn(a, st, log):
         a.force_download = force_download

@@ -465,7 +465,9 @@ def test_who_gets_the_sweep(monkeypatch, argv: list[str], expected: bool) -> Non
         main_fn(SimpleNamespace(date=TARGET.isoformat()), None, None)
         return 0
 
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    # main() passes the configured data root as a second argument.
+    monkeypatch.setattr(fp, "previous_trading_day",
+                        lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
     monkeypatch.setattr(fp, "run_job", _fake_run_job)
     monkeypatch.setattr(fp, "_main", lambda a, st, log: seen.update(backfill=a.backfill))

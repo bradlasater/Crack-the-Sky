@@ -553,6 +553,38 @@ def test_date_equals_form_is_not_overridden(monkeypatch) -> None:
     assert seen["argv"] == ["--date=2026-01-05"]
 
 
+def test_default_date_uses_the_configured_data_root(tmp_path: Path, monkeypatch) -> None:
+    """A DATA_ROOT that lives only in .env must decide the T-1 default.
+
+    main() runs before run_job's Settings.load(), so a bare
+    previous_trading_day() reads the holiday calendar of /data/massive (or
+    whatever the environment says), not the root this box is set up with.
+    """
+    import json
+
+    from ingest.common import market_gate
+    from ingest.jobs import flatfile_pull as job
+
+    data = tmp_path / "data"
+    (data / "_meta").mkdir(parents=True)
+    # Monday 2026-09-07 is closed in this root's calendar only.
+    (data / "_meta" / "holidays.json").write_text(json.dumps([
+        {"date": "2026-09-07", "exchange": "NYSE",
+         "name": "Labor Day", "status": "closed"}
+    ]), encoding="utf-8")
+    (tmp_path / ".env").write_text(f"DATA_ROOT={data}\n", encoding="utf-8")
+    monkeypatch.delenv("DATA_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 8))
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        job, "run_job", lambda name, fn, argv: seen.setdefault("argv", argv)
+    )
+    job.main([])
+    assert seen["argv"] == ["--date", "2026-09-04"]
+
+
 def test_default_date_is_injected_when_absent(monkeypatch) -> None:
     from ingest.jobs import flatfile_pull as job
 

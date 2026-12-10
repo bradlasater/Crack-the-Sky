@@ -40,7 +40,7 @@ from typing import Any
 
 from ingest.common import landing, market_gate
 from ingest.common.cli import run_job
-from ingest.common.config import Settings
+from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 
 # Moved to market_gate so pricing/ can read the calendar without importing a
@@ -296,9 +296,12 @@ def main(argv: list[str] | None = None) -> int:
     # cron line gates on Friday's session and needs no --force.
     # argparse also accepts ``--date=X``; a bare "--date" membership test
     # misses that form, and the appended default would silently override the
-    # gate date the caller passed through.
+    # gate date the caller passed through. The default is computed against
+    # the configured root: main() runs before run_job's Settings.load(), so a
+    # DATA_ROOT that lives only in .env needs config.default_data_root.
     if not any(a == "--date" or a.startswith("--date=") for a in rest):
-        prev = market_gate.previous_trading_day(market_gate.today_et())
+        prev = market_gate.previous_trading_day(market_gate.today_et(),
+                                                default_data_root())
         rest = rest + ["--date", prev.isoformat()]
 
     def main_fn(a, st, log):

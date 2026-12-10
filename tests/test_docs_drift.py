@@ -259,10 +259,12 @@ def test_surface_is_scheduled_after_the_atm_curve() -> None:
 
 def test_drift_check_r_is_override_not_the_curve(monkeypatch) -> None:
     """DRIFT_CHECK_R is optional; unset means the Treasury curve, not 0.04."""
-    from pricing.drift_check import DEFAULT_R, default_r
+    from pricing import drift_check
+    from pricing.drift_check import default_r
 
     monkeypatch.delenv("DRIFT_CHECK_R", raising=False)
-    assert DEFAULT_R == 0.04
+    # No hidden constant rate may come back as a fallback.
+    assert not hasattr(drift_check, "DEFAULT_R")
     assert default_r({}) is None
     knobs = (DOCS_DIR / "knobs.html").read_text()
     canary = (DOCS_DIR / "canary.html").read_text()

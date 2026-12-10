@@ -75,7 +75,6 @@ the landed Treasury curve (:mod:`ingest.common.rates`), interpolated to each
 contract's own maturity. There is no fallback rate: on a box where
 ``rates_sync`` has never run, every row fails to resolve a rate, is counted
 as ``uninvertible`` and skipped, and the canary FAILs (no contracts priced).
-``DEFAULT_R`` is not read by any code path.
 
 Run: ``python -m pricing.drift_check [--date YYYY-MM-DD]``
 """
@@ -135,7 +134,6 @@ ET = ZoneInfo("America/New_York")
 DEFAULT_CUTOFF_ET = "16:40"
 # Not read by any code path: the rate is --r, DRIFT_CHECK_R or the landed
 # curve, and there is no fallback. Kept only because tests assert its value.
-DEFAULT_R = 0.04
 DEFAULT_ATM_PCT = 0.05
 DEFAULT_SPY_ATM_PCT = 0.05
 DEFAULT_MAX_ROWS = 400
@@ -906,10 +904,10 @@ def _get(name: str, default: str | None = None, file_vals: Mapping[str, str] | N
 def default_r(file_vals: Mapping[str, str] | None = None) -> float | None:
     """Explicit DRIFT_CHECK_R, else None so the Treasury curve is used.
 
-    Returning None rather than DEFAULT_R is the point: the curve is the whole
-    reason the rates warehouse exists, and a constant here would keep the
-    scheduled canary pricing at 4% no matter what the short end is doing.
-    Nothing falls back to DEFAULT_R when no curve has been landed: each row
+    Returning None rather than a constant is the point: the curve is the
+    whole reason the rates warehouse exists, and a constant here would keep
+    the scheduled canary pricing at one rate no matter what the short end
+    is doing. There is no fallback rate when no curve has been landed: each row
     then fails to resolve a rate and is skipped as uninvertible, and the run
     FAILs with no contracts priced. That is deliberate, since a silently
     substituted rate is invisible in every IV.

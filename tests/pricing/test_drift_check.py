@@ -268,7 +268,7 @@ def test_no_landed_curve_fails_the_canary_with_no_fallback_rate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With no --r, no DRIFT_CHECK_R and no treasury_yields, nothing falls
-    back to DEFAULT_R: every row is skipped as uninvertible and the run
+    back to a constant rate: every row is skipped as uninvertible and the run
     FAILs because no contracts were priced."""
     monkeypatch.delenv("DRIFT_CHECK_R", raising=False)
     monkeypatch.setattr(drift_mod, "_dotenv", lambda: {})
@@ -516,7 +516,8 @@ def test_default_thresholds_are_the_documented_canary() -> None:
     assert drift_mod.DEFAULT_SPY_ATM_PCT == 0.05
     assert drift_mod.DEFAULT_MAX_ROWS == 400
     assert drift_mod.DEFAULT_CUTOFF_ET == "16:40"
-    assert drift_mod.DEFAULT_R == 0.04
+    # The unused 4% constant was removed; no fallback rate exists.
+    assert not hasattr(drift_mod, "DEFAULT_R")
 
 
 def test_oserror_writes_fail_stub_and_exits_1(

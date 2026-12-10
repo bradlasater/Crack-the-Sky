@@ -148,12 +148,14 @@ CHAIN_CRR_STEPS = 51
 
 # A last-priced row whose trade printed more than this long before the as-of
 # is stale and skipped. Measured on 2026-09-01..04 at the canary's 16:40 ET
-# as-of: the freshest print in the warehouse is ~25 min old (the last sweep
-# before the cutoff is ~16:15 ET), so anything under ~30 min would skip
+# as-of: the freshest print in the warehouse is ~25 min old, because these
+# options stop trading at 16:15 ET and nothing can print after that (the
+# 16:35 EOD sweep only records it), so anything under ~30 min would skip
 # every row; the median traded SPY contract last printed ~7-25 h earlier;
 # and 74-100% of the session's below-intrinsic SPY put prints (issue #44)
-# were more than 60 min old. One hour clears the sweep cadence and catches
-# that population without needing the arbitrage violation to trigger first.
+# were more than 60 min old. One hour clears the gap after the close and
+# catches that population without needing the arbitrage violation to
+# trigger first.
 DEFAULT_MAX_TRADE_AGE_MIN = 60.0
 DEFAULT_MAX_TRADE_AGE_NS = int(DEFAULT_MAX_TRADE_AGE_MIN * 60 * 1e9)
 
@@ -632,7 +634,7 @@ def greeks_asof(
     American solver existed for an A/B comparison.
 
     ``moneyness`` (if set) skips strikes farther than that fraction of the
-    parity forward so a cron CRR pass can stay on an ATM slice.
+    parity forward so a scheduled CRR pass can stay on an ATM slice.
     ``max_rows`` (if set) caps **American CRR** rows only; remaining American
     names are European-priced so an SPX-first file concat cannot starve SPY.
     ``max_trade_age_ns`` skips last-priced rows whose trade stamp is older
@@ -903,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m pricing.from_market",
         description=(
-            "Prove warehouse → own IV → own Greeks on SPY/SPX/SPXW. "
+            "Prove warehouse → own IV → own Greeks on SPY/SPX/SPXW/VIX/VIXW. "
             "Vendor snapshot greeks/IV are diagnostics (own − vendor diffs), "
             "never pricing inputs. Market price is last_trade_price else "
             "day_close (no NBBO on this tier)."

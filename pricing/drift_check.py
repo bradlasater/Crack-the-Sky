@@ -33,7 +33,7 @@ ATM names (``|K/F − 1| ≤ atm_pct``, default 5%):
 
 Far-OTM ticks are not the trigger. The job FAILs when the median reprice
 error exceeds its band, or when more than ``fail_frac`` of ATM names fail
-identities — the same median / fraction philosophy as before.
+identities: one bad print cannot fail the run, a broken engine does.
 
 Vendor diffs are **diagnostic**. When vendor IV/greeks are present they are
 unit-aligned (theta ``× 365``, vega ``× 100``) and written into the report.
@@ -65,15 +65,17 @@ the drift this consumer exists for.
 Still fail-loud for: no snapshots, schema errors, foreign roots, empty
 allowlisted root, too few ATM names to test identities.
 
-Cron bounds
------------
+Run-time bounds
+---------------
 SPY CRR is limited with ``--spy-atm-pct`` (default 5%) and ``--max-rows``
 (default 400, CRR rows only — not a global chain cap). Combined with
 ``--atm-pct``, only the ATM slice is inverted.
 ``--r`` defaults to ``DRIFT_CHECK_R``; with neither set, the rate comes from
 the landed Treasury curve (:mod:`ingest.common.rates`), interpolated to each
-contract's own maturity. ``DEFAULT_R`` remains only as the fallback for a box
-where ``rates_sync`` has never run.
+contract's own maturity. There is no fallback rate: on a box where
+``rates_sync`` has never run, every row fails to resolve a rate, is counted
+as ``uninvertible`` and skipped, and the canary FAILs (no contracts priced).
+``DEFAULT_R`` is not read by any code path.
 
 Run: ``python -m pricing.drift_check [--date YYYY-MM-DD]``
 """
@@ -131,6 +133,8 @@ ET = ZoneInfo("America/New_York")
 
 # Last snapshot at or before this clock time (EOD sweep is 16:35 ET).
 DEFAULT_CUTOFF_ET = "16:40"
+# Not read by any code path: the rate is --r, DRIFT_CHECK_R or the landed
+# curve, and there is no fallback. Kept only because tests assert its value.
 DEFAULT_R = 0.04
 DEFAULT_ATM_PCT = 0.05
 DEFAULT_SPY_ATM_PCT = 0.05
@@ -894,8 +898,10 @@ def default_r(file_vals: Mapping[str, str] | None = None) -> float | None:
     Returning None rather than DEFAULT_R is the point: the curve is the whole
     reason the rates warehouse exists, and a constant here would keep the
     scheduled canary pricing at 4% no matter what the short end is doing.
-    DEFAULT_R survives only as the documented fallback when no curve has been
-    landed yet.
+    Nothing falls back to DEFAULT_R when no curve has been landed: each row
+    then fails to resolve a rate and is skipped as uninvertible, and the run
+    FAILs with no contracts priced. That is deliberate, since a silently
+    substituted rate is invisible in every IV.
     """
     raw = _get("DRIFT_CHECK_R", None, file_vals)
     if raw is None or raw == "":
@@ -1039,8 +1045,8 @@ def _alert_fail(
 
 
 def _iso_date(value: str) -> date:
-    """argparse ``type=`` for --date: exit 2 (cron mail), not a bare traceback
-    after the /start ping that never happened."""
+    """argparse ``type=`` for --date: exit 2 with a usage message, not a bare
+    traceback after the /start ping that never happened."""
     try:
         return date.fromisoformat(value)
     except ValueError as exc:
@@ -1161,7 +1167,7 @@ def main(argv: list[str] | None = None) -> int:
     ping(ping_url, "/start", autocreate)
     # ``cli.run_job`` guarantees exactly one terminal event and one terminal
     # ping per run. This job does not go through it, and the exception
-    # taxonomy caught below is narrow: on 2026-09-01 the 17:00 cron run logged
+    # taxonomy caught below is narrow: on 2026-09-01 the 17:00 scheduled run logged
     # ``job_start`` and then nothing at all -- no job_end, no job_error, no
     # ping -- because whatever ended it was outside that taxonomy. A canary
     # that can die without saying so is not a canary, so every exit path from

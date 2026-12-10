@@ -19,7 +19,9 @@ from datetime import date
 
 from marketdata.types import CallPut, Contract, ExerciseStyle
 
-# Longest-first: SPXW must win against SPX, VIXW against VIX.
+# Order is only the default order for CLIs and reports. It does not decide
+# parsing: _TICKER_RE below anchors the root on the expiry digits, so "SPX"
+# cannot match the start of an SPXW ticker, nor "VIX" a VIXW one.
 ALLOWED_ROOTS: tuple[str, ...] = ("SPY", "SPX", "SPXW", "VIX", "VIXW")
 MULTIPLIER: int = 100
 

@@ -2,7 +2,8 @@
 
 Connects to ``wss://delayed.massive.com/options`` (one connection only — the
 plan allows a single slot per asset class), authenticates, subscribes to
-**explicit** AM channels for every active SPY/SPX option contract and lands
+**explicit** AM channels for every active option contract on the chosen
+underlyings (default SPY and SPX, which brings in the SPXW weeklies) and lands
 every message as JSONL under ``raw/option_minute_bars_ws/dt=YYYY-MM-DD/``
 (rotated + gzipped hourly).
 
@@ -14,7 +15,8 @@ partition (run ``contracts_sync`` first); tickers are subscribed in chunks of
 ``SUBSCRIBE_CHUNK_SIZE`` per ``subscribe`` message (well under the 1MB frame
 limit) over the single connection, and fully re-subscribed on reconnect.
 
-Design notes (per SPEC verified facts):
+Design notes (facts verified against the live feed; the vendor constraints
+are listed in docs/ingest.html):
   * Messages arrive as JSON *arrays* of events keyed by ``ev``; AM events
     carry ``sym,v,av,op,vw,o,c,h,l,a,z,s,e`` (s/e = window start/end ns).
   * The server disconnects slow consumers, so the reader loop never blocks:
@@ -28,6 +30,9 @@ Design notes (per SPEC verified facts):
     5 minutes) instead of a reconnect loop.
   * Capture window: 09:25 ET -> ``market_gate.option_capture_end_et``
     (~16:35 ET). Outside the window the job exits 0 unless ``--force``.
+  * On a weekday holiday, and after an early-close capture, the job stays
+    up and pings ``ws_minute_bars_alive`` every 5 minutes until just after
+    15:55 ET, that check's last tick (see ``LIVENESS_LAST_TICK``).
   * ``--duration-minutes N`` overrides the window end (testing);
     ``--contracts-limit N`` caps the universe for tests (hot contracts
     first when a SPY reference price is available).
@@ -54,7 +59,7 @@ from typing import Any
 import websockets
 
 from ingest.common import market_gate
-from ingest.common.cli import build_parser, healthcheck_url, ping
+from ingest.common.cli import build_parser, healthcheck_url, owned_extra_checks, ping
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger, get_run_logger
 from ingest.jobs import (
@@ -88,6 +93,17 @@ STATS_INTERVAL_S = 300  # periodic ws_stats log cadence
 # scripts/setup_healthchecks.py for exactly which minutes are covered, which
 # are not, and why the tails are left to the run check.
 LIVENESS_JOB = "ws_minute_bars_alive"
+# The liveness check's schedule is "*/5 10-15 * * 1-5" (deploy/schedule.json),
+# so it expects a ping every 5 minutes until its last tick at 15:55, on every
+# weekday. On a weekday holiday there is no capture, and on an early close the
+# capture ends at 13:35. In both cases the job stays up and keeps pinging the
+# check until just past that last tick; otherwise the check pages on every
+# holiday and every early close. One ping is not enough: Healthchecks goes
+# down at (next expected tick after the last ping) + grace, so a single 09:25
+# ping covers only until about 10:10.
+LIVENESS_LAST_TICK = dtime(15, 55)
+# A ping after the last tick moves the next expected tick to the next morning.
+LIVENESS_HOLD_MARGIN = timedelta(minutes=2)
 BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 60.0
 
@@ -592,6 +608,98 @@ def _window(run_date: date, settings: Settings, force: bool,
     return end
 
 
+def _sleep(seconds: float) -> None:
+    """Sleep used by the liveness hold. Tests replace it to run instantly."""
+    time.sleep(seconds)
+
+
+def _hold_liveness(settings: Settings, run_date: date, logger: JsonlLogger,
+                   reason: str) -> int:
+    """Ping this job's extra checks every 5 minutes until the liveness
+    schedule's last tick has passed; return how many rounds were sent.
+
+    Used when there is no capture to send the stats-tick pings: a weekday
+    holiday, and the afternoon after an early close. It does nothing when
+    there is no check to ping (no ping key), when ``run_date`` is not today
+    (a ``--date`` run must not sit for days), or when the last tick has
+    already passed. A KeyboardInterrupt in the sleep stops it at once.
+    """
+    now = market_gate.now_et()
+    until = (datetime.combine(run_date, LIVENESS_LAST_TICK, tzinfo=market_gate.ET)
+             + LIVENESS_HOLD_MARGIN)
+    if run_date != now.date() or now >= until:
+        return 0
+    checks = owned_extra_checks(JOB)
+    targets = [healthcheck_url(settings, name) for name in checks]
+    targets = [(url, create) for url, create in targets if url]
+    if not targets:
+        return 0
+    logger.log("ws_liveness_hold", reason=reason, checks=list(checks),
+               until=until.isoformat())
+    rounds = 0
+    while True:
+        for url, create in targets:
+            ping(url, "", create,
+                 body=f"{LIVENESS_JOB} {reason}; no capture to report, "
+                      f"holding until {until:%H:%M} ET")
+        rounds += 1
+        remaining = (until - market_gate.now_et()).total_seconds()
+        if remaining <= 0:
+            break
+        _sleep(min(STATS_INTERVAL_S, remaining))
+    logger.log("ws_liveness_hold_end", rounds=rounds)
+    return rounds
+
+
+def _window_closed(run_date: date, settings: Settings, force: bool,
+                   duration_minutes: int | None) -> bool:
+    """True when :func:`_window` will say the capture window is over."""
+    if force or duration_minutes is not None:
+        return False
+    return market_gate.now_et() >= market_gate.option_capture_end_et(
+        run_date, settings.data_root)
+
+
+# The events that end a run in the run log. A crash logs job_error and no
+# job_end, so looking at job_end alone would let an earlier good run speak
+# for a later failed one.
+_TERMINAL_EVENTS = ("job_end", "job_error", "job_interrupted")
+
+
+def _ended_ok_today(logger: JsonlLogger) -> bool:
+    """True when the latest run that ended for this date ended with success.
+
+    systemd restarts this job 10 s after a failed exit. At the end of the
+    window that restart finds the window closed, and it used to ping success,
+    which turned the failed capture green 10 s after it paged. The run logs
+    for this date sit next to this run's own log, so read them: only when the
+    latest terminal event is a ``job_end`` with ``ok`` true may the run be
+    reported again as a success. A log written before ``job_end`` carried
+    ``ok`` counts as not successful, which only means no extra green ping.
+    """
+    if logger.path is None:
+        return False
+    last: dict[str, Any] | None = None
+
+    def epoch(path: Path) -> tuple[int, str]:
+        return (int(path.stem) if path.stem.isdigit() else -1, path.name)
+
+    for path in sorted(logger.path.parent.glob("*.log"), key=epoch):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("event") in _TERMINAL_EVENTS \
+                    and rec.get("job") == JOB:
+                last = rec
+    return bool(last and last.get("event") == "job_end" and last.get("ok") is True)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``python -m ingest.jobs.ws_minute_bars``."""
     parser = build_parser(JOB)
@@ -610,11 +718,21 @@ def main(argv: list[str] | None = None) -> int:
     # without them the one job that has historically produced nothing would
     # also be the one job that never reported.
     ping_url, autocreate = healthcheck_url(settings, JOB)
-    ping(ping_url, "/start", autocreate)
-    # Every exit path below must send a terminal ping. Several used not to --
-    # the market gate's SystemExit(0), a closed capture window, a missing
-    # contract universe, Ctrl-C, an unexpected exception -- and each of those
-    # left the check "started" until Healthchecks called it a hung run.
+    # A run that starts after the window closed, with no good capture logged
+    # for this date, has nothing to report (see the closed-window path
+    # below). It must not send /start either: a start with no terminal ping
+    # leaves the check "started", and Healthchecks pages a hung run hours later.
+    nothing_to_report = (
+        _window_closed(run_date, settings, args.force, args.duration_minutes)
+        and not _ended_ok_today(logger)
+    )
+    if not nothing_to_report:
+        ping(ping_url, "/start", autocreate)
+    # Every exit path below must send a terminal ping (except the one above
+    # that sent no /start). Several used not to -- the market gate's
+    # SystemExit(0), a closed capture window, a missing contract universe,
+    # Ctrl-C, an unexpected exception -- and each of those left the check
+    # "started" until Healthchecks called it a hung run.
     settled = False
 
     def settle(ok: bool, message: str) -> None:
@@ -628,11 +746,27 @@ def main(argv: list[str] | None = None) -> int:
         logger.log("job_start", job=JOB, date=run_date.isoformat(), force=args.force,
                    duration_minutes=args.duration_minutes,
                    contracts_limit=args.contracts_limit, underlying=args.underlying)
+        if (not args.force and args.duration_minutes is None
+                and market_gate.is_weekday(run_date)
+                and not market_gate.is_trading_day(run_date, settings.data_root)):
+            # A weekday holiday: the liveness check still expects pings until
+            # 15:55. The primary check is settled after the hold, by the
+            # market gate's SystemExit(0) below.
+            _hold_liveness(settings, run_date, logger, "market holiday")
         market_gate.require_trading_day(run_date, force=args.force,
                                         data_root=settings.data_root)
         deadline = _window(run_date, settings, args.force, args.duration_minutes, logger)
         if deadline is None:
-            settle(True, "capture window already closed for today")
+            # Exit 0 either way, so systemd stops restarting the unit. Ping
+            # success only when today's capture really ended well: this is
+            # also the path of the restart 10 s after a failed capture, and a
+            # green ping there would clear the page that capture just sent.
+            if _ended_ok_today(logger):
+                settle(True, "capture window already closed; today's capture ended ok")
+            else:
+                logger.log("ws_window_closed_unsettled",
+                           reason="no successful capture logged for this date; "
+                                  "leaving the check as the last run left it")
             return 0
         underlyings = parse_underlyings(args.underlying, DEFAULT_UNDERLYINGS)
         try:
@@ -658,8 +792,11 @@ def main(argv: list[str] | None = None) -> int:
             writer.stop()
             writer.join(timeout=30)
         duration_s = round(time.monotonic() - started, 3)
+        # ``ok`` is what a later run on the closed window reads back
+        # (see _ended_ok_today); it matches the terminal ping below.
+        ok = writer.rows_written > 0 and not writer.errors
         logger.log("job_end", job=JOB, rows=writer.rows_written, duration_s=duration_s,
-                   **stats)
+                   ok=ok, **stats)
         # A capture window that ends with zero rows is a failure, not a
         # success: the subscription ACKed and nothing arrived. So is any
         # record lost to a writer error: with later records landing, a green
@@ -671,13 +808,21 @@ def main(argv: list[str] | None = None) -> int:
         # any capture runs.
         if writer.rows_written == 0:
             settle(False, f"captured 0 rows in {duration_s}s; stats={stats}")
-            return 1
-        if writer.errors:
+            rc = 1
+        elif writer.errors:
             settle(False, f"lost {writer.errors} record(s) to writer errors; "
                           f"rows={writer.rows_written} in {duration_s}s; stats={stats}")
-            return 1
-        settle(True, f"ok: rows={writer.rows_written} in {duration_s}s; stats={stats}")
-        return 0
+            rc = 1
+        else:
+            settle(True, f"ok: rows={writer.rows_written} in {duration_s}s; stats={stats}")
+            rc = 0
+        if args.duration_minutes is None and not args.force:
+            # After an early close the capture ends at 13:35, but the
+            # liveness check expects pings until 15:55. The outcome is
+            # already settled above, so a /fail is not delayed by the hold.
+            # On a regular day the hold returns at once (16:35 is past 15:57).
+            _hold_liveness(settings, run_date, logger, "capture ended at the early close")
+        return rc
     except _FatalAuth as exc:
         logger.log("job_error", job=JOB, error=str(exc))
         settle(False, f"auth failure: {exc}")

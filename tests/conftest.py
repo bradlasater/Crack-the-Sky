@@ -60,7 +60,19 @@ _PRODUCTION_SECRETS = (
     "IBKR_FLEX_QUERY_ID",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
+    "MASSIVE_S3_ACCESS_KEY_ID",
+    "MASSIVE_S3_SECRET_ACCESS_KEY",
+    "DRIFT_ALERT_WEBHOOK",
 )
+
+# Paths and clock settings that change where a job reads and writes. The box
+# runs pytest next to the live .env and /data/massive, so an unpinned
+# DATA_ROOT or LOG_ROOT lets a test read real data or write real logs.
+# Settings.load() also exports DATA_ROOT and LOG_ROOT with os.environ.setdefault,
+# which outlives the test that called it; pinning them through monkeypatch
+# means teardown puts back the value from before the test, whatever the test
+# did in between.
+_PINNED_TZ_NAME = "America/New_York"
 
 
 class OfflineTestViolation(AssertionError):
@@ -69,9 +81,14 @@ class OfflineTestViolation(AssertionError):
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch, tmp_path) -> None:
-    """Scrub production credentials and refuse outbound network connections."""
+    """Scrub credentials, pin data paths and the clock zone, block the network."""
     for name in _PRODUCTION_SECRETS:
         monkeypatch.delenv(name, raising=False)
+
+    data_root = tmp_path / "data_root"
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    monkeypatch.setenv("LOG_ROOT", str(data_root / "logs"))
+    monkeypatch.setenv("TZ_NAME", _PINNED_TZ_NAME)
 
     # The shared rate-limit bucket is file-backed and defaults under DATA_ROOT;
     # keep tests out of the box's real state.

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 import pytest
 import requests
 
@@ -139,10 +140,50 @@ def test_interrupted_sweep_resumes_from_checkpoint(tmp_path, monkeypatch):
     assert summary["resumed"] == 2
 
     # All five bars land once each, and the checkpoint is cleaned up.
-    clean_part = tmp_path / "clean" / "option_day_bars" / "dt=2026-09-02"
-    assert list(clean_part.glob("*.parquet"))
+    assert _landed_tickers(tmp_path) == _TICKERS
     assert not (tmp_path / "_meta" / eod.CHECKPOINT_NAME).exists()
     assert not partial.exists()
+
+
+def _landed_tickers(data_root: Path) -> list[str]:
+    """Tickers of every clean day bar landed for the sweep date, sorted.
+
+    A file count alone passes when a resumed sweep lands a bar twice, which is
+    the exact failure the checkpoint exists to prevent.
+    """
+    clean_part = data_root / "clean" / "option_day_bars" / "dt=2026-09-02"
+    files = sorted(clean_part.glob("*.parquet"))
+    assert len(files) == 1, files
+    return sorted(pq.read_table(files[0]).column("ticker").to_pylist())
+
+
+def test_orphan_partial_bars_are_dropped_on_resume(tmp_path, monkeypatch):
+    """A crash can land between appending bars and saving the checkpoint.
+
+    The bars for that half-finished batch are then in the partial file, but
+    their tickers are not in ``done``, so the resumed run fetches them again.
+    Keeping the orphan bars as well would land those contracts twice.
+    """
+    _patch_universe(monkeypatch)
+    meta = tmp_path / "_meta"
+    meta.mkdir(parents=True)
+    (meta / eod.CHECKPOINT_NAME).write_text(
+        json.dumps({"run_date": "2026-09-02", "done": _TICKERS[:2]}),
+        encoding="utf-8",
+    )
+    bar = {"t": 1788321600000, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5,
+           "v": 100, "vw": 1.25, "n": 10}
+    # Two bars the checkpoint covers, and one orphan for the third ticker.
+    lines = [json.dumps({"ticker": t, **bar}) for t in _TICKERS[:3]]
+    (meta / eod.PARTIAL_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    client = _ScriptedClient()
+    summary = _run_sweep(tmp_path, monkeypatch, client)
+
+    assert client.calls == _TICKERS[2:], "the orphan's ticker is fetched again"
+    assert summary["rows"] == 5
+    assert summary["resumed"] == 2
+    assert _landed_tickers(tmp_path) == _TICKERS, "each contract lands exactly once"
 
 
 def test_checkpoint_for_another_date_is_ignored(tmp_path, monkeypatch):

@@ -382,12 +382,14 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
         errors=len(errors),
     )
 
-    # A quiet tape yields rows=0 and is fine; a run where EVERY ticker errored
-    # is an outage (lost entitlement, broken endpoint), and must not report
-    # success. One bad ticker still must not kill the run -- only 100%.
-    if tickers and len(errors) == len(tickers):
+    # A quiet tape yields rows=0 and is fine; a run where EVERY polled ticker
+    # errored is an outage (lost entitlement, broken endpoint), and must not
+    # report success. One bad ticker still must not kill the run -- only 100%.
+    # Compare with the due tickers, not the whole list: backoff skips some
+    # tickers on most slots, and a slot whose every poll failed learned nothing.
+    if due and len(errors) == len(due):
         raise RuntimeError(
-            f"every ticker poll failed ({len(errors)}/{len(tickers)}); "
+            f"every ticker poll failed ({len(errors)}/{len(due)}); "
             f"first: {errors[0]['error']}"
         )
 

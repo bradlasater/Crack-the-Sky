@@ -105,10 +105,12 @@ backtest reproducible only while both are recorded.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import math
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -419,7 +421,7 @@ class SliceFit:
 
 def fit_slice(
     ks: Any, ws: Any,
-    floor: Any = None, cal_grid: np.ndarray | None = None,
+    floor: Slice | SliceFit | None = None, cal_grid: np.ndarray | None = None,
 ) -> SliceFit:
     """Raw-SVI fit of one expiry's total variances; loud on thin input.
 
@@ -739,7 +741,7 @@ def _fit_expiry(
     expiry: str, dte: int, T: float, F: float, r: float,
     ks: list[float], ws: list[float],
     stamp: str, blas_threads: int | None,
-    floor: Any = None, cal_grid: np.ndarray | None = None,
+    floor: Slice | SliceFit | None = None, cal_grid: np.ndarray | None = None,
 ) -> Slice:
     """Fit one expiry's filtered OTM points and assemble its Slice.
 
@@ -766,7 +768,7 @@ def build_surfaces(
     d: date,
     roots: tuple[str, ...] = SURFACE_ROOTS,
     data_root: Path | str | None = None,
-    rate_fn: Any = None,
+    rate_fn: Callable[[date, float], float] | None = None,
     daycount: DayCount = DEFAULT_DAYCOUNT,
 ) -> dict[str, Surface]:
     """One Surface per root for a session; pure, so it is testable.
@@ -787,7 +789,7 @@ def build_surfaces(
             f"surface fits the European index roots {SURFACE_ROOTS}, got {bad}"
         )
     if rate_fn is None:
-        def rate_fn(as_of: date, T: float) -> float:  # noqa: ANN001
+        def rate_fn(as_of: date, T: float) -> float:
             return rate_for(as_of, T, data_root)
 
     # One pin for the whole session: every slice in the fit runs under the
@@ -971,7 +973,9 @@ def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
     return Surface.from_rows(filtered)
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     roots = tuple(parse_underlyings(args.underlying, list(SURFACE_ROOTS)))
 

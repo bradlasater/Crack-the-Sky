@@ -38,8 +38,10 @@ Run: ``python -m pricing.term_structure [--date YYYY-MM-DD] [--underlying SPXW,V
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -148,7 +150,7 @@ def build_rows(
     d: date,
     roots: tuple[str, ...] = OPTION_ROOTS,
     data_root: Path | str | None = None,
-    rate_fn: Any = None,
+    rate_fn: Callable[[date, float], float] | None = None,
     daycount: DayCount = DEFAULT_DAYCOUNT,
 ) -> list[dict[str, Any]]:
     """ATM term-structure records for one session; pure, so it is testable.
@@ -160,7 +162,7 @@ def build_rows(
     (SPX, VIX, VIXW) gets less of it than a PM one on the same expiry date.
     """
     if rate_fn is None:
-        def rate_fn(as_of: date, T: float) -> float:  # noqa: ANN001
+        def rate_fn(as_of: date, T: float) -> float:
             return rate_for(as_of, T, data_root)
 
     rows: list[dict[str, Any]] = []
@@ -312,7 +314,9 @@ class TermStructureError(RuntimeError):
     """Raised when a session yields nothing, so run_job exits 1 and pings /fail."""
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     roots = tuple(parse_underlyings(args.underlying, list(OPTION_ROOTS)))
 

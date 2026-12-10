@@ -33,6 +33,7 @@ trading day). Archive + calibration: ``scripts/build_spy_spot.py``.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -397,7 +398,9 @@ def build_for_date(
     )
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     row = build_for_date(settings, d)
     if row is None:

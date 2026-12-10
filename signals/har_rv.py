@@ -73,6 +73,7 @@ the row is pinned like the scheduled one. Archive:
 
 from __future__ import annotations
 
+import argparse
 import math
 import sys
 from collections.abc import Mapping, Sequence
@@ -331,7 +332,9 @@ def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     return path
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     rows = build_for_date(settings, d)
     if not rows:

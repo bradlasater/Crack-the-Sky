@@ -36,6 +36,13 @@ if [ $# -ne 2 ]; then
 fi
 START="$1"; END="$2"
 
+# Operator runs must not ping the production Healthchecks checks. The jobs
+# below read ./.env through Settings.load, and a value set in the environment
+# beats the file, so an empty key here means "no pings" for every job this
+# script starts. HEALTHCHECKS_PING_URL is emptied too: a legacy URL left in
+# .env without a key makes Settings.load refuse to start.
+export HEALTHCHECKS_PING_KEY= HEALTHCHECKS_PING_URL=
+
 # Validate the original arguments before any clamping or comparison below:
 # date -d accepts relative/noncanonical input ('today', '2026-1-1'), but the
 # loop and the range check compare the given strings lexically, so require

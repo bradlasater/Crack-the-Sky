@@ -18,6 +18,13 @@ cd "$(dirname "$0")/.."
 
 [ $# -eq 2 ] || { echo "usage: $0 START END   (YYYY-MM-DD)" >&2; exit 2; }
 START="$1"; END="$2"
+
+# Operator runs must not ping the production Healthchecks checks. The jobs
+# below read ./.env through Settings.load, and a value set in the environment
+# beats the file, so an empty key here means "no pings" for every job this
+# script starts. HEALTHCHECKS_PING_URL is emptied too: a legacy URL left in
+# .env without a key makes Settings.load refuse to start.
+export HEALTHCHECKS_PING_KEY= HEALTHCHECKS_PING_URL=
 PY="venv/bin/python"
 MIN_FREE_GB="${MIN_FREE_GB:-80}"
 # The environment wins over .env, as in backfill.sh and the Python jobs, so

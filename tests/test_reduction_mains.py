@@ -7,6 +7,9 @@ empty session must raise, so ``run_job`` exits 1 and pings ``/fail``;
 the partition. A refactor that returned ``{"rows": 0}`` on an empty session
 would keep a dead reduction green, so these tests call the real functions
 against a small warehouse on disk.
+
+``main()`` is tested for the ``--date`` default too: an explicit date in
+either argparse form must win.
 """
 
 from __future__ import annotations
@@ -194,3 +197,29 @@ def test_main_exits_1_and_pings_fail_on_an_empty_session(
         MODULES[job].main(["--date", DAY.isoformat(), "--force"])
     assert exc.value.code == 1
     assert pings[-1] == "/fail"
+
+
+# ---------------------------------------------------------------------------
+# main(): the --date default
+# ---------------------------------------------------------------------------
+
+
+def _capture_argv(mod: ModuleType, monkeypatch) -> dict:
+    seen: dict = {}
+    monkeypatch.setattr(mod, "run_job", lambda _job, _fn, argv: seen.setdefault("argv", argv))
+    return seen
+
+
+@pytest.mark.parametrize("job", sorted(MODULES))
+@pytest.mark.parametrize("argv", [
+    ["--date=2026-09-01"],
+    ["--date", "2026-09-01"],
+    ["--dry-run", "--date=2026-09-01"],
+])
+def test_an_explicit_date_is_not_overridden(job: str, argv: list[str], monkeypatch) -> None:
+    """``--date=D`` is one argv token. A bare ``"--date" in argv`` misses it,
+    the T-1 default is appended, and argparse keeps the last value: a manual
+    rebuild of D would build and overwrite T-1 instead."""
+    seen = _capture_argv(MODULES[job], monkeypatch)
+    MODULES[job].main(list(argv))
+    assert seen["argv"] == argv

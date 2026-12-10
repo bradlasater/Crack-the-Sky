@@ -1007,7 +1007,9 @@ def main(argv: list[str] | None = None) -> int:
     days neither pings a monitor nor trips the gate.
     """
     argv = list(argv) if argv is not None else sys.argv[1:]
-    if "--date" not in argv:
+    # "--date=X" is one argv token, so a bare membership test misses it; the
+    # appended default would then win, because argparse keeps the last value.
+    if not any(a == "--date" or a.startswith("--date=") for a in argv):
         prev = market_gate.previous_trading_day(market_gate.today_et())
         argv += ["--date", prev.isoformat()]
     return run_job(JOB, _main_fn, argv)  # run_job exits; return is for tests

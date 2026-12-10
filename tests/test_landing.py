@@ -172,3 +172,93 @@ def test_quarantine_prior_retries_after_a_lost_link_race(
     assert (dest / name).read_bytes() == b"winner"
     assert moved == [dest / "flatfile_pull-1788298047098.parquet"]
     assert moved[0].read_bytes() == b"ours"
+
+
+# ---------------------------------------------------------------------------
+# replace_clean
+# ---------------------------------------------------------------------------
+
+def _dividend(amount: float, ticker: str = "SPY") -> dict:
+    return {"ticker": ticker, "dividend_id": f"E{amount}", "cash_amount": amount,
+            "ex_dividend_date": "2026-09-18"}
+
+
+def _part(root: Path, dataset: str = "dividends") -> Path:
+    return root / "clean" / dataset / f"dt={DT.isoformat()}"
+
+
+def _quarantined(root: Path, dataset: str = "dividends") -> list[Path]:
+    dest = root / "_quarantine" / "refilter" / dataset / f"dt={DT.isoformat()}"
+    return sorted(dest.glob("*.parquet")) if dest.is_dir() else []
+
+
+def test_replace_clean_leaves_one_file_after_a_rerun(tmp_path: Path) -> None:
+    """A second run for the same day replaces the first instead of adding to it.
+
+    ``write_clean`` adds a new file each time, so a whole-partition read of a
+    retried day returned every row twice.
+    """
+    import pyarrow.parquet as pq
+
+    landing.replace_clean("dividends", DT, [_dividend(1.0)], "dividends_sync-SPY",
+                          data_root=tmp_path)
+    path = landing.replace_clean("dividends", DT, [_dividend(2.0)],
+                                 "dividends_sync-SPY", data_root=tmp_path)
+
+    assert sorted(_part(tmp_path).glob("*.parquet")) == [path]
+    assert pq.read_table(path).column("cash_amount").to_pylist() == [2.0]
+    assert len(_quarantined(tmp_path)) == 1, "the old file must stay recoverable"
+
+
+def test_replace_clean_leaves_other_jobs_files_alone(tmp_path: Path) -> None:
+    """Only this job's own files are replaced, even when the names share a prefix.
+
+    ``clean_files`` matches ``{job}-*.parquet``, so a job named
+    ``dividends_sync`` would also match ``dividends_sync-SPY-<ms>.parquet``.
+    One ticker's run must never move another ticker's data aside.
+    """
+    spy = landing.write_clean("dividends", DT, [_dividend(1.0)],
+                              job="dividends_sync-SPY", data_root=tmp_path)
+    spy_x = landing.write_clean("dividends", DT, [_dividend(3.0, "SPY-X")],
+                                job="dividends_sync-SPY-X", data_root=tmp_path)
+    other = landing.write_clean("dividends", DT, [_dividend(4.0)],
+                                job="backfill", data_root=tmp_path)
+
+    landing.replace_clean("dividends", DT, [_dividend(5.0)], "dividends_sync",
+                          data_root=tmp_path)
+    landing.replace_clean("dividends", DT, [_dividend(6.0)], "dividends_sync-SPY",
+                          data_root=tmp_path)
+
+    left = sorted(_part(tmp_path).glob("*.parquet"))
+    assert spy_x in left and other in left
+    assert spy not in left
+    assert [p.name for p in _quarantined(tmp_path)] == [spy.name]
+    assert len(left) == 4  # SPY-X, backfill, and the two replacements
+
+
+def test_replace_clean_keeps_the_old_file_when_the_write_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Write first, quarantine second: a failed write must not empty the day."""
+    first = landing.replace_clean("dividends", DT, [_dividend(1.0)],
+                                  "dividends_sync-SPY", data_root=tmp_path)
+
+    def _boom(*a, **k):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(landing, "write_clean", _boom)
+    with pytest.raises(OSError):
+        landing.replace_clean("dividends", DT, [_dividend(2.0)],
+                              "dividends_sync-SPY", data_root=tmp_path)
+    assert sorted(_part(tmp_path).glob("*.parquet")) == [first]
+    assert _quarantined(tmp_path) == []
+
+
+def test_replace_clean_refuses_append_only_datasets(tmp_path: Path) -> None:
+    """Refuse before writing, so nothing lands when the move would be refused."""
+    from ingest import schemas
+
+    dataset = sorted(schemas.APPEND_ONLY_DATASETS)[0]
+    with pytest.raises(ValueError, match="append-only"):
+        landing.replace_clean(dataset, DT, [], "backtester", data_root=tmp_path)
+    assert not (tmp_path / "clean").exists()

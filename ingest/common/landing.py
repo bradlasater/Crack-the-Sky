@@ -276,6 +276,47 @@ def quarantine_prior(
     return moved
 
 
+def _is_own_clean_file(path: Path, job: str) -> bool:
+    """True when ``path`` is named exactly ``{job}-{epoch_ms}.parquet``.
+
+    ``clean_files`` globs ``{job}-*.parquet``, and that also matches a longer
+    job name that starts with this one (``dividends_sync`` matches
+    ``dividends_sync-SPY-<ms>.parquet``). A replace must never move another
+    job's or another ticker's file aside, so it checks the full name.
+    """
+    stamp = path.name.removeprefix(f"{job}-").removesuffix(".parquet")
+    return path.name == f"{job}-{stamp}.parquet" and stamp.isascii() and stamp.isdigit()
+
+
+def replace_clean(
+    dataset: str,
+    dt: date | str,
+    records: Iterable[dict[str, Any]],
+    job: str,
+    data_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Write this job's output for one partition, replacing its earlier output.
+
+    ``write_clean`` adds a new file on every run, so a retry or a second run
+    for the same day leaves two files, and a whole-partition read returns
+    every row twice. This snapshots the job's files, writes the new one, and
+    only then quarantines the snapshot. The order matters: quarantining first
+    would leave the partition empty if the write failed.
+    """
+    if dataset in schemas.APPEND_ONLY_DATASETS:
+        # Check before the write: quarantine_prior would refuse after it, and
+        # the new file would already be on disk next to the old one.
+        raise ValueError(f"{dataset} is append-only; it cannot be replaced")
+    prior = [
+        p for p in clean_files(dataset, dt, job, data_root)
+        if _is_own_clean_file(p, job)
+    ]
+    path = write_clean(dataset, dt, records, job, data_root)
+    if prior:
+        quarantine_prior(dataset, dt, job, data_root, only=prior)
+    return path
+
+
 def meta_path(name: str, data_root: str | os.PathLike[str] | None = None) -> Path:
     """Return ``{DATA_ROOT}/_meta/{name}``, creating the _meta directory."""
     base = _data_root(data_root) / "_meta"

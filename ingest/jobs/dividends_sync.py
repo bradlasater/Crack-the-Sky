@@ -65,8 +65,14 @@ def _sync_dataset(
     raw_results = list(stream)
     records = [mapper(r) for r in raw_results]
     if not args.dry_run:
-        raw_path = landing.write_raw(dataset, run_date, raw_results, job=f"{JOB}-{ticker}")
-        clean_path = landing.write_clean(dataset, run_date, records, job=f"{JOB}-{ticker}")
+        job = f"{JOB}-{ticker}"
+        raw_path = landing.write_raw(dataset, run_date, raw_results, job=job,
+                                     data_root=settings.data_root)
+        # Each run lands the full history, so a second run on the same day
+        # must replace the first. Two files would make signals.spot count
+        # every dividend twice.
+        clean_path = landing.replace_clean(dataset, run_date, records, job,
+                                           data_root=settings.data_root)
         logger.log(
             "reference_synced",
             dataset=dataset,

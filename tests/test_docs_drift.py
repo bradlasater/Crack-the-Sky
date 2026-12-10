@@ -306,7 +306,12 @@ def test_latent_page_points_at_improvements() -> None:
     assert (REPO_ROOT / "IMPROVEMENTS.md").is_file()
     text = (DOCS_DIR / "latent.html").read_text()
     assert "IMPROVEMENTS.md" in text
-    assert "job_end" in text
+    # The open half-day pricing hole and the BLAS-pin hole must be listed.
+    assert "expiry_instant" in text
+    assert "blas_threads" in text
+    # The fixed cli.py reserved-key crash must not be listed as live again.
+    assert "crashes <code>job_end</code>" not in text
+    assert '<td class="job">ingest/common/cli.py</td>' not in text
     assert "massive-prune" in text
     assert "snapshot_sweep_all_chains" in text
     assert "fails the whole run" not in text

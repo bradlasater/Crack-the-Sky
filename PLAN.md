@@ -1,14 +1,15 @@
 # Crack the Sky — build plan
 
-Maps the target architecture (`preview.html`, the 16-box diagram dated
-2026-09-06) onto what this repo actually contains, and sequences the next
-few weeks of work. Companion docs:
+Maps the target architecture (the 16-box diagram dated 2026-09-06, now in
+`docs/architecture.html`) onto what this repo actually contains, and
+sequences the next few weeks of work. Companion docs:
 
 - `docs/not-built.html` — the absence ledger (what is *not* in the tree).
 - `docs/latent.html` + `IMPROVEMENTS.md` — presence with known failure modes;
   the fix backlog, not the build backlog. This plan is the build backlog.
-- `preview.html` — the target. Open in a browser; it is the source of the
-  box names used below.
+- `docs/architecture.html` — the target. Open in a browser; it is the source
+  of the box names used below. (The diagram was first drawn in a
+  `preview.html` that is not in this repo.)
 
 Status legend: **built** (runs today) · **partial** (something real exists,
 the box's job is not done) · **missing** (no code) · **blocked** (needs an
@@ -118,6 +119,6 @@ job or a script, not just a module.
 **Explicitly not these two weeks:** anything in the trading-control column
 (risk engine, OMS, ledger, kill switches). All are blocked on decisions
 1–3 and none is load-bearing for proving edge. Also keep one eye on
-`IMPROVEMENTS.md` — several latent items (cronjob exit-99 collision,
-`snapshot_sweep` partial-chain failure, unmonitored `prune`) are cheap
-fixes worth interleaving when a build item is soaking.
+`IMPROVEMENTS.md` — its open items (half-day `expiry_instant` pricing on the
+live path, the BLAS pin that `.env` can override) are worth interleaving when
+a build item is soaking.

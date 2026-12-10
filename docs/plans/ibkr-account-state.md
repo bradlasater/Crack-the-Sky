@@ -9,6 +9,11 @@ Phases 2 and 3 are sketched, not designed.
 Status: **draft — nothing built. Decision 0 blocks everything; decisions 1–3
 need your call.**
 
+**Update 2026-09-22:** decision 0 is closed. `box.yml` no longer has a
+`pull_request` trigger, and the `live` job keeps a same-repo `if:` guard (see
+item 1 of `docs/plans/outstanding-corrections.md`). Nothing in phase 1 is
+built yet, and decisions 1–3 still need your call.
+
 ---
 
 ## What happened

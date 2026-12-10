@@ -64,13 +64,12 @@
 
       <h2 id="latent-source">Source of truth</h2>
       <p>
-        These are in the tree — not missing files. They were found in the
-        2026-09-02 audit and <strong>deliberately not fixed</strong>: each
-        needs an owner decision, spans a module boundary, or is too invasive
-        for a conservative pass. The running list is
-        <code>IMPROVEMENTS.md</code> at the repo root. This page is the desk
-        index of the ones that change how you read a green check or a red day.
-        If the markdown and this page disagree, the markdown wins.
+        These are in the tree — not missing files. Each one is a known failure
+        mode that is still open, because it needs an owner decision, spans a
+        module boundary, or is too invasive for a small fix. The running list
+        is <code>IMPROVEMENTS.md</code> at the repo root. This page is the desk
+        index of the open ones that change how you read a green check or a
+        red day. If the markdown and this page disagree, the markdown wins.
       </p>
       <p>
         Contrast <a href="not-built.html">not built</a>: that page is absence.
@@ -84,44 +83,22 @@
         </thead>
         <tbody>
           <tr>
-            <td class="job">ingest/common/cli.py</td>
-            <td>A job whose summary dict contains a reserved key (<code>rows</code>, <code>bytes</code>, <code>job</code>, <code>duration_s</code>) crashes <code>job_end</code> logging <em>after</em> succeeding → <code>job_error</code> + a <code>/fail</code> ping. Latent today.</td>
-          </tr>
-          <tr>
-            <td class="job">ws_minute_bars</td>
-            <td>A 0-row capture pings Healthchecks <code>/fail</code> but <code>main</code> still exits 0. Exit code and monitoring disagree.</td>
-          </tr>
-          <tr>
-            <td class="job">grouped_daily</td>
-            <td>Empty <code>records</code> on a trading day logs <code>grouped_empty</code> and exits 0 (green healthcheck).</td>
-          </tr>
-          <tr>
-            <td class="job">scripts/cronjob.sh</td>
-            <td><strong>fixed</strong>: the lock is taken on fd 9 before the command runs, so an exit 99 from the job is no longer misreported as <code>job_skipped</code>.</td>
-          </tr>
-          <tr>
-            <td class="job">snapshot_sweep</td>
-            <td><strong>fixed</strong>: chains fail independently. One bad chain is recorded and the rest still land; the run fails only when every chain does. <code>snapshot_sweep_all_chains</code> is pinged only on a fully clean sweep, so a chain down longer than the grace pages by absence.</td>
+            <td class="job">pricing/from_market.py</td>
+            <td><code>expiry_instant</code> and <code>year_fraction</code> can take a session calendar that moves a PM-settled expiry to the 13:00 ET early close, but no production caller passes one yet. So on a half day (2026-11-27, 2026-12-24) every SPY/SPXW contract that expires that day gets three hours of vol time that never traded, and it prices as live for three hours after it has settled. Nothing fails; the numbers are wrong. AM-settled roots are not affected. The fix is step 4 of <code>docs/plans/trading-day-calendar.md</code>.</td>
           </tr>
         </tbody>
       </table>
 
       <h2 id="latent-monitor">Monitoring</h2>
-      <table>
-        <thead>
-          <tr><th>Where</th><th>What happens</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td class="job">prune</td>
-            <td><strong>fixed</strong>: monthly <code>prune_raw.sh --apply</code> has a Healthchecks check. <code>cronjob.sh</code> pings it for <code>bash *.sh</code> jobs; the generated unit has <code>OnFailure=massive-alert@massive-prune</code>. See <a href="red-day.html#red-disk">red day / disk</a>.</td>
-          </tr>
-          <tr>
-            <td class="job">drift_check --date</td>
-            <td><code>date.fromisoformat</code> runs before the logger and the <code>/start</code> ping, so a malformed <code>--date</code> dies with a bare traceback and no Healthchecks signal.</td>
-          </tr>
-        </tbody>
-      </table>
+      <p>
+        No open item. The monitoring gaps from the audit are fixed: the monthly
+        <code>prune</code> job has its own check, <code>massive-prune</code>
+        (see <a href="red-day.html#red-disk">red day / disk</a>);
+        <code>drift_check --date</code> rejects a bad date with exit 2 before
+        anything runs; and <code>snapshot_sweep_all_chains</code> is pinged only
+        on a fully clean sweep, so a chain that stays down longer than the
+        grace pages by absence.
+      </p>
 
       <h2 id="latent-ops">Ops / consistency</h2>
       <table>
@@ -130,26 +107,26 @@
         </thead>
         <tbody>
           <tr>
-            <td class="job">coverage_audit + schedule</td>
-            <td>On 13:00 early-close days the sweep cadence still runs to 16:30, so ~178 post-close sweeps read as stray and the 13:32–16:30 window is unchecked. Do not repair those strays — <a href="red-day.html#red-early">red day / early close</a>.</td>
-          </tr>
-          <tr>
-            <td class="job">coverage_audit / reconcile T-1</td>
-            <td>Default T-1 is computed without <code>data_root</code> (unlike <code>history_audit</code>), so a non-standard <code>DATA_ROOT</code> picks T-1 against the wrong holiday calendar.</td>
-          </tr>
-          <tr>
-            <td class="job">marketdata.opra vs ingest.jobs</td>
-            <td>Two OPRA year-pivot decoders disagree on <code>yy >= 80</code> (19xx vs 20xx). Unreachable at today's roots; hoist one shared decoder before the universe widens.</td>
+            <td class="job">scripts/cronjob.sh</td>
+            <td>The SVI fit lands on different parameters at a different BLAS thread count, so the pin of 8 threads is what makes <code>vol_surface</code> reproducible. But the pin is a fallback (<code>: "${VAR:=8}"</code>), and the units load <code>.env</code>. A thread variable added to <code>.env</code> would quietly change every scheduled fit while the source still says 8. Only <code>vol_surface</code> and <code>rv_forecast</code> record the count in <code>blas_threads</code>. <code>.env</code> sets no thread variable today.</td>
           </tr>
         </tbody>
       </table>
       <p>
-        Also in <code>IMPROVEMENTS.md</code> and not copied here: the
-        unbounded <code>trades_cursor.json</code>, first-run
-        <code>contracts_sync</code> baseline, CRR shared-bump cost, holiday
-        cache with no mtime check, and the macOS-vs-Ubuntu
-        <code>test_prune_raw</code> coreutils split. Read the file when
-        touching those modules.
+        Fixed since the audit, and now only in <code>IMPROVEMENTS.md</code>:
+        the reserved-key crash in <code>ingest/common/cli.py</code>,
+        <code>ws_minute_bars</code> exiting 0 after a 0-row capture,
+        <code>grouped_daily</code> staying green with none of its tickers,
+        the <code>cronjob.sh</code> exit-99 collision, the early-close stray
+        sweeps (now a separate <code>post_close</code> bucket), the
+        <code>coverage_audit</code> / <code>reconcile</code> T-1 root (only
+        those two jobs; <code>IMPROVEMENTS.md</code> lists the others), the
+        unpinned <code>vol_surface</code> archive (rebuilt at 8 threads on
+        2026-09-08), the two
+        OPRA year decoders, and the smaller items (<code>trades_cursor.json</code>
+        growth, the first-run <code>contracts_sync</code> baseline, CRR bump
+        cost, the holiday cache, the macOS coreutils split). Read the file
+        when you touch those modules.
       </p>
 
       <footer>

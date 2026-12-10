@@ -97,3 +97,27 @@ def test_multi_source_dataset_needs_src_before_the_missing_shortcut(tmp_path: Pa
     with pytest.raises(catalog.CatalogError, match="src="):
         read_partition(settings, "option_trades", DAY)
     assert read_partition(settings, "option_trades", DAY, src="rest") == []
+
+
+def test_a_malformed_sibling_partition_does_not_break_this_read(tmp_path: Path) -> None:
+    """Only the asked-for date is read. A stray folder for another date is
+    coverage_audit's business, not a reason to fail an unrelated poll."""
+    landing.write_clean("splits", DAY, [_split("SPY")], job="t", data_root=tmp_path)
+    (tmp_path / "clean" / "splits" / "dt=not-a-date").mkdir()
+    settings = _settings(tmp_path)
+    assert [r["ticker"] for r in read_partition(settings, "splits", DAY)] == ["SPY"]
+    assert read_partition(settings, "splits", date(2026, 9, 3)) == []
+
+
+def test_one_read_does_not_list_the_whole_dataset(tmp_path: Path, monkeypatch) -> None:
+    """Listing every partition to answer for one date made a loop over N
+    dates cost N^2 directory reads."""
+    landing.write_clean("splits", DAY, [_split("SPY")], job="t", data_root=tmp_path)
+
+    def _no_listing(*a, **k):
+        raise AssertionError("read_partition listed the whole dataset")
+
+    monkeypatch.setattr(catalog, "list_partitions", _no_listing)
+    settings = _settings(tmp_path)
+    assert len(read_partition(settings, "splits", DAY)) == 1
+    assert read_partition(settings, "splits", date(2026, 9, 3)) == []

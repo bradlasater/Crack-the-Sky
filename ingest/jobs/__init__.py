@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 from ingest.common import market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
+from ingest.schemas import SCHEMAS
 from marketdata import catalog
 from marketdata.opra import expiry_year
 
@@ -149,10 +150,19 @@ def read_partition(
     -- and for ``catalog.MULTI_SOURCE_DATASETS`` read without an explicit
     ``src``.
     """
-    # Before the shortcut, not after: an invalid dataset/src pairing must fail
-    # the same way whether or not that date happens to have landed yet.
+    # Before the shortcut, not after: an invalid dataset/src pairing, or a
+    # dataset name with no schema, must fail the same way whether or not that
+    # date happens to have landed yet.
     catalog.check_src(dataset, src)
-    if dt not in partition_dates(settings, dataset):
+    if dataset not in SCHEMAS:
+        raise catalog.CatalogError(
+            f"unknown dataset {dataset!r}; known: {sorted(SCHEMAS)}"
+        )
+    # Look at this one folder only. Listing every partition to answer for a
+    # single date made a loop over N dates cost N^2 directory reads, and let a
+    # malformed folder for some other date fail this read.
+    part = Path(settings.data_root) / "clean" / dataset / f"dt={dt.isoformat()}"
+    if not part.is_dir():
         return []
     return catalog.read_partition(dataset, dt, settings.data_root, src=src).to_pylist()
 

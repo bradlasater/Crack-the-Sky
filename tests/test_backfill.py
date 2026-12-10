@@ -174,14 +174,50 @@ def test_parallel_workers_pull_every_date_once(tmp_path: Path, stub_py: Path) ->
     )
 
 
-def test_a_failed_date_does_not_stop_the_batch(tmp_path: Path, stub_py: Path) -> None:
+@pytest.mark.parametrize("workers", ["1", "3"])
+def test_a_failed_date_does_not_stop_the_batch(
+    tmp_path: Path, stub_py: Path, workers: str
+) -> None:
+    """Every date still runs, but the batch must not report success.
+
+    The script used to print "done" and exit 0 here, so a cron log or an
+    operator who missed one "continuing" line saw a complete backfill.
+    """
     proc = _run(
         tmp_path, "2026-08-24", "2026-08-26", stub_py,
-        BACKFILL_WORKERS="3", STUB_FAIL_DATE="2026-08-25",
+        BACKFILL_WORKERS=workers, STUB_FAIL_DATE="2026-08-25",
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 1, proc.stderr
     assert sorted(_calls(tmp_path)) == ["2026-08-24", "2026-08-25", "2026-08-26"]
     assert "continuing" in proc.stdout
+    assert "[backfill]   failed: 2026-08-25" in proc.stderr
+    assert "failed: 2026-08-24" not in proc.stderr
+    assert "failed: 2026-08-26" not in proc.stderr
+    assert "[backfill] done" not in proc.stdout
+
+
+@pytest.mark.parametrize("workers", ["1", "3"])
+def test_every_failed_date_is_listed(tmp_path: Path, workers: str) -> None:
+    stub = tmp_path / "always-fails"
+    stub.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+    stub.chmod(0o755)
+    proc = _run(tmp_path, "2026-08-24", "2026-08-26", stub, BACKFILL_WORKERS=workers)
+    assert proc.returncode == 1
+    listed = [line.split()[-1] for line in proc.stderr.splitlines() if "failed: " in line]
+    assert listed == ["2026-08-24", "2026-08-25", "2026-08-26"]
+    assert "exited 3" in proc.stdout
+
+
+@pytest.mark.parametrize("workers", ["1", "3"])
+def test_low_disk_aborts_before_pulling(tmp_path: Path, stub_py: Path, workers: str) -> None:
+    """The low-disk abort still stops the batch, in both modes."""
+    proc = _run(
+        tmp_path, "2026-08-24", "2026-08-26", stub_py,
+        BACKFILL_WORKERS=workers, MIN_FREE_GB="999999999",
+    )
+    assert proc.returncode == 1
+    assert "ABORT" in proc.stderr
+    assert _calls(tmp_path) == []
 
 
 @pytest.mark.parametrize("workers", ["0", "00", "-1", "abc"])

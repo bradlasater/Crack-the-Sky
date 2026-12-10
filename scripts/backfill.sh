@@ -7,7 +7,9 @@
 # all parsed to zero rows is NOT done and is re-pulled, not skipped forever.
 # Weekends/holidays are skipped by the job's market gate (quiet exit 0).
 # Dates outside the plan's history window log flatfile_not_entitled and are
-# skipped, not fatal.
+# skipped, not fatal. A date whose pull fails does not stop the batch, but the
+# failed dates are listed at the end and the script exits 1, so a partial
+# backfill never reports "done".
 #
 # Runs NEWEST-FIRST by default. If the run is interrupted you keep the recent
 # history, which is what a 5-45 day horizon model actually needs.
@@ -92,7 +94,11 @@ free_gb() { df -BG --output=avail "$DATA_ROOT" 2>/dev/null | tail -1 | tr -dc '0
 # check counted entries regardless of rows_kept, so a date whose three files
 # parsed to zero SPY/SPX rows was treated as done and skipped forever.
 MANIFEST_INDEX="$(mktemp)"
-trap 'rm -f "$MANIFEST_INDEX"' EXIT
+# One line per date whose pull failed. A file, not an array, because in the
+# parallel mode each date runs in its own xargs child shell; a short line
+# appended with >> is written in one go, so workers cannot mix their lines.
+FAILED_LIST="$(mktemp)"
+trap 'rm -f "$MANIFEST_INDEX" "$FAILED_LIST"' EXIT
 if [ -f "$MANIFEST" ]; then
     python3 - "$MANIFEST" > "$MANIFEST_INDEX" <<'PY'
 import json, sys
@@ -146,9 +152,11 @@ if [ "${#todo[@]}" -eq 0 ]; then
 fi
 
 run_one() {
-    # Pull one date. A per-date failure is logged and swallowed so one bad
-    # date never sinks the batch; only the low-disk abort propagates (255).
-    d="$1"
+    # Pull one date. A per-date failure is logged and recorded in
+    # $FAILED_LIST but does not stop the batch; only the low-disk abort
+    # propagates (255). The failures are reported, and turn the exit status
+    # non-zero, once every date has had its turn.
+    local d="$1" rc=0
     avail="$(free_gb)"; avail="${avail:-0}"
     if [ "$avail" -lt "$MIN_FREE_GB" ]; then
         echo "[backfill] ABORT: only ${avail}GB free on $DATA_ROOT (min ${MIN_FREE_GB}GB)" >&2
@@ -156,9 +164,21 @@ run_one() {
         return 255
     fi
     echo "[backfill] $d  [${avail}GB free]"
-    "$PY" -m ingest.jobs.flatfile_pull --date "$d" || \
-        echo "[backfill] $d flatfile_pull exited $? — continuing"
+    "$PY" -m ingest.jobs.flatfile_pull --date "$d" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "[backfill] $d flatfile_pull exited $rc — continuing"
+        echo "$d" >> "$FAILED_LIST"
+    fi
     sleep "$SLEEP_BETWEEN_DAYS"
+}
+
+report_failed() {
+    # A partial backfill must not look like a complete one: list the dates
+    # that failed so they can be retried, and return non-zero if there were any.
+    [ -s "$FAILED_LIST" ] || return 0
+    echo "[backfill] $(wc -l < "$FAILED_LIST") date(s) FAILED; re-run the same command to retry them:" >&2
+    sort "$FAILED_LIST" | sed 's/^/[backfill]   failed: /' >&2
+    return 1
 }
 
 if [ "$WORKERS" -eq 1 ]; then
@@ -166,11 +186,11 @@ if [ "$WORKERS" -eq 1 ]; then
     for d in ${todo[@]+"${todo[@]}"}; do
         i=$((i + 1))
         echo "[backfill] ($i/${#todo[@]})"
-        run_one "$d" || exit 1
+        run_one "$d" || { report_failed || true; exit 1; }
     done
 else
     export -f run_one free_gb
-    export DATA_ROOT MIN_FREE_GB PY SLEEP_BETWEEN_DAYS
+    export DATA_ROOT MIN_FREE_GB PY SLEEP_BETWEEN_DAYS FAILED_LIST
     rc=0
     # A worker's 255 (low disk) makes GNU xargs stop launching new dates and
     # exit nonzero; pulls already in flight still finish their current date
@@ -178,7 +198,12 @@ else
     printf '%s\n' "${todo[@]}" | xargs -r -P "$WORKERS" -n 1 bash -c 'run_one "$1"' _ || rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "[backfill] aborted (worker exit $rc); resume with the same command" >&2
+        report_failed || true
         exit 1
     fi
+fi
+if ! report_failed; then
+    echo "[backfill] INCOMPLETE ($START .. $END, $ORDER-first)" >&2
+    exit 1
 fi
 echo "[backfill] done ($START .. $END, $ORDER-first)"

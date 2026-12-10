@@ -64,6 +64,12 @@ OK, GAP, PARTIAL, HOLIDAY, UNKNOWN = "OK", "GAP", "PARTIAL", "HOLIDAY", "UNKNOWN
 # Verdicts that mean data we should have is not there.
 BAD = (GAP, PARTIAL)
 
+# A vendor 404 counts as a holiday only for a day at least this many calendar
+# days old. For a newer day it can just mean the file is not published yet
+# (it normally comes out around 11:00 ET the next day). A week leaves room
+# for a long weekend and a vendor that is several days late.
+HOLIDAY_MIN_AGE_DAYS = 7
+
 
 @dataclass
 class DayStatus:
@@ -149,6 +155,7 @@ def audit_range(
     calendar = load_calendar(settings.data_root)
     statuses: list[DayStatus] = []
     s3 = None
+    today = market_gate.today_et()
 
     for d in candidate_days(start, end):
         present = {ds: _partition_has_rows(settings, ds, d) for ds in CLEAN_DATASETS}
@@ -167,11 +174,18 @@ def audit_range(
             if s3 is None:
                 from ingest.common.s3 import s3_client
                 s3 = s3_client(settings) if s3_factory is None else s3_factory()
-            known = _vendor_has_session(s3, settings.massive_s3_bucket, d)
+            answer = _vendor_has_session(s3, settings.massive_s3_bucket, d)
+            # Too recent to call it a holiday: the file may simply not be
+            # published yet. Saving False would stop this day from ever being
+            # asked about again, so a hole here could never turn into a GAP.
+            # Leave it UNKNOWN and ask again on the next run.
+            too_recent = answer is False and (today - d).days < HOLIDAY_MIN_AGE_DAYS
+            known = None if too_recent else answer
             if known is not None:
                 calendar[d.isoformat()] = known
             if logger is not None:
-                logger.log("history_probe", date=d.isoformat(), session=known)
+                logger.log("history_probe", date=d.isoformat(), session=answer,
+                           too_recent=too_recent)
 
         if known is True:
             statuses.append(DayStatus(d, GAP, present))

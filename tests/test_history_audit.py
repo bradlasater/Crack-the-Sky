@@ -173,6 +173,53 @@ def test_non_404_error_is_unknown_not_holiday(tmp_path: Path) -> None:
     assert "2023-02-15" not in calendar, "an ambiguous answer must not be cached"
 
 
+def test_a_recent_404_is_unknown_and_not_cached(tmp_path: Path, monkeypatch) -> None:
+    """A 404 for a recent day may only mean "not published yet".
+
+    Saving it as a holiday would stop the day from ever being asked about
+    again, so a later publish would never turn it into a GAP.
+    """
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions=set())
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 10), date(2026, 9, 15),
+        _logger(), s3_factory=lambda: s3,
+    )
+    # 09-10 (6 days old) .. 09-15 (1 day old): every one is too recent.
+    assert [s.verdict for s in statuses] == [ha.UNKNOWN] * 4
+    assert not any(day.startswith("2026-09-1") for day in calendar)
+
+
+def test_a_404_a_week_old_is_still_a_holiday(tmp_path: Path, monkeypatch) -> None:
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions=set())
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 8), date(2026, 9, 9),
+        _logger(), s3_factory=lambda: s3,
+    )
+    # 09-08 is 8 days old and 09-09 exactly 7: old enough to trust.
+    assert [s.verdict for s in statuses] == [ha.HOLIDAY, ha.HOLIDAY]
+    assert calendar["2026-09-08"] is False and calendar["2026-09-09"] is False
+
+
+def test_a_recent_200_is_still_cached_as_a_session(tmp_path: Path, monkeypatch) -> None:
+    """Only the "closed" answer can change later; "open" is final at once."""
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions={"2026-09-15"})
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 15), date(2026, 9, 15),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert [s.verdict for s in statuses] == [ha.GAP]
+    assert calendar["2026-09-15"] is True
+
+
 def test_offline_reports_unknown_rather_than_reaching_out(tmp_path: Path) -> None:
     statuses, _ = ha.audit_range(
         _settings(tmp_path), date(2023, 2, 15), date(2023, 2, 15),

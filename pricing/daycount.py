@@ -24,9 +24,10 @@ On the day-bar path only the rate *tenor* is separate: ``term_structure`` and
 fit T. The discount *factor* still uses vol time. The Black-76 inversion
 (``term_structure._invert``, with ``S = F`` so ``q = r``) prices
 ``e^(-rT) * Black(F, K, T)`` with the one T it is given, and that T is vol
-time. The relative price error is ``r * (T_vol - T_money)``, under 1e-4 at
-the short end and far below the noise in a day-bar close, so it is accepted
-for now. On the live path the two are fully fused:
+time. The relative price error is ``r * |T_vol - T_money|``: about 2e-4 at
+most at the short end, where a weekend makes the two differ most (Friday to
+a Monday expiry at r = 4.5%), and smaller further out. That is below the
+noise in a day-bar close, so it is accepted for now. On the live path the two are fully fused:
 ``from_market.year_fraction`` feeds one value to both. Splitting that is its
 own change.
 
@@ -37,10 +38,24 @@ open can move its payoff. Callers pass ``am_settled=True`` for those roots
 (:func:`is_am_settled` reads ``marketdata.opra.SETTLEMENT_ET``), and each
 convention stops at settlement in its own units: a session count leaves out
 the expiry-day session, ACT/365 leaves out the 6.5 hours from 09:30 to the
-16:00 close. The row stamp still names only the convention. The settlement
-side is fixed by the row's ``underlying``, so ``(daycount, underlying)``
-says exactly how ``t_years`` was counted, and a new stamp value would break
-every reader that checks for the two known ones.
+16:00 close.
+
+The session rule is a simplification. A session in a close-to-close count
+also carries the overnight move into it, and an AM settlement still sees the
+overnight move into its opening print. A session count has no unit smaller
+than one session, so that part is dropped. The effect is that an AM row's T
+is a little too short, and the last day before an AM expiry has zero vol
+time and is skipped. A fractional overnight share would need an estimate
+that nothing in the repo records yet. ACT/365 counts hours, so it keeps the
+overnight and cuts only at the 09:30 settlement.
+
+The row stamp still names only the convention. The settlement side is fixed
+by the row's ``underlying``, so in a partition built with this rule
+``(daycount, underlying)`` says how ``t_years`` was counted. A new stamp
+value would break every reader that checks for the two known ones. Rows
+built before the rule existed counted the AM expiry session under the same
+stamps, so the AM roots' ``atm_term_structure`` and ``vol_surface`` history
+must be rebuilt rather than mixed.
 
 Not to be confused with ``GreeksConventions.trading_days`` in
 ``pricing.conventions``: that 252 only rescales theta *output* units in

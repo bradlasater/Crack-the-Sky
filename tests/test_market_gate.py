@@ -166,6 +166,53 @@ def test_cache_recovers_when_the_file_appears(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# save_calendar: trading_days.json is replaced whole, never rewritten in place
+# ---------------------------------------------------------------------------
+
+def test_save_calendar_bytes_are_unchanged(tmp_path: Path) -> None:
+    path = market_gate.save_calendar({"2023-01-17": True, "2023-01-16": False}, tmp_path)
+    assert path == tmp_path / "_meta" / market_gate.CALENDAR_NAME
+    assert path.read_bytes() == b'{\n  "2023-01-16": false,\n  "2023-01-17": true\n}\n'
+    assert market_gate.load_calendar(tmp_path) == {"2023-01-16": False, "2023-01-17": True}
+
+
+def test_save_calendar_never_writes_the_live_file_in_place(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """pricing.calendar reads this file. Writing it in place means a crash
+    mid-write leaves broken JSON, which load_calendar reads as "no history"."""
+    market_gate.save_calendar({"2023-01-16": False}, tmp_path)
+    target = tmp_path / "_meta" / market_gate.CALENDAR_NAME
+    real_write_text = Path.write_text
+
+    def guarded(self: Path, *args, **kwargs):
+        if self == target:
+            raise AssertionError("save_calendar wrote the live file in place")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", guarded)
+    market_gate.save_calendar({"2023-01-16": False, "2023-01-17": True}, tmp_path)
+    assert market_gate.load_calendar(tmp_path) == {"2023-01-16": False, "2023-01-17": True}
+
+
+def test_a_failed_save_keeps_the_old_calendar_and_no_temp_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    market_gate.save_calendar({"2023-01-16": False}, tmp_path)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(market_gate.os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        market_gate.save_calendar({"2023-01-17": True}, tmp_path)
+    assert market_gate.load_calendar(tmp_path) == {"2023-01-16": False}
+    assert sorted(p.name for p in (tmp_path / "_meta").iterdir()) == [
+        market_gate.CALENDAR_NAME
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Weekend-only schedule entries vs. the gate
 # ---------------------------------------------------------------------------
 #

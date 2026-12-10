@@ -18,8 +18,8 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from ingest.common import landing, market_gate, ratelimit
-from ingest.common.cli import run_job
+from ingest.common import landing, ratelimit
+from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.http_client import MassiveClient
 from ingest.common.logging_utils import JsonlLogger
@@ -85,9 +85,8 @@ def main(argv: list[str] | None = None) -> None:
     """
     argv, prev = strip_flag(list(sys.argv[1:] if argv is None else argv),
                             "--prev-trading-day")
-    # "--date=X" is a single argv token; see flatfile_pull.main.
-    if prev and not any(a == "--date" or a.startswith("--date=") for a in argv):
-        argv += ["--date", market_gate.previous_trading_day(market_gate.today_et()).isoformat()]
+    if prev:
+        argv = with_default_date(argv)
     run_job(JOB, _main_fn, argv)
 
 

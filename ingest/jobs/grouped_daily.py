@@ -18,8 +18,8 @@ from __future__ import annotations
 import sys
 from typing import Any
 
-from ingest.common import landing, market_gate, ratelimit
-from ingest.common.cli import run_job
+from ingest.common import landing, ratelimit
+from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.http_client import MassiveClient
 from ingest.common.logging_utils import JsonlLogger
@@ -103,10 +103,7 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, keep_all: bool):
 def main(argv: list[str] | None = None) -> None:
     """Entry point; defaults --date to the previous trading day."""
     argv, keep_all = strip_flag(list(sys.argv[1:] if argv is None else argv), "--all")
-    # "--date=X" is a single argv token; see flatfile_pull.main.
-    if not any(a == "--date" or a.startswith("--date=") for a in argv):
-        prev = market_gate.previous_trading_day(market_gate.today_et())
-        argv += ["--date", prev.isoformat()]
+    argv = with_default_date(argv)
 
     def main_fn(a, s, log):
         return _main_fn(a, s, log, keep_all)

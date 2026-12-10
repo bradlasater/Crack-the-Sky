@@ -47,7 +47,7 @@ import websockets
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from ingest.common import market_gate
-from ingest.common.config import Settings
+from ingest.common.config import Settings, default_data_root
 from ingest.common.http_client import RETRYABLE_STATUS, MassiveHTTPError
 from ingest.common.logging_utils import JsonlLogger, get_run_logger
 
@@ -71,6 +71,24 @@ def build_parser(job_name: str) -> argparse.ArgumentParser:
         help="comma-separated underlyings (job-specific default when omitted)",
     )
     return parser
+
+
+def with_default_date(argv: list[str]) -> list[str]:
+    """Return a copy of ``argv`` that ends in ``--date <previous trading day>``.
+
+    The jobs that read yesterday's session call this before ``run_job``. An
+    explicit date always wins, in either argparse form: ``--date=X`` is one
+    token, so a test for a bare ``--date`` misses it, and argparse keeps the
+    last value, so the appended default would replace the caller's date.
+
+    T-1 uses the calendar under ``config.default_data_root()``. This runs
+    before ``Settings.load()`` copies .env into the environment, so a bare
+    ``previous_trading_day(today)`` would miss a DATA_ROOT set only in .env.
+    """
+    if any(a == "--date" or a.startswith("--date=") for a in argv):
+        return list(argv)
+    prev = market_gate.previous_trading_day(market_gate.today_et(), default_data_root())
+    return [*argv, "--date", prev.isoformat()]
 
 
 HEALTHCHECK_SLUG_PREFIX = "massive-"

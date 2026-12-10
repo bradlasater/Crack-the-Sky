@@ -1,14 +1,15 @@
-"""Pull Massive flat files (S3) for the previous trading day and filter to SPY/SPX.
+"""Pull Massive flat files (S3) for the previous trading day and keep our option roots.
 
 For each dataset (``trades_v1``, ``minute_aggs_v1``, ``day_aggs_v1``) the job
 HEADs ``us_options_opra/{ds}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz`` on bucket
 ``flatfiles`` (endpoint ``https://files.massive.com``, signature v4). While
 the file is not yet published (404) and it is before 12:00 ET, the job sleeps
 300s and retries. The object is downloaded to
-``raw/flatfiles/{ds}/dt={date}/``, gzip-validated, then stream-filtered to
-tickers whose OPRA *root* is SPY, SPX or SPXW (a plain prefix match also
-swept in unrelated underlyings -- SPXL/SPXS/SPYG and friends are leveraged
-ETFs, not SPY or SPX) and written as
+``raw/flatfiles/{ds}/dt={date}/``, gzip-validated, then filtered to tickers
+whose OPRA *root* is one of ``OPTION_ROOTS`` (SPY, SPX, SPXW, VIX, VIXW). It
+matches the whole root because a plain prefix match also kept unrelated
+underlyings: SPXL/SPXS/SPYG and VIXY are ETFs, not SPY, SPX or VIX. The kept
+rows are written as
 clean parquet (``option_trades`` / ``option_minute_bars`` / ``option_day_bars``
 with ``src='flatfile'``). A manifest entry is appended to
 ``_meta/flatfile_manifest.json``.
@@ -143,7 +144,13 @@ def _s3_client(settings: Settings) -> Any:
 
 
 def _creds_fail(detail: str) -> None:
-    """Print the actionable creds message and exit 3 (per SPEC)."""
+    """Print how to fix the S3 keys, then exit 3.
+
+    Exit 3, not 1, so that "a human must fix the keys in .env" stands apart
+    from an ordinary failure: run_job puts the exit code in the /fail ping,
+    and it never retries a SystemExit, which is right because new keys will
+    not appear on their own.
+    """
     print(
         "ERROR: Massive flat-file S3 authentication failed "
         f"({detail}).\nFix the S3 creds in .env "
@@ -498,7 +505,11 @@ def raw_columns(path: Path) -> list[str]:
 def _filter_file(
     path: Path, dataset: str, limit: int | None
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Stream-filter a csv.gz to SPY/SPX records; returns (records, rows_in, rows_kept).
+    """Filter a csv.gz row by row to the ``OPTION_ROOTS`` tickers.
+
+    Returns ``(records, rows_in, rows_kept)``. The job itself uses the much
+    faster ``_filter_table``; this slower path stays as the reference that
+    the tests compare it with.
 
     ``rows_in`` counts every data row read; ``rows_kept`` counts rows matching
     the ticker roots (``--limit`` only caps how many records are *returned*).

@@ -427,6 +427,91 @@ def test_replace_quarantines_the_old_output_and_keeps_the_new(tmp_path: Path) ->
     assert pq.ParquetFile(moved).metadata.num_rows == 1
 
 
+MINUTE_CSV = (
+    "ticker,volume,open,close,high,low,window_start,transactions\n"
+    "O:SPY260918C00770000,10,6.8,6.9,7.0,6.7,1787923980000000000,3\n"
+    "O:SPXW260918P07600000,4,41.0,41.5,42.0,40.5,1787924040000000000,2\n"
+    "O:SPXL260918C00250000,1,1.0,1.0,1.0,1.0,1787924040000000000,1\n"
+)
+
+
+def _reusable_minute_day(tmp_path: Path, d: date) -> None:
+    """Raw minute_aggs_v1 plus a manifest entry whose md5 matches it."""
+    import hashlib
+
+    dest = (tmp_path / "raw" / "flatfiles" / "minute_aggs_v1"
+            / f"dt={d.isoformat()}" / f"{d.isoformat()}.csv.gz")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(dest, "wt", newline="", encoding="utf-8") as fh:
+        fh.write(MINUTE_CSV)
+    _manifest(tmp_path, "minute_aggs_v1", d.isoformat(),
+              hashlib.md5(dest.read_bytes()).hexdigest())
+
+
+def test_replace_after_reconcile_keeps_one_copy_of_minute_bars(tmp_path: Path) -> None:
+    """refilter.sh on a day reconcile already rewrote must not double the rows.
+
+    reconcile writes the flat-file minute bars again under its own name
+    (``reconcile-*``) and moves flatfile_pull's file aside. ``--replace``
+    used to look only for ``flatfile_pull-*``, so it left reconcile's copy
+    in place next to its new file, and every row was there twice.
+    """
+    from types import SimpleNamespace
+
+    import pyarrow.parquet as pq
+
+    from ingest.jobs import reconcile
+
+    d = date(2026, 8, 28)
+    clean = CLEAN_DATASET["minute_aggs_v1"]
+    part = tmp_path / "clean" / clean / f"dt={d.isoformat()}"
+    settings = _settings_for(tmp_path)
+    log = JsonlLogger(path=None, echo=False)
+    _reusable_minute_day(tmp_path, d)
+
+    first = _pull_dataset(_ExplodingS3(), settings, "minute_aggs_v1", d, log, _args())
+    assert first.entry is not None and first.entry["rows_kept"] == 2
+    out = reconcile._main(SimpleNamespace(date=d.isoformat(), dry_run=False),
+                          settings, log)
+    assert out["reconciled"] is True
+    assert [p.name.split("-")[0] for p in part.glob("*.parquet")] == ["reconcile"]
+
+    again = _pull_dataset(_ExplodingS3(), settings, "minute_aggs_v1", d, log, _args())
+    assert again.entry is not None and again.entry["rows_kept"] == 2
+
+    left = list(part.glob("*.parquet"))
+    assert len(left) == 1 and left[0].name.startswith("flatfile_pull-")
+    assert sum(pq.ParquetFile(p).metadata.num_rows for p in left) == 2
+    # reconcile's copy is kept, only moved aside.
+    quarantined = tmp_path / "_quarantine" / "refilter" / clean / f"dt={d.isoformat()}"
+    assert any(p.name.startswith("reconcile-") for p in quarantined.glob("*.parquet"))
+
+
+def test_reconcile_names_match_the_reconcile_job() -> None:
+    """flatfile_pull spells these out to avoid a circular import; keep them equal."""
+    from ingest.jobs import flatfile_pull, reconcile
+
+    assert flatfile_pull.RECONCILE_JOB == reconcile.JOB
+    assert flatfile_pull.RECONCILED_DATASET == reconcile.CLEAN_DATASET
+
+
+def test_replace_leaves_reconcile_output_in_other_partitions_alone(tmp_path: Path) -> None:
+    """Only option_minute_bars holds reconcile output; other datasets are untouched.
+
+    A file named ``reconcile-*`` anywhere else is not a copy of the rows
+    being replaced, so it must not be moved.
+    """
+    d = date(2026, 8, 28)
+    clean = CLEAN_DATASET["trades_v1"]
+    _reusable_day(tmp_path, d)
+    rows = [{f.name: None for f in schemas.SCHEMAS[clean]}]
+    other = landing.write_clean(clean, d, rows, job="reconcile", data_root=tmp_path)
+
+    _pull_dataset(_ExplodingS3(), _settings_for(tmp_path), "trades_v1", d,
+                  JsonlLogger(path=None, echo=False), _args())
+    assert other.is_file()
+
+
 def test_quarantine_only_moves_the_named_files(tmp_path: Path) -> None:
     """`only` must spare the file just written, and move exactly the rest."""
     from datetime import date

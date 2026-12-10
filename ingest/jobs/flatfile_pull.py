@@ -68,6 +68,12 @@ CLEAN_DATASET = {
     "day_aggs_v1": "option_day_bars",
 }
 
+# The partition reconcile rewrites, and the job name on its files. Written
+# out here, not imported: reconcile imports this module, so the import would
+# be circular.
+RECONCILED_DATASET = "option_minute_bars"
+RECONCILE_JOB = "reconcile"
+
 RETRY_SLEEP_S = 300
 RETRY_UNTIL_ET = dtime(12, 0)  # T-1 file is normally published ~11:00 ET
 CHUNK = 1024 * 1024
@@ -629,6 +635,12 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     # a full disk, is exactly when losing the only copy hurts most.
     prior = (landing.clean_files(clean, d, JOB, settings.data_root)
              if getattr(args, "replace", False) else [])
+    if getattr(args, "replace", False) and clean == RECONCILED_DATASET:
+        # reconcile writes these same flat-file rows again under its own name
+        # and moves our file aside. Without this, a refilter of a reconciled
+        # day finds none of our files to replace, and the new file sits next
+        # to reconcile's copy: every row counted twice.
+        prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
     clean_path = landing.write_clean_table(
         clean, d, table, job=JOB, data_root=settings.data_root
     )

@@ -134,8 +134,12 @@ FLATFILE_DATASETS = ("trades_v1", "minute_aggs_v1", "day_aggs_v1")
 # ones the manifest row count can be checked against. minute_aggs_v1 is
 # absent on purpose: reconcile rewrites option_minute_bars from the flat file
 # and quarantines flatfile_pull's parquet as it goes, so that partition
-# legitimately holds no flatfile_pull-written file at all. Duplication there
-# is already prevented by reconcile's own quarantine_prior.
+# legitimately holds no flatfile_pull-written file at all. That partition is
+# not checked here, so its protection against a second copy lives in the
+# writers: reconcile moves every older file aside after it writes, and
+# flatfile_pull --replace moves reconcile's file aside as well as its own.
+# Before that second part, a refilter of a reconciled day did store every
+# row twice.
 FLATFILE_OWNED_PARTITIONS = ("trades_v1", "day_aggs_v1")
 
 # How stale the par curve may be, measured in trading days between the audited

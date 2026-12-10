@@ -72,9 +72,13 @@ def _sync_dataset(
                                      data_root=settings.data_root)
         # Each run lands the full history, so a second run on the same day
         # must replace the first. Two files would make signals.spot count
-        # every dividend twice.
-        clean_path = landing.replace_clean(dataset, run_date, records, job,
-                                           data_root=settings.data_root)
+        # every dividend twice. A --limit run or an empty answer is not the
+        # full history, and replacing with it would lose dividends, so those
+        # add a file as before.
+        full = args.limit is None and bool(records)
+        write = landing.replace_clean if full else landing.write_clean
+        clean_path = write(dataset, run_date, records, job,
+                           data_root=settings.data_root)
         logger.log(
             "reference_synced",
             dataset=dataset,

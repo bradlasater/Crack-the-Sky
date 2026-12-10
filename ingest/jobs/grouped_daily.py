@@ -97,7 +97,12 @@ def _main_fn(
         )
         # Replace, do not add: after a Monday holiday Tuesday's T-1 is Friday
         # again, and a second file would double every bar. Raw keeps both.
-        clean_path = landing.replace_clean(
+        # Only a run with the timer's scope may replace. --underlying and
+        # --limit cover less, so replacing would drop SPY's bar, and --all
+        # is a hand backfill; those runs add a file as before.
+        full_scope = not keep_all and args.underlying is None and args.limit is None
+        write = landing.replace_clean if full_scope else landing.write_clean
+        clean_path = write(
             DATASET, run_date, records, JOB, data_root=settings.data_root
         )
         logger.log("grouped_written", rows=len(records),

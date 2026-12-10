@@ -96,6 +96,41 @@ def test_each_ticker_keeps_its_own_file(run, tmp_path: Path) -> None:
     assert sum(n.startswith("dividends_sync-QQQ-") for n in names) == 1
 
 
+def test_a_limited_rerun_does_not_replace_the_full_history(run, tmp_path: Path) -> None:
+    """--limit cuts the history short, so it must not replace a full file."""
+    from datetime import date
+
+    run_fn, settings = run
+    run_fn()
+    run_fn(limit=1)
+
+    rows = read_partition(settings, "dividends", date.fromisoformat(RUN_DATE))
+    ids = {r["dividend_id"] for r in rows}
+    assert len(ids) == len(load_fixture("dividends.json")["results"])
+    assert not (tmp_path / "_quarantine").exists()
+
+
+def test_an_empty_answer_does_not_replace_the_full_history(
+    run, tmp_path: Path, monkeypatch
+) -> None:
+    """An empty page from the vendor must not wipe the day's dividends."""
+    from datetime import date
+
+    run_fn, settings = run
+    run_fn()
+
+    class _Empty(_Client):
+        def paginate(self, path, params=None, limit=None):
+            return iter(())
+
+    monkeypatch.setattr(dividends_sync, "MassiveClient", _Empty)
+    run_fn()
+
+    rows = read_partition(settings, "dividends", date.fromisoformat(RUN_DATE))
+    assert len(rows) == len(load_fixture("dividends.json")["results"])
+    assert not (tmp_path / "_quarantine").exists()
+
+
 def test_raw_stays_append_only(run, tmp_path: Path) -> None:
     """Raw is the archive: every run's payload is kept."""
     run_fn, _ = run

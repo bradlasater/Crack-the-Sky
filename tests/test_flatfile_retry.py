@@ -353,6 +353,80 @@ def test_the_sweep_names_the_holes_it_found(tmp_path: Path, clock) -> None:
     ]
 
 
+class _CorruptS3(FakeS3):
+    """Like FakeS3, but serves bytes that are not gzip for the `corrupt` keys."""
+
+    def __init__(self, corrupt: set[tuple[str, str]], **kw: Any) -> None:
+        super().__init__(**kw)
+        self.corrupt = corrupt
+
+    def get_object(self, Bucket: str, Key: str):  # noqa: N803 - boto3 kwarg
+        if self._parse(Key) in self.corrupt:
+            self.gets.append(self._parse(Key))
+            return {"Body": io.BytesIO(b"this is not gzip")}
+        return super().get_object(Bucket, Key)
+
+
+def test_one_bad_object_does_not_stop_the_sweep(tmp_path: Path, clock) -> None:
+    """A corrupt object is counted as a failure, and the sweep moves on.
+
+    It used to raise out of _backfill, so the other datasets of the sweep
+    and the T-1 pull after it never ran.
+    """
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day)})
+    log = _RecordingLog()
+    errors: list[str] = []
+    out = fp._backfill(s3, _settings(tmp_path), TARGET, log, _args(), errors)
+    assert out == {"backfilled": 1, "backfill_failed": 1}
+    assert ("day_aggs_v1", day) in s3.gets
+    assert len(errors) == 1 and "minute_aggs_v1" in errors[0] and day in errors[0]
+    failed = [kw for event, kw in log.events if event == "flatfile_backfill_failed"]
+    assert failed == [{"dataset": "minute_aggs_v1", "date": day, "reason": "error",
+                       "error": failed[0]["error"]}]
+    assert "BadGzipFile" in failed[0]["error"]
+
+
+def test_a_bad_backfill_object_still_lets_t1_land_and_fails_loud(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    """T-1 lands, and the run still ends non-zero because something broke."""
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day),
+                             *((ds, TARGET.isoformat()) for ds in fp.DATASETS)})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    log = _RecordingLog()
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), log)
+    assert "backfill" in str(exc.value) and "minute_aggs_v1" in str(exc.value)
+    assert fp.manifest_dates(tmp_path, "minute_aggs_v1") == {TARGET.isoformat()}
+    for ds in fp.DATASETS:
+        assert TARGET.isoformat() in fp.manifest_dates(tmp_path, ds)
+    summary = next(kw for event, kw in log.events if event == "flatfile_summary")
+    assert summary["datasets_ok"] == 3
+    assert summary["backfill_failed"] == 1 and summary["backfilled"] == 1
+
+
+def test_a_bad_backfill_object_and_a_late_t1_are_both_named(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day),
+                             ("trades_v1", TARGET.isoformat())})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    msg = str(exc.value)
+    assert "still unpublished" in msg and "day_aggs_v1" in msg
+    assert "backfill" in msg and day in msg
+
+
 def test_a_disabled_sweep_is_not_a_zero(tmp_path: Path, clock, monkeypatch) -> None:
     """Absent counters mean "disabled"; zeroed counters mean "found nothing".
 

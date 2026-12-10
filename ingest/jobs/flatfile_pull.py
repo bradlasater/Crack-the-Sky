@@ -32,7 +32,9 @@ for a historical date, or ``--dry-run`` -- are not failures and exit 0.
 On the unattended run (no explicit ``--date``) the job first sweeps the last
 ``BACKFILL_LOOKBACK`` session days and re-pulls anything the manifest shows
 missing, so a day left partial by a late publish heals the next morning
-instead of waiting for a human. ``--no-backfill`` skips it.
+instead of waiting for a human. ``--no-backfill`` skips it. If one pull in
+that sweep raises (a corrupt object, say), the sweep logs it and goes on, the
+T-1 pull still runs, and then the run fails with ``FlatfilePullError``.
 """
 
 from __future__ import annotations
@@ -104,7 +106,8 @@ class PullResult:
 
 
 class FlatfilePullError(RuntimeError):
-    """A dataset the vendor should have published is still missing.
+    """A dataset the vendor should have published is still missing, or a
+    backfill pull raised.
 
     Raised so run_job exits 1 and pings /fail, which in turn lets the unit's
     Restart=on-failure have a turn. Deliberately absent from cli._is_retryable:
@@ -698,7 +701,8 @@ def incomplete_recent_days(
 
 
 def _backfill(s3: Any, settings: Settings, before: date,
-              logger: JsonlLogger, args: Any) -> dict[str, int]:
+              logger: JsonlLogger, args: Any,
+              errors: list[str] | None = None) -> dict[str, int]:
     """Re-pull datasets missing from recent session days; returns counters.
 
     This is the fix for the class of bug rather than the instance. On
@@ -712,6 +716,14 @@ def _backfill(s3: Any, settings: Settings, before: date,
     and burning the restart budget on a hole that is not going to close.
     history_audit already alerts weekly on a gap that persists, with the
     oracle to tell a hole from a holiday.
+
+    An exception from one (day, dataset) is not a miss, though: it is a bad
+    object or a bug, and the vendor will not fix it by publishing. It is
+    counted in ``backfill_failed`` and its text is appended to ``errors``,
+    and the sweep goes on. ``_main`` then fails the run after the T-1 pull,
+    so the T-1 data still lands and the error is still loud. Broken S3 keys
+    still exit 3 at once: ``_creds_fail`` raises SystemExit, which is not
+    caught here.
 
     Always logs ``flatfile_backfill_swept`` and always returns counters, even
     when it finds nothing. A silent no-op is the expected result on a healthy
@@ -732,7 +744,16 @@ def _backfill(s3: Any, settings: Settings, before: date,
     filled = failed = 0
     for day, missing in days:
         for dataset in missing:
-            result = _pull_dataset(s3, settings, dataset, day, logger, args)
+            try:
+                result = _pull_dataset(s3, settings, dataset, day, logger, args)
+            except Exception as exc:  # noqa: BLE001 - one bad object must not stop the T-1 pull
+                failed += 1
+                error = f"{type(exc).__name__}: {exc}"
+                logger.log("flatfile_backfill_failed", dataset=dataset,
+                           date=day.isoformat(), reason="error", error=error)
+                if errors is not None:
+                    errors.append(f"{day.isoformat()} {dataset}: {error}")
+                continue
             if result.entry is not None:
                 filled += 1
                 logger.log("flatfile_backfilled", dataset=dataset,
@@ -750,7 +771,8 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
 
     # Heal recent partial days before pulling today's. Ordered this way so a
     # backfill still happens on a day the target itself fails.
-    swept = (_backfill(s3, settings, d, logger, args)
+    backfill_errors: list[str] = []
+    swept = (_backfill(s3, settings, d, logger, args, backfill_errors)
              if getattr(args, "backfill", False) and not args.dry_run else {})
 
     results = [_pull_dataset(s3, settings, ds, d, logger, args) for ds in DATASETS]
@@ -764,15 +786,23 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
         "datasets_missing": len(DATASETS) - len(entries),
         **swept,
     }
-    if late:
+    if late or backfill_errors:
         # Log the counters the raise is about to cost: run_job writes
         # job_error instead of job_end on an exception, and this incident was
         # read off exactly these fields four days after the fact.
         logger.log("flatfile_summary", date=d.isoformat(), **summary)
-        raise FlatfilePullError(
-            f"{len(late)} dataset(s) still unpublished for {d} at "
-            f"{RETRY_UNTIL_ET:%H:%M} ET: {', '.join(late)}"
-        )
+        problems = []
+        if late:
+            problems.append(
+                f"{len(late)} dataset(s) still unpublished for {d} at "
+                f"{RETRY_UNTIL_ET:%H:%M} ET: {', '.join(late)}"
+            )
+        if backfill_errors:
+            problems.append(
+                f"{len(backfill_errors)} backfill pull(s) raised: "
+                + "; ".join(backfill_errors)
+            )
+        raise FlatfilePullError("; ".join(problems))
     return summary
 
 

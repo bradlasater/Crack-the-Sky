@@ -24,6 +24,18 @@ The two are already separate on the day-bar path -- ``term_structure`` and
 still fused on the live path, where ``from_market.year_fraction`` feeds one
 value to both. Splitting that is its own change.
 
+**Settlement side.** A date pair measures close to close, which is right for
+a PM-settled expiry (SPY, SPXW). An AM-settled one (SPX monthlies, VIX,
+VIXW) settles on a value fixed at the 09:30 open, so nothing after that
+open can move its payoff. Callers pass ``am_settled=True`` for those roots
+(:func:`is_am_settled` reads ``marketdata.opra.SETTLEMENT_ET``), and each
+convention stops at settlement in its own units: a session count leaves out
+the expiry-day session, ACT/365 leaves out the 6.5 hours from 09:30 to the
+16:00 close. The row stamp still names only the convention. The settlement
+side is fixed by the row's ``underlying``, so ``(daycount, underlying)``
+says exactly how ``t_years`` was counted, and a new stamp value would break
+every reader that checks for the two known ones.
+
 Not to be confused with ``GreeksConventions.trading_days`` in
 ``pricing.conventions``: that 252 only rescales theta *output* units in
 ``apply_conventions``. It has never touched a T that goes into a formula, and
@@ -39,6 +51,7 @@ from datetime import date, timedelta
 from typing import Protocol, runtime_checkable
 
 from ingest.common.market_gate import is_weekday
+from marketdata.opra import settlement_time_et
 from pricing.calendar import CalendarRangeError, SessionCalendar, load_session_calendar
 from pricing.conventions import CALENDAR_DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR
 
@@ -46,6 +59,36 @@ from pricing.conventions import CALENDAR_DAYS_PER_YEAR, TRADING_DAYS_PER_YEAR
 # ``name_for``, which is one of these two -- never "hybrid" -- so a reader can
 # tell which convention actually produced ``t_years``.
 ROW_DAYCOUNTS = frozenset({"act/365", "bus/252"})
+
+# The regular open, ET. A root that settles at or before it is AM-settled.
+SESSION_OPEN_ET: tuple[int, int] = (9, 30)
+
+# What ACT/365 leaves out for an AM settlement, in days: the 09:30 settlement
+# is 6.5 hours before the 16:00 close that a date-pair count runs to. Calendar
+# time treats every hour alike, so it is cut at the settlement instant, which
+# is also where the live path's ACT/365 (``from_market.year_fraction``) stops.
+AM_SETTLEMENT_CUT_DAYS = 6.5 / 24.0
+
+
+def is_am_settled(root: str) -> bool:
+    """True when ``root`` settles at the open, so its expiry session adds no variance.
+
+    Read from ``marketdata.opra.SETTLEMENT_ET`` so there is one table of
+    settlement times. An unknown root raises there rather than being guessed.
+    """
+    return settlement_time_et(root) <= SESSION_OPEN_ET
+
+
+def _last_counted_day(start: date, end: date, am_settled: bool) -> date:
+    """Last date whose session adds variance before settlement on ``end``.
+
+    For an AM settlement that is the day before expiry: the expiry session
+    opens at the settlement and adds nothing. ``end == start`` is left alone,
+    so a same-day expiry still counts zero sessions instead of raising.
+    """
+    if am_settled and end > start:
+        return end - timedelta(days=1)
+    return end
 
 
 @runtime_checkable
@@ -59,16 +102,22 @@ class DayCount(Protocol):
 
     name: str
 
-    def year_fraction(self, start: date, end: date) -> float:
-        """Vol time from ``start`` to ``end``, in years."""
+    def year_fraction(self, start: date, end: date, *, am_settled: bool = False) -> float:
+        """Vol time from ``start`` to settlement on ``end``, in years.
 
-    def name_for(self, start: date, end: date) -> str:
+        ``am_settled`` stops at the 09:30 open of ``end`` instead of its close.
+        """
+
+    def name_for(self, start: date, end: date, *, am_settled: bool = False) -> str:
         """The convention that produced ``year_fraction(start, end)``."""
 
 
 @dataclass(frozen=True, slots=True)
 class CalendarDays:
     """ACT/365 -- calendar days to expiry over 365.
+
+    Less :data:`AM_SETTLEMENT_CUT_DAYS` for an AM settlement, except on a
+    same-day expiry, which stays at zero as it does for a PM one.
 
     Kept selectable so the backtester can re-run history under either
     convention. The day-bar default is the hybrid; this is still what the
@@ -79,16 +128,21 @@ class CalendarDays:
     name: str = "act/365"
     days_per_year: float = float(CALENDAR_DAYS_PER_YEAR)
 
-    def year_fraction(self, start: date, end: date) -> float:
+    def year_fraction(self, start: date, end: date, *, am_settled: bool = False) -> float:
+        if am_settled and end > start:
+            return ((end - start).days - AM_SETTLEMENT_CUT_DAYS) / self.days_per_year
         return (end - start).days / self.days_per_year
 
-    def name_for(self, start: date, end: date) -> str:
+    def name_for(self, start: date, end: date, *, am_settled: bool = False) -> str:
         return self.name
 
 
 @dataclass(frozen=True, slots=True)
 class TradingSessions:
     """Bus/252 -- sessions in ``(start, end]`` over 252, on a real calendar.
+
+    ``(start, end)`` instead for an AM settlement: the expiry session opens
+    at the settlement, so it is not counted.
 
     Used inside :class:`HybridSessions`. On its own it raises rather than
     guessing for a date its calendar cannot vouch for, which includes every
@@ -100,10 +154,11 @@ class TradingSessions:
     name: str = "bus/252"
     sessions_per_year: float = float(TRADING_DAYS_PER_YEAR)
 
-    def year_fraction(self, start: date, end: date) -> float:
-        return self.calendar.sessions_between(start, end) / self.sessions_per_year
+    def year_fraction(self, start: date, end: date, *, am_settled: bool = False) -> float:
+        last = _last_counted_day(start, end, am_settled)
+        return self.calendar.sessions_between(start, last) / self.sessions_per_year
 
-    def name_for(self, start: date, end: date) -> str:
+    def name_for(self, start: date, end: date, *, am_settled: bool = False) -> str:
         return self.name
 
 
@@ -177,19 +232,24 @@ class HybridSessions:
             day += timedelta(days=1)
         return False
 
-    def _resolve(self, start: date, end: date) -> tuple[float, str]:
+    def _resolve(self, start: date, end: date, am_settled: bool) -> tuple[float, str]:
         try:
-            return self.sessions.year_fraction(start, end), self.sessions.name
+            return (self.sessions.year_fraction(start, end, am_settled=am_settled),
+                    self.sessions.name)
         except CalendarRangeError:
-            if self._spans_coverage_hole(start, end):
+            # Scan only the days the session count asked about. For an AM
+            # expiry the expiry date is not one of them, so a hole on it is
+            # no reason to refuse.
+            if self._spans_coverage_hole(start, _last_counted_day(start, end, am_settled)):
                 raise
-            return self.fallback.year_fraction(start, end), self.fallback.name
+            return (self.fallback.year_fraction(start, end, am_settled=am_settled),
+                    self.fallback.name)
 
-    def year_fraction(self, start: date, end: date) -> float:
-        return self._resolve(start, end)[0]
+    def year_fraction(self, start: date, end: date, *, am_settled: bool = False) -> float:
+        return self._resolve(start, end, am_settled)[0]
 
-    def name_for(self, start: date, end: date) -> str:
-        return self._resolve(start, end)[1]
+    def name_for(self, start: date, end: date, *, am_settled: bool = False) -> str:
+        return self._resolve(start, end, am_settled)[1]
 
 
 class DayCountStampError(ValueError):
@@ -253,11 +313,11 @@ class _DefaultHybrid:
 
     name: str = "hybrid"
 
-    def year_fraction(self, start: date, end: date) -> float:
-        return hybrid_for().year_fraction(start, end)
+    def year_fraction(self, start: date, end: date, *, am_settled: bool = False) -> float:
+        return hybrid_for().year_fraction(start, end, am_settled=am_settled)
 
-    def name_for(self, start: date, end: date) -> str:
-        return hybrid_for().name_for(start, end)
+    def name_for(self, start: date, end: date, *, am_settled: bool = False) -> str:
+        return hybrid_for().name_for(start, end, am_settled=am_settled)
 
 
 # What every caller gets when it does not say. Changing this line changes every

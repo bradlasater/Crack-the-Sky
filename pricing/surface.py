@@ -129,6 +129,7 @@ from pricing.daycount import (
     DayCountStampError,
     discount_year_fraction,
     hybrid_for,
+    is_am_settled,
     require_daycount_stamps,
 )
 from pricing.term_structure import (
@@ -775,7 +776,10 @@ def build_surfaces(
     SURFACE_ROOTS are refused rather than fit under the wrong model.
     ``daycount`` decides vol time only -- the rate tenor is money time and
     stays ACT/365 whatever is passed. It also sets the T the calendar-arbitrage
-    guard chains on, so every slice in one fit must share it.
+    guard chains on, so every slice in one fit must share it. Vol time runs to
+    the root's settlement: an SPX slice stops at the opening settlement and
+    gets one session less than the SPXW slice on the same date. One surface
+    holds one root, so its slices never mix the two.
     """
     bad = [r for r in roots if r not in SURFACE_ROOTS]
     if bad:
@@ -801,6 +805,9 @@ def build_surfaces(
 
         forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
         legs = _legs_by_expiry(chain)
+        # SPX monthlies settle at the open and SPXW weeklies at the close, so
+        # the two roots get different vol time for the same expiry date.
+        am = is_am_settled(root)
 
         # Two passes. The first computes each expiry's filtered OTM points,
         # which decides eligibility (>= MIN_STRIKES; thin expiries are skipped
@@ -816,7 +823,7 @@ def build_surfaces(
             # curve's, for the same reason.
             if dte <= 0:
                 continue
-            T = daycount.year_fraction(d, expiry)
+            T = daycount.year_fraction(d, expiry, am_settled=am)
             # dte > 0 stops implying T > 0 once vol time is a session count:
             # a span every day of which is a closure counts zero sessions.
             # 2025-01-09, the day of mourning for President Carter, does it
@@ -827,7 +834,7 @@ def build_surfaces(
             # than a floor, which would invent vol time the calendar denies.
             if T <= 0:
                 continue
-            stamp = daycount.name_for(d, expiry)
+            stamp = daycount.name_for(d, expiry, am_settled=am)
             F = float(fwd["forward"])
             r = _rate_for_expiry(expiry)
             ks, ws = _expiry_points(F, T, r, legs.get(fwd["expiration_date"], {}))

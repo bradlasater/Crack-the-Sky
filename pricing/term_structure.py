@@ -55,7 +55,13 @@ from ingest.jobs import (
     parse_option_ticker,
     parse_underlyings,
 )
-from pricing.daycount import DEFAULT_DAYCOUNT, DayCount, discount_year_fraction, hybrid_for
+from pricing.daycount import (
+    DEFAULT_DAYCOUNT,
+    DayCount,
+    discount_year_fraction,
+    hybrid_for,
+    is_am_settled,
+)
 from pricing.iv import implied_vol
 
 JOB = "term_structure"
@@ -147,7 +153,8 @@ def build_rows(
     ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
     warehouse; it defaults to the landed Treasury curve. ``daycount`` decides
     vol time only -- the rate tenor is money time and stays ACT/365 whatever
-    is passed.
+    is passed. Vol time runs to each root's settlement, so an AM-settled root
+    (SPX, VIX, VIXW) gets less of it than a PM one on the same expiry date.
     """
     if rate_fn is None:
         def rate_fn(as_of: date, T: float) -> float:  # noqa: ANN001
@@ -164,6 +171,9 @@ def build_rows(
 
         forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
         legs = _legs_by_expiry(chain)
+        # SPX monthlies and both VIX series settle at the open, so their
+        # expiry session adds no variance (see pricing/daycount.py).
+        am = is_am_settled(root)
 
         for fwd in forwards:
             expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
@@ -173,7 +183,7 @@ def build_rows(
             # term-structure row without an IV is not, so it is skipped.
             if dte <= 0:
                 continue
-            T = daycount.year_fraction(d, expiry)
+            T = daycount.year_fraction(d, expiry, am_settled=am)
             # dte > 0 stops implying T > 0 once vol time is a session count:
             # a span every day of which is a closure counts zero sessions.
             # 2025-01-09, the day of mourning for President Carter, does it
@@ -182,9 +192,11 @@ def build_rows(
             # there is no remaining variance -- and it is the same reason the
             # dte guard above exists, so it gets the same treatment rather
             # than a floor, which would invent vol time the calendar denies.
+            # The last day before an AM expiry is the same case: no session
+            # is left before the opening settlement.
             if T <= 0:
                 continue
-            stamp = daycount.name_for(d, expiry)
+            stamp = daycount.name_for(d, expiry, am_settled=am)
             F = float(fwd["forward"])
             r = _rate_for_expiry(expiry)
 

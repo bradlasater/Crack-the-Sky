@@ -132,7 +132,10 @@ class SessionCalendar:
         """Sessions in the half-open interval ``(start, end]``.
 
         Half-open so that a same-day expiry counts zero sessions and each
-        session is counted once when intervals are chained. Raises if any date
+        session is counted once when intervals are chained. Counting ``end``
+        suits an expiry that settles at the close; for one that settles at
+        the open, ``pricing.daycount`` passes the day before expiry as ``end``,
+        because the expiry session adds no variance to it. Raises if any date
         in the interval is uncovered -- a partial count would be worse than no
         count, because it is indistinguishable from a short month.
         """

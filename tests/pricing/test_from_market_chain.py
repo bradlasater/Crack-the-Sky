@@ -651,6 +651,80 @@ def test_q_column_uses_the_resolved_rate_in_curve_mode(
     assert row["own_iv"] == pytest.approx(SIGMA, rel=1e-4)
 
 
+def test_curve_mode_reads_the_curve_under_data_root_not_the_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``greeks_asof(data_root=...)`` must price off THAT warehouse's curve.
+
+    ``resolve_r`` used to call ``rate_for(asof, T)`` without the data root,
+    so the curve always came from ``DATA_ROOT``. A staging run or a test
+    pointed at another root then read the wrong curve, or none at all.
+    """
+    root = tmp_path / "warehouse"
+    elsewhere = tmp_path / "env_root"
+    elsewhere.mkdir()
+    monkeypatch.setenv("DATA_ROOT", str(elsewhere))
+    landing.write_clean(
+        "treasury_yields",
+        DT,
+        [{"date": "2026-08-28", "yield_1_month": 5.00}],
+        job="rates_sync",
+        data_root=root,
+    )
+    last = _spy_last_american(n_steps=21)
+    _write(
+        root,
+        snap=[_spy_snap(last)],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    row = greeks_asof(
+        DT, ASOF_NS, r=None, data_root=root, roots=("SPY",), crr_steps=21
+    ).to_pylist()[0]
+    assert row["r"] == pytest.approx(0.05)
+
+
+def test_single_quote_helpers_take_data_root_for_the_curve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marketdata.types import Quote
+    from pricing.engine import EuropeanBSM
+    from pricing.from_market import (
+        greeks_quote,
+        implied_vol_quote,
+        price_quote,
+        resolve_r,
+    )
+
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "env_root"))
+    root = tmp_path / "warehouse"
+    landing.write_clean(
+        "treasury_yields",
+        DT,
+        [{"date": "2026-08-28", "yield_1_month": 5.00}],
+        job="rates_sync",
+        data_root=root,
+    )
+    contract = parse_opra(SPY)
+    quote = Quote(
+        contract=contract,
+        last=_spy_last(q=0.0),
+        day_close=None,
+        underlying_price=S_SPY,
+        asof_ns=ASOF_NS,
+        open_interest=None,
+    )
+    T = year_fraction(contract, ASOF_NS)
+    assert resolve_r(quote, None, T, data_root=root) == pytest.approx(0.05)
+    euro = EuropeanBSM()
+    px = price_quote(quote, sigma=SIGMA, q=0.0, engine=euro, data_root=root)
+    assert px == pytest.approx(_spy_last(q=0.0), rel=1e-12)
+    iv = implied_vol_quote(quote, q=0.0, data_root=root)
+    assert iv == pytest.approx(SIGMA, rel=1e-8)
+    cat = greeks_quote(quote, sigma=SIGMA, q=0.0, engine=euro, data_root=root)
+    assert cat.price == pytest.approx(px, rel=1e-12)
+
+
 def test_max_rows_does_not_starve_spy_after_spx_file(tmp_path: Path) -> None:
     """read_asof concatenates SPX before SPY; max_rows must not drop SPY."""
     last_spy = _spy_last()

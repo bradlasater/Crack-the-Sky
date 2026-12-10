@@ -279,11 +279,19 @@ def require_asof(quote: Quote) -> int:
     return int(quote.asof_ns)
 
 
-def resolve_r(quote: Quote, r: float | None, T: float) -> float:
+def resolve_r(
+    quote: Quote,
+    r: float | None,
+    T: float,
+    *,
+    data_root: str | os.PathLike[str] | None = None,
+) -> float:
     """Explicit ``r`` if given, else the curve for this quote's date and T.
 
-    Fails loudly when the curve is unavailable: a silently substituted default
-    rate is invisible in the output and quietly wrong in every downstream IV.
+    The curve is read from ``data_root`` (``DATA_ROOT`` when ``None``), the
+    same warehouse the quotes came from. Fails loudly when the curve is
+    unavailable: a silently substituted default rate is invisible in the
+    output and quietly wrong in every downstream IV.
     """
     if r is not None:
         return float(r)
@@ -291,7 +299,7 @@ def resolve_r(quote: Quote, r: float | None, T: float) -> float:
         raise ValueError("cannot resolve r: quote has no asof_ns")
     asof = datetime.fromtimestamp(quote.asof_ns / 1e9, tz=UTC).astimezone(ET).date()
     try:
-        return rate_for(asof, T)
+        return rate_for(asof, T, data_root)
     except RateCurveError as exc:
         raise ValueError(
             f"no Treasury curve at or before {asof} to price "
@@ -308,10 +316,11 @@ def price_quote(
     q: float | None = None,
     forward: Forward | None = None,
     engine: Engine | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> float:
     """Price using quote.underlying_price and contract fields — not vendor IV."""
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     eng = engine or engine_for(quote.contract)
     return float(eng.price(S, quote.contract.strike, T, rate, sigma, cp, q=q, F=F))
@@ -326,10 +335,11 @@ def greeks_quote(
     forward: Forward | None = None,
     engine: Engine | None = None,
     conventions: GreeksConventions = DEFAULT_CONVENTIONS,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> GreeksCatalog:
     """Greeks from market spot and our σ. Vendor greeks on the quote are ignored."""
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     eng = engine or engine_for(quote.contract)
     return eng.greeks(
@@ -353,6 +363,7 @@ def implied_vol_quote(
     q: float | None = None,
     forward: Forward | None = None,
     engine: Engine | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> float:
     """Invert the quote's last/close; ignore the vendor IV diagnostic.
 
@@ -369,7 +380,7 @@ def implied_vol_quote(
     if px is None:
         raise ValueError("quote has no last or day_close to invert")
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     if isinstance(engine, AmericanCRR):
         # n_steps must match the tree that reprices this row: sigma is the
@@ -739,7 +750,9 @@ def greeks_asof(
             # each helper would look up the curve three times and, worse, let
             # the q_out reconstruction below use a different rate than the IV
             # it is reconciling against.
-            rate = resolve_r(qte, r, year_fraction(qte.contract, qte.asof_ns))
+            rate = resolve_r(
+                qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
+            )
             # The inverter follows the engine this row will actually be
             # repriced with, so the reprice identity closes. --euro-iv pins it
             # back to the European invert for A/B against the old behaviour.

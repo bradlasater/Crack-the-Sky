@@ -3,7 +3,8 @@
 Fetches ``/v1/marketstatus/upcoming`` and rewrites
 ``{DATA_ROOT}/_meta/holidays.json`` in the record shape consumed by
 ``ingest.common.market_gate`` (JSON array of ``{"date", "exchange", "name",
-"status", "early_close"?}`` records). The raw response is also landed.
+"status", "early_close"?}`` records). The raw response is also landed. A
+response with no holidays fails the run and leaves the old file in place.
 
 This job is cron'd on Sundays, so it always runs with ``--force`` injected:
 the trading-day gate would otherwise skip every non-weekday run.
@@ -42,9 +43,19 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
     records = [
         _holiday_record(r) for r in raw_results if isinstance(r, dict) and r.get("date")
     ]
+    if not records:
+        # The exchanges always publish upcoming holidays, so an empty answer
+        # is a vendor or parsing fault. Writing it would wipe the calendar
+        # that every job's market gate reads, and all jobs would then run on
+        # the next holiday. Fail the run and keep the old file.
+        raise RuntimeError(
+            f"{MARKETSTATUS_UPCOMING_PATH} returned no holidays "
+            f"({len(raw_results)} raw results); keeping the old holidays.json"
+        )
     if not args.dry_run:
-        raw_path = landing.write_raw("holidays", run_date, raw_results, job=JOB)
-        meta = landing.meta_path("holidays.json")
+        raw_path = landing.write_raw("holidays", run_date, raw_results, job=JOB,
+                                     data_root=settings.data_root)
+        meta = landing.meta_path("holidays.json", settings.data_root)
         # Atomic, like rates_sync's cursor: every job's market gate reads this
         # file, so a crash mid-write must not leave it truncated.
         tmp = meta.with_suffix(".tmp")

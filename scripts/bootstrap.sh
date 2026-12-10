@@ -38,6 +38,11 @@ if [ ! -f "$REPO/.env" ]; then
     echo "           (Massive dashboard -> S3 Access Keys; placeholders will fail)"
 else
     echo "     .env already present (left untouched)"
+    # An older bootstrap created .env with the default umask. Say so rather
+    # than change a file this script promises to leave alone.
+    if [ -n "$(find "$REPO/.env" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+        echo "WARNING: other users can access .env. Fix with: chmod 600 $REPO/.env" >&2
+    fi
 fi
 
 echo "==> [4/5] Checking clock sync (trading timestamps need accurate NTP)"

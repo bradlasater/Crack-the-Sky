@@ -19,10 +19,16 @@ the only spelling of it; converting one of those sites would both shorten the
 discount factor and read the wrong point off the curve, and neither error is
 visible in the output.
 
-The two are already separate on the day-bar path -- ``term_structure`` and
-``surface`` compute their rate tenor independently of the fit T -- and are
-still fused on the live path, where ``from_market.year_fraction`` feeds one
-value to both. Splitting that is its own change.
+On the day-bar path only the rate *tenor* is separate: ``term_structure`` and
+``surface`` read the curve at :func:`discount_year_fraction`, apart from the
+fit T. The discount *factor* still uses vol time. The Black-76 inversion
+(``term_structure._invert``, with ``S = F`` so ``q = r``) prices
+``e^(-rT) * Black(F, K, T)`` with the one T it is given, and that T is vol
+time. The relative price error is ``r * (T_vol - T_money)``, under 1e-4 at
+the short end and far below the noise in a day-bar close, so it is accepted
+for now. On the live path the two are fully fused:
+``from_market.year_fraction`` feeds one value to both. Splitting that is its
+own change.
 
 **Settlement side.** A date pair measures close to close, which is right for
 a PM-settled expiry (SPY, SPXW). An AM-settled one (SPX monthlies, VIX,

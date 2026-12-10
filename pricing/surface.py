@@ -1005,9 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
 
     Uses ``cli.run_job`` for the same reason term_structure does: the JSONL
     run log, the trading-day gate and the Healthchecks wiring come with it.
-    ``--date`` defaults to the previous trading day so the Tue-Sat cron line
-    needs no arguments and so a Saturday run gates on Friday's session, the
-    same convention ``term_structure`` and ``coverage_audit`` follow.
+    ``--date`` is chosen exactly as in ``term_structure``: the previous
+    trading day on the configured DATA_ROOT's calendar (``.env`` included),
+    unless ``--date D`` or ``--date=D`` is given.
 
     Bulk history does *not* come through here -- ``scripts/build_surface.py``
     calls :func:`build_for_date` directly, so backfilling a thousand closed

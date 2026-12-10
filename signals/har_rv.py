@@ -192,7 +192,10 @@ def _target(rv: np.ndarray, j: int, h: int) -> float | None:
 
 
 def _fit(X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, float]:
-    """OLS coefficients and residual sd (ddof = n - p) of one HAR fit."""
+    """OLS coefficients and residual sd ``sqrt(RSS / (n - p))`` of one HAR fit.
+
+    ``n - p`` is the degrees of freedom; in numpy terms that is ``ddof = p``.
+    """
     beta, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
     resid = y - X @ beta
     dof = len(y) - X.shape[1]

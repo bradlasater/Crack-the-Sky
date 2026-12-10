@@ -130,6 +130,9 @@ def _invert(price: float | None, F: float, K: float, T: float, r: float,
       and would drag any downstream average toward zero. Zero is the boundary
       the solver returns when the price says nothing, so it is treated as
       nothing -- no threshold required.
+
+    ``T`` is vol time, and the Black-76 price discounts with it too, not
+    with money time. See ``pricing/daycount.py`` for why that is accepted.
     """
     if price is None or price <= 0:
         return None
@@ -343,9 +346,10 @@ def main(argv: list[str] | None = None) -> int:
     as a capture that stops, and run_job is what wires up the Healthchecks
     ping, the per-run JSONL log and the trading-day gate.
 
-    ``--date`` defaults to the previous trading day so the Tue-Sat cron line
-    needs no arguments and so a Saturday run gates on Friday's session, the
-    same convention flatfile_pull and coverage_audit follow.
+    ``--date`` defaults to the previous trading day, found on the holiday
+    calendar of the configured DATA_ROOT (``.env`` included). The scheduled
+    Tue-Sat run therefore needs no arguments, and a Saturday run builds
+    Friday's session. An explicit ``--date D`` or ``--date=D`` always wins.
 
     Bulk history does *not* come through here -- ``scripts/build_term_structure.py``
     calls :func:`build_for_date` directly, so backfilling a thousand closed

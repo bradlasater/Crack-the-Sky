@@ -14,6 +14,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "refilter.sh"
 DAY = "2026-08-25"
@@ -79,6 +81,18 @@ def test_dotenv_data_root_is_passed_to_the_job(tmp_path: Path) -> None:
     root = tmp_path / "from-dotenv"
     _raw(root)
     wrap = _tree(tmp_path, dotenv=f"DATA_ROOT={root}\n")
+    proc, calls = _run(wrap, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert [c[0] for c in calls] == [str(root)]
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_quoted_dotenv_data_root_is_unquoted(tmp_path: Path, quote: str) -> None:
+    """Settings.load strips quotes; the exported value now beats .env in the
+    job, so the script must strip them too (and a CRLF line ending)."""
+    root = tmp_path / "quoted root"
+    _raw(root)
+    wrap = _tree(tmp_path, dotenv=f"DATA_ROOT=/old\nDATA_ROOT={quote}{root}{quote}\r\n")
     proc, calls = _run(wrap, tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert [c[0] for c in calls] == [str(root)]

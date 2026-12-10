@@ -70,7 +70,22 @@ if [ "$WORKERS" -lt 1 ]; then
     exit 2
 fi
 
-DATA_ROOT="${DATA_ROOT:-$(grep -E '^DATA_ROOT=' .env 2>/dev/null | cut -d= -f2 || true)}"
+dotenv_data_root() {
+    # DATA_ROOT from .env, read the way Settings.load reads it: the last
+    # DATA_ROOT= line, without a trailing CR or surrounding quotes. The
+    # parallel mode exports the value to the jobs, and there the environment
+    # beats .env, so a quoted value would otherwise become a path with quotes
+    # in it.
+    local v
+    v="$(grep -E '^DATA_ROOT=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    v="${v%$'\r'}"
+    case "$v" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "$v"
+}
+DATA_ROOT="${DATA_ROOT:-$(dotenv_data_root)}"
 DATA_ROOT="${DATA_ROOT:-/data/massive}"
 MANIFEST="$DATA_ROOT/_meta/flatfile_manifest.json"
 

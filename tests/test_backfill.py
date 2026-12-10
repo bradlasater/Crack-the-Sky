@@ -235,3 +235,29 @@ def test_everything_already_done_pulls_nothing(tmp_path: Path, stub_py: Path) ->
     proc = _run(tmp_path, days[0], days[-1], stub_py, BACKFILL_WORKERS="4")
     assert proc.returncode == 0, proc.stderr
     assert _calls(tmp_path) == []
+
+
+def test_a_quoted_dotenv_data_root_is_unquoted(tmp_path: Path) -> None:
+    """Parallel mode exports DATA_ROOT to the jobs, where it beats .env, so a
+    quoted .env value (Settings.load strips the quotes) must not reach them
+    with its quotes. The script runs from a copy whose .env this test owns."""
+    wrap = tmp_path / "wrap"
+    (wrap / "scripts").mkdir(parents=True)
+    (wrap / "scripts" / "backfill.sh").write_bytes(SCRIPT.read_bytes())
+    root = tmp_path / "quoted root"
+    root.mkdir()
+    (wrap / ".env").write_text(f'DATA_ROOT="{root}"\r\n', encoding="utf-8")
+    log = tmp_path / "seen"
+    stub = tmp_path / "stub"
+    stub.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' \"$DATA_ROOT\" >> '{log}'\n",
+                    encoding="utf-8")
+    stub.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "DATA_ROOT"}
+    proc = subprocess.run(
+        ["bash", str(wrap / "scripts" / "backfill.sh"), "2026-08-24", "2026-08-24"],
+        capture_output=True, text=True, check=False, timeout=60,
+        env={**env, "BACKFILL_PY": str(stub), "BACKFILL_WORKERS": "2",
+             "BACKFILL_SLEEP_S": "0", "MIN_FREE_GB": "0"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert log.read_text().splitlines() == [str(root)]

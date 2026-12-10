@@ -41,6 +41,7 @@ from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 import websockets
@@ -215,7 +216,19 @@ def ping(
         payload = payload.decode("utf-8", errors="ignore").encode("utf-8")
         requests.post(target, data=payload, timeout=PING_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - healthchecks must not fail jobs
-        print(f"warning: healthcheck ping failed: {exc}", file=sys.stderr)
+        # Never print the exception text: requests puts the full URL in it,
+        # the URL path holds the ping key, and in box.yml stderr goes to the
+        # public Actions logs. The type and the host are enough to debug.
+        print(f"warning: healthcheck ping failed: {type(exc).__name__} "
+              f"(host {_host(url)})", file=sys.stderr)
+
+
+def _host(url: str) -> str:
+    """Host part of ``url``, or a placeholder; never raises."""
+    try:
+        return urlsplit(url).hostname or "unknown"
+    except ValueError:
+        return "unknown"
 
 
 def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> None:

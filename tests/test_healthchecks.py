@@ -169,6 +169,24 @@ def test_ping_never_raises(monkeypatch, capsys) -> None:
     assert "healthcheck ping failed" in capsys.readouterr().err
 
 
+def test_ping_failure_never_prints_the_ping_key(monkeypatch, capsys) -> None:
+    """The ping key is the secret part of the URL, and requests puts the whole
+    URL in its error text. In box.yml stderr goes to the public Actions logs,
+    so only the exception type and the host may be printed."""
+    key = "s3cr3t-ping-key"
+    url = f"https://hc-ping.com/{key}/massive-x"
+    err = cli.requests.ConnectionError(
+        f"HTTPSConnectionPool(host='hc-ping.com', port=443): Max retries "
+        f"exceeded with url: /{key}/massive-x/fail?create=1"
+    )
+    monkeypatch.setattr(cli.requests, "post", _Recorder(exc=err))
+    cli.ping(url, "/fail", autocreate=True)
+    out = capsys.readouterr()
+    assert key not in out.err and key not in out.out
+    assert "ConnectionError" in out.err
+    assert "hc-ping.com" in out.err
+
+
 def test_ping_body_is_truncated(recorder: _Recorder) -> None:
     cli.ping("https://hc-ping.com/KEY/x", body="A" * 50_000)
     (_url, data), = recorder.calls

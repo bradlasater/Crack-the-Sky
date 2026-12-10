@@ -135,7 +135,7 @@ def clock(monkeypatch):
     """
     monkeypatch.setattr(market_gate, "now_et",
                         lambda: datetime(2026, 9, 16, 13, 0))
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
 
 
@@ -195,7 +195,7 @@ def test_dry_run_does_not_wait_for_publication(tmp_path: Path, monkeypatch) -> N
     passing quietly.
     """
     monkeypatch.setattr(market_gate, "now_et", lambda: datetime(2026, 9, 16, 9, 0))
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
 
     def _no_sleep(_s):
@@ -206,6 +206,41 @@ def test_dry_run_does_not_wait_for_publication(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
     out = fp._main(_args(dry_run=True), _settings(tmp_path), _log())
     assert out["datasets_missing"] == 3
+
+
+def test_the_publish_wait_uses_the_same_calendar_as_the_t1_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """main() and _pull_dataset must agree on which day is T-1.
+
+    main() picks T-1 from the configured root's calendar. If _pull_dataset
+    read a different calendar (the environment's DATA_ROOT), a holiday known
+    only to the configured root made it think the target was an old date:
+    no publish wait, so an 11:05 404 was an instant ABSENT and the run
+    exited 0 with T-1 missing.
+    """
+    root = tmp_path / "configured"
+    (root / "_meta").mkdir(parents=True)
+    # Monday 2026-09-07 is closed only in the configured root.
+    (root / "_meta" / "holidays.json").write_text(json.dumps([
+        {"date": "2026-09-07", "exchange": "NYSE",
+         "name": "Labor Day", "status": "closed"}
+    ]), encoding="utf-8")
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "env-root"))
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 8))
+    monkeypatch.setattr(market_gate, "now_et", lambda: datetime(2026, 9, 8, 11, 5))
+
+    class _Waited(Exception):
+        pass
+
+    def _sleep(_s):
+        raise _Waited
+
+    monkeypatch.setattr(fp.time, "sleep", _sleep)
+    friday = date(2026, 9, 4)
+    with pytest.raises(_Waited):
+        fp._pull_dataset(FakeS3(), _settings(root), "trades_v1", friday, _log(),
+                         _args(date=friday.isoformat()))
 
 
 def test_a_not_entitled_dataset_does_not_fail_the_run(tmp_path: Path, clock,
@@ -224,7 +259,7 @@ def test_an_absent_historical_date_does_not_fail_the_run(tmp_path: Path,
                                                          monkeypatch) -> None:
     """A backfill of a date the vendor never published is a miss, not a failure."""
     old = date(2023, 4, 3)
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
     s3 = FakeS3()
     monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)

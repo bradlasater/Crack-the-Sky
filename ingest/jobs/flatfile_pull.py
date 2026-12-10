@@ -609,8 +609,13 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
         # behaviour for the 11:05 cron run and absurd for an inspection, which
         # would sit there for the best part of an hour before printing what it
         # already knew at the first HEAD.
+        #
+        # The calendar must be the configured root's, the same one main()
+        # used to pick T-1. Otherwise a holiday known only to that root makes
+        # T-1 look like an old date, and its 404 is an instant ABSENT.
         wait_for_publish = (
-            not args.dry_run and d >= previous_trading_day(market_gate.today_et())
+            not args.dry_run
+            and d >= previous_trading_day(market_gate.today_et(), settings.data_root)
         )
         miss = _head_with_retry(s3, bucket, key, logger, wait_for_publish)
         if args.dry_run:

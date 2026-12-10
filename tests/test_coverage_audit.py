@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from ingest.common import landing
 from ingest.common.config import Settings
@@ -1196,3 +1199,105 @@ def test_the_curve_check_runs_in_the_real_audit(tmp_path: Path) -> None:
     _write_manifest(tmp_path, RUN_DATE)
     names = {c.name for c in audit.run_checks(_settings(tmp_path), RUN_DATE, _logger())}
     assert "rate_curve" in names
+
+
+# ---------------------------------------------------------------------------
+# Partition presence and the alert decision
+# ---------------------------------------------------------------------------
+#
+# These are the two places where a broken audit goes quiet instead of loud.
+# A check_partitions that always says PASS, or a _main_fn that logs a FAIL
+# but does not raise, would both look healthy in every other test here.
+
+PARTITION_DATASETS = ("contracts", "option_trades", "option_minute_bars",
+                      "option_day_bars", "forwards")
+
+
+def _land_rows(root: Path, dataset: str, day: date, rows: int) -> None:
+    from ingest import schemas
+
+    blank = {f.name: None for f in schemas.SCHEMAS[dataset]}
+    landing.write_clean(dataset, day, [dict(blank) for _ in range(rows)],
+                        job="test", data_root=root)
+
+
+def test_check_partitions_fails_every_missing_partition(tmp_path: Path) -> None:
+    checks = audit.check_partitions(_settings(tmp_path), RUN_DATE)
+    assert [c.name for c in checks] == [f"partition[{ds}]" for ds in PARTITION_DATASETS]
+    assert {c.status for c in checks} == {audit.FAIL}
+    assert all(c.detail == "partition missing or empty" for c in checks)
+
+
+def test_check_partitions_passes_and_counts_rows_when_landed(tmp_path: Path) -> None:
+    for n, ds in enumerate(PARTITION_DATASETS, start=1):
+        _land_rows(tmp_path, ds, RUN_DATE, n)
+    checks = {c.name: c for c in audit.check_partitions(_settings(tmp_path), RUN_DATE)}
+    assert {c.status for c in checks.values()} == {audit.PASS}
+    assert checks["partition[forwards]"].data == {"rows": 5}
+    assert checks["partition[contracts]"].detail == "1 rows"
+
+
+def test_check_partitions_fails_an_empty_parquet(tmp_path: Path) -> None:
+    """A file with zero rows is not data, so it must not count as presence."""
+    _land_rows(tmp_path, "option_trades", RUN_DATE, 0)
+    checks = {c.name: c for c in audit.check_partitions(_settings(tmp_path), RUN_DATE)}
+    assert checks["partition[option_trades]"].status == audit.FAIL
+    assert checks["partition[option_trades]"].data == {"rows": 0}
+
+
+def test_check_partitions_fails_an_unreadable_parquet(tmp_path: Path) -> None:
+    part = tmp_path / "clean" / "option_day_bars" / f"dt={RUN_DATE.isoformat()}"
+    part.mkdir(parents=True)
+    (part / "flatfile_pull-1.parquet").write_bytes(b"not a parquet file")
+    checks = {c.name: c for c in audit.check_partitions(_settings(tmp_path), RUN_DATE)}
+    assert checks["partition[option_day_bars]"].status == audit.FAIL
+    assert "unreadable" in checks["partition[option_day_bars]"].detail
+
+
+def _run_main_fn(tmp_path: Path, monkeypatch, checks: list, dry_run: bool = False):
+    monkeypatch.setattr(audit, "run_checks", lambda st, d, log: checks)
+    args = SimpleNamespace(date=RUN_DATE.isoformat(), dry_run=dry_run)
+    return audit._main_fn(args, _settings(tmp_path), _logger())
+
+
+def _coverage_json(tmp_path: Path) -> Path:
+    return landing.meta_path(audit.COVERAGE_NAME, data_root=tmp_path)
+
+
+def test_main_fn_raises_on_any_failure(tmp_path: Path, monkeypatch) -> None:
+    """The raise is the alert: run_job turns it into exit 1 and a /fail ping."""
+    checks = [audit.Check("good", audit.PASS, "ok"),
+              audit.Check("bad", audit.FAIL, "it broke"),
+              audit.Check("meh", audit.WARN, "watch it")]
+    with pytest.raises(audit.CoverageError) as exc:
+        _run_main_fn(tmp_path, monkeypatch, checks)
+    assert "1 coverage check(s) failed" in str(exc.value)
+    assert "bad: it broke" in str(exc.value)
+    # The report is still written, so the operator can see what failed.
+    payload = json.loads(_coverage_json(tmp_path).read_text(encoding="utf-8"))
+    assert [c["status"] for c in payload["checks"]] == [audit.PASS, audit.FAIL, audit.WARN]
+
+
+def test_main_fn_warnings_alone_do_not_alert(tmp_path: Path, monkeypatch) -> None:
+    checks = [audit.Check("good", audit.PASS, "ok"),
+              audit.Check("meh", audit.WARN, "watch it"),
+              audit.Check("later", audit.SKIP, "not yet")]
+    out = _run_main_fn(tmp_path, monkeypatch, checks)
+    assert out == {"rows": 3, "date": RUN_DATE.isoformat(), "failed": 0, "warned": 1}
+    assert _coverage_json(tmp_path).is_file()
+
+
+def test_main_fn_dry_run_still_alerts_but_writes_nothing(tmp_path: Path,
+                                                         monkeypatch) -> None:
+    checks = [audit.Check("bad", audit.FAIL, "it broke")]
+    with pytest.raises(audit.CoverageError):
+        _run_main_fn(tmp_path, monkeypatch, checks, dry_run=True)
+    assert not _coverage_json(tmp_path).exists()
+
+
+def test_main_fn_alerts_on_an_empty_archive(tmp_path: Path) -> None:
+    """Over the real checks: a box with no data at all must not pass."""
+    args = SimpleNamespace(date=RUN_DATE.isoformat(), dry_run=True)
+    with pytest.raises(audit.CoverageError) as exc:
+        audit._main_fn(args, _settings(tmp_path), _logger())
+    assert "partition[option_trades]: partition missing or empty" in str(exc.value)

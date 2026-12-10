@@ -102,7 +102,7 @@
           <tr><td class="job">HEALTHCHECKS_PING_KEY</td><td>Per-job checks. Without it, a dead job is silent.</td></tr>
           <tr><td class="job">HEALTHCHECKS_API_KEY</td><td>Management key used only by <code>scripts/setup_healthchecks.py</code> to create/update the checks. Not read at run time, and not the ping key.</td></tr>
           <tr><td class="job">HEALTHCHECKS_BASE</td><td>Ping root (hosted <code>https://hc-ping.com</code>; self-host <code>https://&lt;host&gt;/ping</code>).</td></tr>
-          <tr><td class="job">DRIFT_CHECK_R</td><td>Optional scalar r override for the 17:00 canary. Unset → landed Treasury curve per contract. <code>0.04</code> is only the fallback when <code>rates_sync</code> has never run.</td></tr>
+          <tr><td class="job">DRIFT_CHECK_R</td><td>Optional scalar r override for the 17:00 canary. Unset → landed Treasury curve per contract. There is no fallback rate: with no curve on disk, no contract can be priced and the canary fails with <code>no contracts priced</code>. Set it only to force one flat rate, for example for an A/B run.</td></tr>
           <tr><td class="job">DRIFT_ALERT_WEBHOOK</td><td>Optional FAIL POST. Healthchecks + exit 1 remain the alert.</td></tr>
         </tbody>
       </table>

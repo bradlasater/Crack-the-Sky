@@ -90,3 +90,24 @@ def test_a_file_rewritten_in_place_is_seen_for_a_new_date(tmp_path: Path) -> Non
     rows.append(dict(rows[0], date="2026-08-31"))
     pq.write_table(pa.Table.from_pylist(rows, schema=pq.read_schema(path)), path)
     assert load_curve("2026-09-01", tmp_path).date == "2026-08-31"
+
+
+def test_new_dates_reuse_the_parsed_history(tmp_path: Path, monkeypatch) -> None:
+    """An archive rebuild asks for a new date every session. Each new date
+    used to re-read the whole treasury_yields history (~0.12 s a date on the
+    real 1962+ file set); the parsed history is now read once per root and
+    file set."""
+    _land(tmp_path, date(2026, 9, 1), ROW)
+    _land(tmp_path, date(2026, 9, 2), dict(ROW, date="2026-08-31"))
+    reads = 0
+    real = pq.read_table
+
+    def counting(*a, **kw):  # noqa: ANN002, ANN003, ANN202
+        nonlocal reads
+        reads += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(pq, "read_table", counting)
+    for day in range(1, 31):
+        load_curve(date(2026, 9, day), tmp_path)
+    assert reads == 2

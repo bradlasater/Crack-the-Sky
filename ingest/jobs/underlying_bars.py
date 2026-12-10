@@ -8,18 +8,19 @@ Bar timestamps are stored exactly as delivered (``t`` = ms epoch ->
 
 NOTE (tier entitlement): same-day SPY minute aggs are 403 on the Options
 Developer plan ("plan doesn't include this data timeframe"); T-1 works. The
-cron schedule therefore runs this job once each morning with
+timer schedule therefore runs this job once each morning with
 ``--prev-trading-day`` (T-1 session) instead of intraday; the intraday SPY
 price comes from ``snapshot_sweep``'s ``underlying_price`` field.
 """
 
 from __future__ import annotations
 
+import argparse
 import sys
 from typing import Any
 
-from ingest.common import landing, market_gate, ratelimit
-from ingest.common.cli import run_job
+from ingest.common import landing, ratelimit
+from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.http_client import MassiveClient
 from ingest.common.logging_utils import JsonlLogger
@@ -44,7 +45,9 @@ def _bar_record(ticker: str, bar: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     run_date = run_date_from_args(args)
     client = MassiveClient(settings, priority=ratelimit.LOW)
     totals = {"rows": 0}
@@ -56,13 +59,18 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
         raw_bars = body.get("results") or []
         records = [_bar_record(ticker, b) for b in raw_bars]
         if not args.dry_run and records:
+            job = f"{JOB}-{ticker}"
             raw_path = landing.write_raw(
                 "underlying_minute_bars", run_date,
                 ({"ticker": ticker, **b} for b in raw_bars),
-                job=f"{JOB}-{ticker}",
+                job=job, data_root=settings.data_root,
             )
-            clean_path = landing.write_clean(
-                "underlying_minute_bars", run_date, records, job=f"{JOB}-{ticker}"
+            # Replace, do not add: after a Monday holiday Tuesday's T-1 is
+            # Friday again, and a second file would double every bar. Raw
+            # keeps both payloads.
+            clean_path = landing.replace_clean(
+                "underlying_minute_bars", run_date, records, job,
+                data_root=settings.data_root,
             )
             logger.log(
                 "underlying_bars_synced",
@@ -79,15 +87,14 @@ def main(argv: list[str] | None = None) -> None:
     """Entry point: ``python -m ingest.jobs.underlying_bars [--date D | --prev-trading-day]``.
 
     ``--prev-trading-day`` resolves ``--date`` to the previous trading day
-    (via :func:`market_gate.previous_trading_day`) unless ``--date`` was
-    given explicitly — same default pattern ``flatfile_pull`` uses, so the
-    08:05 Tue–Sat cron run always targets yesterday's session.
+    (via :func:`cli.with_default_date`) unless ``--date`` was given
+    explicitly, so the 08:05 Tue–Sat timer run always targets yesterday's
+    session.
     """
     argv, prev = strip_flag(list(sys.argv[1:] if argv is None else argv),
                             "--prev-trading-day")
-    # "--date=X" is a single argv token; see flatfile_pull.main.
-    if prev and not any(a == "--date" or a.startswith("--date=") for a in argv):
-        argv += ["--date", market_gate.previous_trading_day(market_gate.today_et()).isoformat()]
+    if prev:
+        argv = with_default_date(argv)
     run_job(JOB, _main_fn, argv)
 
 

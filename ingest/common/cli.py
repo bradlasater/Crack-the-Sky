@@ -40,14 +40,15 @@ from collections.abc import Callable, Mapping
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import requests
 import websockets
 from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 
 from ingest.common import market_gate
-from ingest.common.config import Settings
+from ingest.common.config import Settings, default_data_root
 from ingest.common.http_client import RETRYABLE_STATUS, MassiveHTTPError
 from ingest.common.logging_utils import JsonlLogger, get_run_logger
 
@@ -71,6 +72,24 @@ def build_parser(job_name: str) -> argparse.ArgumentParser:
         help="comma-separated underlyings (job-specific default when omitted)",
     )
     return parser
+
+
+def with_default_date(argv: list[str]) -> list[str]:
+    """Return a copy of ``argv`` that ends in ``--date <previous trading day>``.
+
+    The jobs that read yesterday's session call this before ``run_job``. An
+    explicit date always wins, in either argparse form: ``--date=X`` is one
+    token, so a test for a bare ``--date`` misses it, and argparse keeps the
+    last value, so the appended default would replace the caller's date.
+
+    T-1 uses the calendar under ``config.default_data_root()``. This runs
+    before ``Settings.load()`` copies .env into the environment, so a bare
+    ``previous_trading_day(today)`` would miss a DATA_ROOT set only in .env.
+    """
+    if any(a == "--date" or a.startswith("--date=") for a in argv):
+        return list(argv)
+    prev = market_gate.previous_trading_day(market_gate.today_et(), default_data_root())
+    return [*argv, "--date", prev.isoformat()]
 
 
 HEALTHCHECK_SLUG_PREFIX = "massive-"
@@ -165,7 +184,7 @@ def _extra_checks_by_owner() -> dict[str, tuple[str, ...]]:
 def owned_extra_checks(job_name: str) -> tuple[str, ...]:
     """Extra checks this job must settle on a holiday skip.
 
-    cron fires Mon-Fri regardless of the market calendar. Job-owned extra
+    The timers fire on weekdays regardless of the market calendar. Job-owned extra
     checks still have weekday schedules, so a SystemExit(0) from
     ``require_trading_day`` that only settles the primary check would page
     them on every weekday holiday.
@@ -197,21 +216,35 @@ def ping(
         payload = payload.decode("utf-8", errors="ignore").encode("utf-8")
         requests.post(target, data=payload, timeout=PING_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - healthchecks must not fail jobs
-        print(f"warning: healthcheck ping failed: {exc}", file=sys.stderr)
+        # Never print the exception text: requests puts the full URL in it,
+        # the URL path holds the ping key, and in box.yml stderr goes to the
+        # public Actions logs. The type and the host are enough to debug.
+        print(f"warning: healthcheck ping failed: {type(exc).__name__} "
+              f"(host {_host(url)})", file=sys.stderr)
 
 
-def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> None:
+def _host(url: str) -> str:
+    """Host part of ``url``, or a placeholder; never raises."""
+    try:
+        return urlsplit(url).hostname or "unknown"
+    except ValueError:
+        return "unknown"
+
+
+def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> NoReturn:
     """Run ``main_fn`` with standard job plumbing, then exit 0 (ok) / 1 (error).
 
     Steps: parse args -> load settings -> open run log -> market gate (unless
     ``--force``) -> time ``main_fn`` -> log ``job_end`` -> healthcheck ping
     (``/fail`` suffix on exception).
 
-    Transient exceptions are retried in-process (see ``_retry_policy``):
-    cron has no backoff, so without this a one-off network blip waits a full
-    tick -- a full day for the T-1 jobs -- before trying again. Retries share
-    one Healthchecks run: a single ``/start`` up front and exactly one
-    terminal ping at the end. SystemExit (market gate, explicit exits) and
+    Transient exceptions are retried inside the run (see ``_retry_policy``).
+    The systemd units also restart a failed job, but a restart is a new run:
+    the failed run has already sent ``/fail``, so a one-off network blip
+    would still page. Some units also have no restart at all (``restart:
+    null`` in deploy/schedule.json). Retries inside the run share one
+    Healthchecks run: a single ``/start`` up front and exactly one terminal
+    ping at the end. SystemExit (market gate, explicit exits) and
     KeyboardInterrupt are never retried.
     """
     args = build_parser(job_name).parse_args(argv)
@@ -257,7 +290,7 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
                  body=f"{job_name} ok: rows={summary.get('rows', 0)} in {duration_s}s")
             break
         except SystemExit as exc:
-            # market_gate.require_trading_day() exits 0 on holidays, and cron fires
+            # market_gate.require_trading_day() exits 0 on holidays, and timers fire
             # on weekdays regardless of the market calendar. Without a terminal
             # ping here the check stays in "started" and Healthchecks reports a
             # hung run on every market holiday -- a false page roughly ten times a

@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterable
+import uuid
+from collections.abc import Iterable, Iterator
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,38 @@ def _unique_clean_path(out_dir: Path, job: str) -> Path:
     while (path := out_dir / f"{job}-{stamp}.parquet").exists():
         stamp += 1
     return path
+
+
+def _write_parquet_atomic(table: Any, out_dir: Path, job: str) -> Path:
+    """Write ``table`` as a new ``{job}-{epoch_ms}.parquet``; returns the path.
+
+    Readers load every ``*.parquet`` in a partition, so a crash in the middle
+    of a write used to leave a broken file that made every later read of that
+    day raise. The table goes to a hidden temporary name that does not end in
+    ``.parquet``, so no reader picks it up, and then appears under its final
+    name in one step.
+
+    That step is a hard link, not ``os.replace``. The name is picked before
+    the write (so the stamp is the start time, as before), and a write can
+    take a while. If another writer lands the same name meanwhile,
+    ``os.replace`` would overwrite its file without an error; ``os.link``
+    fails instead, and the stamp moves on. quarantine_prior already relies on
+    hard links under DATA_ROOT.
+    """
+    import pyarrow.parquet as pq
+
+    path = _unique_clean_path(out_dir, job)
+    tmp = out_dir / f".{job}-{uuid.uuid4().hex}.tmp"
+    try:
+        pq.write_table(table, tmp)
+        while True:
+            try:
+                os.link(tmp, path)
+                return path
+            except FileExistsError:
+                path = _unique_clean_path(out_dir, job)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def write_raw(
@@ -136,8 +169,6 @@ def write_clean(
             "pyarrow is required for clean parquet writes; "
             "install it (pip install -r requirements.txt)"
         )
-    import pyarrow.parquet as pq
-
     schema = _schema(dataset)
     projected = [
         {field.name: rec.get(field.name) for field in schema} for rec in records
@@ -147,9 +178,7 @@ def write_clean(
     day = dt.isoformat() if isinstance(dt, date) else str(dt)
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _unique_clean_path(out_dir, job)
-    pq.write_table(table, path)
-    return path
+    return _write_parquet_atomic(table, out_dir, job)
 
 
 def write_clean_table(
@@ -165,8 +194,6 @@ def write_clean_table(
     row in Python. Callers that already filtered columnar (flatfile_pull) skip
     that entirely.
     """
-    import pyarrow.parquet as pq
-
     schema = _schema(dataset)
     if not table.schema.equals(schema):
         raise ValueError(
@@ -176,9 +203,7 @@ def write_clean_table(
     day = dt.isoformat() if isinstance(dt, date) else str(dt)
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = _unique_clean_path(out_dir, job)
-    pq.write_table(table, path)
-    return path
+    return _write_parquet_atomic(table, out_dir, job)
 
 
 def clean_files(
@@ -195,7 +220,7 @@ def clean_files(
     return sorted(part.glob(f"{job}-*.parquet"))
 
 
-def _quarantine_candidates(dest: Path, name: str) -> Iterable[Path]:
+def _quarantine_candidates(dest: Path, name: str) -> Iterator[Path]:
     """Destination paths under ``dest`` for ``name``, first-free-first.
 
     Quarantining the same partition twice (a second refilter, or a reconcile
@@ -274,6 +299,47 @@ def quarantine_prior(
             moved.append(target)
             break
     return moved
+
+
+def _is_own_clean_file(path: Path, job: str) -> bool:
+    """True when ``path`` is named exactly ``{job}-{epoch_ms}.parquet``.
+
+    ``clean_files`` globs ``{job}-*.parquet``, and that also matches a longer
+    job name that starts with this one (``dividends_sync`` matches
+    ``dividends_sync-SPY-<ms>.parquet``). A replace must never move another
+    job's or another ticker's file aside, so it checks the full name.
+    """
+    stamp = path.name.removeprefix(f"{job}-").removesuffix(".parquet")
+    return path.name == f"{job}-{stamp}.parquet" and stamp.isascii() and stamp.isdigit()
+
+
+def replace_clean(
+    dataset: str,
+    dt: date | str,
+    records: Iterable[dict[str, Any]],
+    job: str,
+    data_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Write this job's output for one partition, replacing its earlier output.
+
+    ``write_clean`` adds a new file on every run, so a retry or a second run
+    for the same day leaves two files, and a whole-partition read returns
+    every row twice. This snapshots the job's files, writes the new one, and
+    only then quarantines the snapshot. The order matters: quarantining first
+    would leave the partition empty if the write failed.
+    """
+    if dataset in schemas.APPEND_ONLY_DATASETS:
+        # Check before the write: quarantine_prior would refuse after it, and
+        # the new file would already be on disk next to the old one.
+        raise ValueError(f"{dataset} is append-only; it cannot be replaced")
+    prior = [
+        p for p in clean_files(dataset, dt, job, data_root)
+        if _is_own_clean_file(p, job)
+    ]
+    path = write_clean(dataset, dt, records, job, data_root)
+    if prior:
+        quarantine_prior(dataset, dt, job, data_root, only=prior)
+    return path
 
 
 def meta_path(name: str, data_root: str | os.PathLike[str] | None = None) -> Path:

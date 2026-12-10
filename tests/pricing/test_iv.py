@@ -111,6 +111,23 @@ def test_newton_recovers_sigma_without_brent(monkeypatch: pytest.MonkeyPatch) ->
     assert iv == pytest.approx(sig, rel=1e-8, abs=1e-10)
 
 
+def test_price_no_vol_can_reach_fails_on_the_bracket_not_nan() -> None:
+    """Inside the no-arbitrage bounds but above the price at the 10.0 vol
+    ceiling: Newton pins at the ceiling, both brackets (the full one and the
+    one rebuilt around the Newton point) keep one sign, and the solver must
+    say so rather than return a vol."""
+    S, K, T, r = 100.0, 100.0, 1.0, 0.0
+    ceiling_px = float(price(S, K, T, r, 10.0, "call", q=0.0))
+    target = 99.99999
+    assert ceiling_px < target < S
+    with pytest.raises(ValueError) as exc:
+        implied_vol(target, S, K, T, r, "call", q=0.0)
+    msg = str(exc.value)
+    assert msg.startswith("implied vol bracket does not change sign (price=99.99999, ")
+    # The second bracket is the one rebuilt around the Newton point (10/4).
+    assert "model[2.5]=" in msg and "model[10.0]=" in msg
+
+
 def test_newton_recovers_put_sigma_without_brent(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_a, **_k):
         raise AssertionError("Newton should have converged before Brent")

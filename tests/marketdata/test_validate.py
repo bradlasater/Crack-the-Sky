@@ -190,3 +190,29 @@ def test_empty_roots_rejected() -> None:
 
     with pytest.raises(ValueError, match="no roots"):
         narrow_roots(())
+
+
+def test_malformed_tickers_fail_ticker_parse() -> None:
+    """A ticker that is not an OPRA option symbol is counted and FAILs; it is
+    neither a foreign root nor silently dropped."""
+    checks = validate_tickers(
+        ["O:SPY260831C00420000", "SPY", "O:SPY26083C00420000", ""],
+        roots=("SPY",),
+    )
+    by_name = {c.name: c for c in checks}
+    assert by_name["ticker_parse"].status == FAIL
+    assert by_name["ticker_parse"].detail == "3 ticker(s) are not OPRA option symbols"
+    assert by_name["ticker_parse"].data == {"malformed": 3}
+    assert by_name["ticker_purity"].status == PASS
+    assert by_name["root[SPY]"].status == PASS
+    assert "rows" not in by_name
+
+
+def test_only_malformed_tickers_still_fail_without_a_rows_check() -> None:
+    """All-malformed input fails on ticker_parse and the empty root, and does
+    not also claim there were no tickers."""
+    checks = validate_tickers(["not-a-ticker"], roots=("SPY",))
+    by_name = {c.name: c for c in checks}
+    assert by_name["ticker_parse"].status == FAIL
+    assert by_name["root[SPY]"].status == FAIL
+    assert "rows" not in by_name

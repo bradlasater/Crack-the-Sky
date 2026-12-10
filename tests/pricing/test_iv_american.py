@@ -195,10 +195,12 @@ def test_american_put_accepts_price_above_discounted_strike() -> None:
     disc_k = K * math.exp(-R * T)
     px = 0.5 * (disc_k + K)
     assert disc_k < px < K
-    try:
-        implied_vol_american(px, S0, K, T, R, "put", q=0.0, n_steps=51)
-    except ValueError as exc:
-        assert "above max bound" not in str(exc)
+    # Not just "no above-max error": the price is reachable on the tree, so
+    # the solver returns a vol that reprices it.
+    sigma = implied_vol_american(px, S0, K, T, R, "put", q=0.0, n_steps=51)
+    assert math.isfinite(sigma) and sigma > 0.0
+    back = crr_price(S0, K, T, R, sigma, "put", q=0.0, n_steps=51, american=True)
+    assert back == pytest.approx(px, abs=1e-4)
 
 
 def test_american_call_accepts_price_above_discounted_spot() -> None:
@@ -207,10 +209,10 @@ def test_american_call_accepts_price_above_discounted_spot() -> None:
     disc_s = S0 * math.exp(-q * T)
     px = 0.5 * (disc_s + S0)
     assert disc_s < px < S0
-    try:
-        implied_vol_american(px, S0, K, T, 0.01, "call", q=q, n_steps=51)
-    except ValueError as exc:
-        assert "above max bound" not in str(exc)
+    sigma = implied_vol_american(px, S0, K, T, 0.01, "call", q=q, n_steps=51)
+    assert math.isfinite(sigma) and sigma > 0.0
+    back = crr_price(S0, K, T, 0.01, sigma, "call", q=q, n_steps=51, american=True)
+    assert back == pytest.approx(px, abs=1e-4)
 
 
 def test_american_call_dividend_floor_is_undiscounted_intrinsic() -> None:
@@ -243,3 +245,18 @@ def test_round_trip_american_via_forward() -> None:
 def test_rejects_a_degenerate_tree(bad: int) -> None:
     with pytest.raises(ValueError, match="n_steps must be >= 2"):
         implied_vol_american(5.0, S0, 100.0, 0.5, R, "put", q=0.0, n_steps=bad)
+
+
+def test_price_no_vol_can_reach_fails_on_the_bracket_not_nan() -> None:
+    """Under the American cap S but above the tree price at the 10.0 vol
+    ceiling: there is no sign change to bracket, and the solver says so."""
+    K, T = 100.0, 1.0
+    ceiling_px = crr_price(S0, K, T, R, 10.0, "call", q=0.0, n_steps=51, american=True)
+    target = 99.99999
+    assert ceiling_px < target < S0
+    with pytest.raises(ValueError) as exc:
+        implied_vol_american(target, S0, K, T, R, "call", q=0.0, n_steps=51)
+    msg = str(exc.value)
+    assert msg.startswith("implied vol bracket does not change sign (price=99.99999, ")
+    assert f"model[{crr_vol_floor(T, R, 0.0, 51)}]=" in msg
+    assert "model[10.0]=" in msg

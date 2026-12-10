@@ -79,6 +79,7 @@
           <tr><td class="job">MASSIVE_S3_ACCESS_KEY_ID<br>MASSIVE_S3_SECRET_ACCESS_KEY</td><td>Flat-file access keys (placeholders exit 3 on pull).</td></tr>
           <tr><td class="job">MASSIVE_S3_ENDPOINT<br>MASSIVE_S3_BUCKET</td><td>Flat-file endpoint and bucket (defaults <code>https://files.massive.com</code> / <code>flatfiles</code>).</td></tr>
           <tr><td class="job">IBKR_FLEX_TOKEN<br>IBKR_FLEX_QUERY_ID<br>IBKR_ACCOUNT_ID</td><td>Read-only Flex Web Service (no gateway). Commented in <code>.env.example</code>; required only for <code>ibkr_executions</code>. Token expires ~yearly.</td></tr>
+          <tr><td class="job">IBKR_FLEX_BASE</td><td>Flex Web Service base URL. Default <code>https://ndcdyn.interactivebrokers.com/AccountManagement/FlexWebService</code>. Set it only if IBKR moves the service.</td></tr>
         </tbody>
       </table>
 
@@ -109,6 +110,12 @@
 
       <h2 id="knobs-code-tuning">Code-side knobs</h2>
       <p>
+        Commented in <code>.env.example</code> with their defaults:
+        <code>TZ_NAME</code> (America/New_York — the exchange clock for the
+        market-session gate) and <code>TRADES_CONCURRENCY</code> (8 —
+        concurrent contract fetches in <code>trades_watchlist</code>).
+      </p>
+      <p>
         Also in code, not in <code>.env.example</code>:
         <code>MASSIVE_MAX_RPS</code> (60 — sustained; probed clean to 100 rps
         on 2026-09-03) and <code>MASSIVE_BURST</code> (40 — held back
@@ -127,17 +134,24 @@
         enforced),
         <code>MASSIVE_PRIORITY_CLAIM_S</code> (1.0 — a waiting NORMAL caller
         stamps this so LOW callers stand aside),
-        <code>TRADES_CONCURRENCY</code> (8),
         <code>TRADES_BACKOFF_MAX</code> (4 — adaptive poll slots; set 1 to disable),
         <code>RETAIN_DAYS</code> (90),
         <code>QUARANTINE_RETAIN_DAYS</code> (30 — superseded re-filter output
         under <code>_quarantine/</code>, pruned on the monthly run),
         <code>FLATFILE_RETAIN_DAYS</code> (365 — only consulted with
         <code>prune_raw.sh --flatfiles</code>, which is opt-in),
-        <code>MIN_FREE_GB</code> (100 on backfill),
-        <code>TZ_NAME</code> (America/New_York),
+        <code>MIN_FREE_GB</code> (100 on <code>backfill.sh</code>, 80 on
+        <code>refilter.sh</code>),
         <code>JOB_MAX_ATTEMPTS</code> (3) / <code>JOB_RETRY_BASE_S</code> (30s,
-        doubling, capped at 300s) — in-run retry, since cron has no backoff.
+        doubling, capped at 300s) — retry inside one run; across runs, the
+        systemd <code>Restart=</code> settings in <code>deploy/schedule.json</code>
+        retry the low-frequency jobs.
+        For <code>scripts/backfill.sh</code> only:
+        <code>BACKFILL_WORKERS</code> (4 — dates pulled in parallel; 1 is the
+        old serial loop), <code>BACKFILL_ORDER</code> (<code>newest</code>
+        first, or <code>oldest</code>), <code>BACKFILL_SLEEP_S</code> (2 —
+        pause between dates) and <code>BACKFILL_PY</code>
+        (<code>venv/bin/python</code>).
         Legacy <code>HEALTHCHECKS_PING_URL</code> is rejected.
       </p>
 

@@ -454,16 +454,20 @@ def test_failed_polls_are_retried_next_slot_not_treated_as_silence(
 
     s = _settings(tmp_path)
     monkeypatch.setattr(job, "_now_et", _midsession)
+    # O:LIVE prints a new trade every slot, so it is always due. Without it,
+    # slots where O:OK has backed off poll only O:ERR, and a slot whose every
+    # poll failed is an outage that rightly fails the run (see
+    # test_run_fails_when_every_due_ticker_errors).
     monkeypatch.setattr(
         job,
         "compute_watchlist",
-        lambda *a, **k: [{"ticker": "O:ERR"}, {"ticker": "O:OK"}],
+        lambda *a, **k: [{"ticker": "O:ERR"}, {"ticker": "O:LIVE"}, {"ticker": "O:OK"}],
     )
     args = argparse.Namespace(
         date="2026-09-04", limit=None, dry_run=False, force=True, underlying=None
     )
-    for _ in range(4):
-        client = _Boom({"O:OK": []})
+    for slot in range(4):
+        client = _Boom({"O:OK": [], "O:LIVE": [_trade(slot + 1)]})
         # Bind per-iteration: a bare closure over `client` is B023, and the
         # late-binding it warns about is exactly what would break this loop.
         monkeypatch.setattr(job, "MassiveClient", lambda *a, _c=client, **k: _c)
@@ -577,6 +581,42 @@ def test_run_fails_when_every_ticker_errors(tmp_path: Path, monkeypatch) -> None
     logger = JsonlLogger(path=None, echo=False)
     with pytest.raises(RuntimeError, match="every ticker poll failed"):
         job._main_fn(_args(), _settings(tmp_path), logger)
+
+
+def test_run_fails_when_every_due_ticker_errors(tmp_path: Path, monkeypatch) -> None:
+    """The outage test is about the tickers this slot polled, not the list.
+
+    With backoff, a slot often polls only some of the watchlist. If every one
+    of those polls fails, nothing was learned and the run must fail -- the
+    old check compared with the whole list, so it stayed green whenever any
+    ticker was backed off.
+    """
+    monkeypatch.setattr(job, "compute_watchlist",
+                        lambda *a, **k: [{"ticker": "O:SPY1"}, {"ticker": "O:SPY2"}])
+    monkeypatch.setattr(job, "_due_tickers", lambda tickers, *a, **k: ["O:SPY1"])
+
+    class _BrokenClient:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def paginate(self, path, params=None, limit=1000):
+            raise RuntimeError("upstream exploded")
+
+    monkeypatch.setattr(job, "MassiveClient", _BrokenClient)
+    logger = JsonlLogger(path=None, echo=False)
+    with pytest.raises(RuntimeError, match=r"every ticker poll failed \(1/1\)"):
+        job._main_fn(_args(), _settings(tmp_path), logger)
+
+
+def test_a_slot_with_nothing_due_is_not_an_outage(tmp_path: Path, monkeypatch) -> None:
+    """Zero polls and zero errors is a quiet slot, not a failed one."""
+    monkeypatch.setattr(job, "compute_watchlist",
+                        lambda *a, **k: [{"ticker": "O:SPY1"}])
+    monkeypatch.setattr(job, "_due_tickers", lambda tickers, *a, **k: [])
+    monkeypatch.setattr(job, "MassiveClient", lambda *a, **k: _FakeClient({}))
+    summary = job._main_fn(_args(), _settings(tmp_path), JsonlLogger(path=None, echo=False))
+    assert summary["polled"] == 0
+    assert summary["errors"] == 0
 
 
 def test_partial_failure_still_lands_good_tickers(tmp_path: Path, monkeypatch) -> None:

@@ -400,6 +400,33 @@ def test_prior_output_survives_a_failed_write(tmp_path: Path, monkeypatch) -> No
     assert not (tmp_path / "_quarantine").exists()
 
 
+def test_replace_quarantines_the_old_output_and_keeps_the_new(tmp_path: Path) -> None:
+    """The refilter.sh success path: one new file stays, the old one moves.
+
+    The old file is moved, not deleted, so an earlier pass can still be
+    recovered from _quarantine/ if the new filter turns out to be wrong.
+    """
+    import pyarrow.parquet as pq
+
+    d = date(2026, 8, 28)
+    clean = CLEAN_DATASET["trades_v1"]
+    _reusable_day(tmp_path, d)
+    rows = [{f.name: None for f in schemas.SCHEMAS[clean]}]
+    old = landing.write_clean(clean, d, rows, job="flatfile_pull", data_root=tmp_path)
+
+    result = _pull_dataset(_ExplodingS3(), _settings_for(tmp_path), "trades_v1", d,
+                           JsonlLogger(path=None, echo=False), _args())
+
+    assert result.entry is not None and result.entry["rows_kept"] == 5
+    part = tmp_path / "clean" / clean / f"dt={d.isoformat()}"
+    left = list(part.glob("*.parquet"))
+    assert len(left) == 1 and left[0] != old
+    assert pq.ParquetFile(left[0]).metadata.num_rows == 5
+    moved = tmp_path / "_quarantine" / "refilter" / clean / f"dt={d.isoformat()}" / old.name
+    assert moved.is_file()
+    assert pq.ParquetFile(moved).metadata.num_rows == 1
+
+
 def test_quarantine_only_moves_the_named_files(tmp_path: Path) -> None:
     """`only` must spare the file just written, and move exactly the rest."""
     from datetime import date

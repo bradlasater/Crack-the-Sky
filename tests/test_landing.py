@@ -254,6 +254,55 @@ def test_replace_clean_keeps_the_old_file_when_the_write_fails(
     assert _quarantined(tmp_path) == []
 
 
+@pytest.mark.parametrize("writer", ["write_clean", "write_clean_table"])
+def test_a_failed_clean_write_leaves_no_parquet_behind(
+    tmp_path: Path, monkeypatch, writer: str
+) -> None:
+    """A crash mid-write must not leave a broken file under a ``*.parquet`` name.
+
+    Readers load every ``*.parquet`` in a partition, so one truncated file
+    made every later read of that day raise ``ArrowInvalid``.
+    """
+    import pyarrow.parquet as pq
+
+    from ingest import schemas
+
+    seen: list[list[Path]] = []
+
+    def _dies_half_way(table, where, *a, **k):
+        Path(where).write_bytes(b"PAR1 truncated")
+        seen.append(sorted(_part(tmp_path).glob("*.parquet")))
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(pq, "write_table", _dies_half_way)
+    records = [_dividend(1.0)]
+    with pytest.raises(OSError):
+        if writer == "write_clean":
+            landing.write_clean("dividends", DT, records, job="dividends_sync-SPY",
+                                data_root=tmp_path)
+        else:
+            table = schemas.pa.Table.from_pylist(
+                [{f.name: r.get(f.name) for f in schemas.SCHEMAS["dividends"]}
+                 for r in records],
+                schema=schemas.SCHEMAS["dividends"],
+            )
+            landing.write_clean_table("dividends", DT, table,
+                                      job="dividends_sync-SPY", data_root=tmp_path)
+
+    assert seen == [[]], "the half-written file must not be visible as *.parquet"
+    assert list(_part(tmp_path).iterdir()) == [], "the temporary file is removed"
+
+
+def test_clean_write_lands_under_the_final_name(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    path = landing.write_clean("dividends", DT, [_dividend(1.0)],
+                               job="dividends_sync-SPY", data_root=tmp_path)
+    assert list(_part(tmp_path).iterdir()) == [path]
+    assert path.name.startswith("dividends_sync-SPY-") and path.suffix == ".parquet"
+    assert pq.read_table(path).column("cash_amount").to_pylist() == [1.0]
+
+
 def test_replace_clean_refuses_append_only_datasets(tmp_path: Path) -> None:
     """Refuse before writing, so nothing lands when the move would be refused."""
     from ingest import schemas

@@ -63,6 +63,26 @@ def _unique_clean_path(out_dir: Path, job: str) -> Path:
     return path
 
 
+def _write_parquet_atomic(table: Any, path: Path) -> None:
+    """Write ``table`` to ``path`` so that readers never see a partial file.
+
+    Readers load every ``*.parquet`` in a partition, so a crash in the middle
+    of a write used to leave a broken file that made every later read of that
+    day raise. The temporary name is hidden and does not end in ``.parquet``,
+    so no reader picks it up. It is in the same folder, so ``os.replace`` is
+    an atomic rename on the same filesystem.
+    """
+    import pyarrow.parquet as pq
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        pq.write_table(table, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def write_raw(
     dataset: str,
     dt: date | str,
@@ -136,8 +156,6 @@ def write_clean(
             "pyarrow is required for clean parquet writes; "
             "install it (pip install -r requirements.txt)"
         )
-    import pyarrow.parquet as pq
-
     schema = _schema(dataset)
     projected = [
         {field.name: rec.get(field.name) for field in schema} for rec in records
@@ -148,7 +166,7 @@ def write_clean(
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = _unique_clean_path(out_dir, job)
-    pq.write_table(table, path)
+    _write_parquet_atomic(table, path)
     return path
 
 
@@ -165,8 +183,6 @@ def write_clean_table(
     row in Python. Callers that already filtered columnar (flatfile_pull) skip
     that entirely.
     """
-    import pyarrow.parquet as pq
-
     schema = _schema(dataset)
     if not table.schema.equals(schema):
         raise ValueError(
@@ -177,7 +193,7 @@ def write_clean_table(
     out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = _unique_clean_path(out_dir, job)
-    pq.write_table(table, path)
+    _write_parquet_atomic(table, path)
     return path
 
 

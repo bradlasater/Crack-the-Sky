@@ -61,7 +61,6 @@ from ingest.jobs import _OPTION_TICKER_RE, forward_from_parity  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 FIRST_BAD_DAY = date(2026, 11, 9)
-ROW_DATASETS = ("option_trades", "option_snapshots")
 QUARANTINE = Path("_quarantine") / "foreign-roots"
 # Parity inputs must match exactly; the forward only to this, because the
 # rate curve has been revised since the sweep (a few bp at the 5y end moves

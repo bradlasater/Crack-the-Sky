@@ -94,10 +94,7 @@ def _partition_has_rows(settings: Settings, dataset: str, d: date) -> bool:
     part = Path(settings.data_root) / "clean" / dataset / f"dt={d.isoformat()}"
     if not part.is_dir():
         return False
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover - only on pyarrow-less hosts
-        return any(part.glob("*.parquet"))
+    import pyarrow.parquet as pq
     for path in part.glob("*.parquet"):
         try:
             if pq.ParquetFile(path).metadata.num_rows > 0:

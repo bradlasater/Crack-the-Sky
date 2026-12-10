@@ -377,10 +377,7 @@ def _flatfile_partition_rows(
     -- and their rows are not what the manifest counted. ``(-1, -1)`` when a
     file will not open.
     """
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover
-        return 0, 0
+    import pyarrow.parquet as pq
     part = _clean_root(settings, clean_dataset) / f"dt={d.isoformat()}"
     total = files = 0
     for path in sorted(part.glob(f"{FLATFILE_JOB}-*.parquet")):
@@ -431,10 +428,7 @@ def _check_flatfile_partition(
 
 def _partition_rows(settings: Settings, dataset: str, d: date) -> int:
     """Total rows across a clean partition (0 when absent)."""
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover
-        return 0
+    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     total = 0
     for path in part.glob("*.parquet"):
@@ -465,10 +459,7 @@ def check_partitions(settings: Settings, d: date) -> list[Check]:
 
 def _partition_underlyings(settings: Settings, dataset: str, d: date) -> set[str] | None:
     """Distinct ``underlying`` values in a clean partition; None if unreadable."""
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover
-        return set()
+    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     found: set[str] = set()
     for path in part.glob("*.parquet"):
@@ -517,10 +508,7 @@ def check_rv_forecast(settings: Settings, d: date) -> list[Check]:
     or raises. A row with a null ``blas_threads`` was fit unpinned and is
     not reproducible against a rebuild; that is a WARN, the data is usable.
     """
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover
-        return []
+    import pyarrow.parquet as pq
     part = _clean_root(settings, "rv_forecast") / f"dt={d.isoformat()}"
     horizons: set[int] = set()
     unpinned = null_horizons = 0
@@ -571,10 +559,7 @@ def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
     being applied to SPX: the run logged 2,658 tickers and looked fine, but
     only 2 of them were SPX.
     """
-    try:
-        import pyarrow.parquet as pq
-    except ImportError:  # pragma: no cover
-        return [Check("underlying_coverage", SKIP, "pyarrow unavailable", {})]
+    import pyarrow.parquet as pq
 
     part = _clean_root(settings, "option_trades") / f"dt={d.isoformat()}"
     counts: dict[str, int] = {}

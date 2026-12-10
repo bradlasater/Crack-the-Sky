@@ -60,8 +60,8 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   the source would still read 8. Deliberate as far as it goes — the override is
   a feature and `blas_threads` stamps whatever actually ran — but it is the
   same mechanism that left production's archive unpinned, and it is unstamped
-  for every dataset except `vol_surface`. `.env` carries no thread variable
-  today; this is a latent hole, not a live one.
+  for every dataset except `vol_surface` and `rv_forecast`. `.env` carries no
+  thread variable today; this is a latent hole, not a live one.
 - `pricing/from_market.py:200` — `expiry_instant` and `year_fraction` accept a
   session calendar that moves a PM-settled expiry to the 13:00 ET early close,
   but **no production caller passes one yet**, so the default is still the
@@ -182,8 +182,9 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   serial loop); a low-disk worker exits 255, which stops xargs from launching
   further dates (in-flight pulls finish their current date, then the run
   aborts with the usual resume message).
-  Day-to-day ingest stays serial: it is vendor-rate-bound (40 rps shared
-  bucket), not compute-bound — parallelism only pays for backfills.
+  Day-to-day ingest stays serial: it is vendor-rate-bound (one shared
+  bucket, 60 rps sustained and 40 burst by default), not compute-bound —
+  parallelism only pays for backfills.
 
 ## Robustness / consistency
 
@@ -220,6 +221,12 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   `run_job`'s `Settings.load()`, so a `DATA_ROOT` that lives only in .env was
   previously invisible and T-1 was picked against `/data/massive`'s holiday
   calendar — the same root `history_audit` already passes explicitly.
+  **Only these two jobs were fixed.** The 2026-12-10 audit found the same bug
+  in the other jobs whose `main()` adds a default T-1 date (term_structure,
+  surface, spy_spot, rv_forecast, grouped_daily, underlying_bars,
+  flatfile_pull and history_audit). It affects hand runs only:
+  the systemd units load `.env` into the environment. Being fixed on branch
+  `chore/quality-pass`.
 - `ingest/jobs/history_audit.py:280` — **fixed**: the hand-rolled loop now
   accepts `--start=X`/`--end=X` equals-forms alongside the space-separated
   ones. Done by extending the loop rather than the shared parser, matching
@@ -263,6 +270,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   `ingest/common/market_gate.py`) and `TRADES_CONCURRENCY` (default 8,
   concurrent contract fetches in `trades_watchlist`) entries added. Both were
   already documented in `docs/knobs.html`.
+- `.env.example` — **fixed** (2026-12-10): `DRIFT_CHECK_R=0.04` was set on a
+  live line, and `scripts/bootstrap.sh` copies the file to `.env`, so a new
+  box would have priced the canary at a flat 4% instead of the Treasury
+  curve. The line is now commented out, and the comment says that unset means
+  the curve.
 
 ## Environment / tooling
 

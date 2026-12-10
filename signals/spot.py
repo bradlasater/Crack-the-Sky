@@ -324,13 +324,7 @@ def calibrate(
 
 def write_row(settings: Settings, d: date, row: dict[str, Any]) -> Path:
     """Write one session, replacing this job's previous output."""
-    prior = landing.clean_files(DATASET, d, JOB, settings.data_root)
-    path = landing.write_clean(
-        DATASET, d, [row], job=JOB, data_root=settings.data_root
-    )
-    if prior:
-        landing.quarantine_prior(DATASET, d, JOB, settings.data_root, only=prior)
-    return path
+    return landing.replace_clean(DATASET, d, [row], JOB, settings.data_root)
 
 
 def write_calibration(

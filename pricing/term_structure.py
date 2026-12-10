@@ -271,15 +271,10 @@ def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     ``(date, root, expiry)`` key twice. That silent doubling is exactly what
     ``--replace`` exists to prevent on the flat-file path.
 
-    Snapshot what is there, write, then quarantine only the snapshot. The
-    ordering matters: quarantining first and writing second would leave the
-    partition with nothing at all if the write failed.
+    ``landing.replace_clean`` does the work in the safe order: it writes the
+    new file first and only then moves the old ones aside.
     """
-    prior = landing.clean_files(DATASET, d, JOB, settings.data_root)
-    path = landing.write_clean(DATASET, d, rows, job=JOB, data_root=settings.data_root)
-    if prior:
-        landing.quarantine_prior(DATASET, d, JOB, settings.data_root, only=prior)
-    return path
+    return landing.replace_clean(DATASET, d, rows, JOB, settings.data_root)
 
 
 def build_for_date(

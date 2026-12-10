@@ -263,13 +263,51 @@ def test_m_cannot_escape_the_quoted_strikes() -> None:
 
 def test_interior_inconsistent_smile_fails_loud() -> None:
     """A smile no SVI curve can fit -- an interior notch pricing a negative
-    butterfly spread at a quoted strike -- is not repairable wing noise: the
-    unconstrained fit itself fails and the slice raises."""
+    butterfly spread at a quoted strike -- fails loud, but through the
+    solver's evaluation cap (MAX_NFEV), not through the arbitrage guards:
+    with the cap lifted, SVI smooths over the notch and returns a clean fit.
+    The guard path is pinned by
+    test_unrepairable_butterfly_arbitrage_raises_from_the_guard below."""
     ks = np.linspace(-0.05, 0.05, 21)
     ws = np.array([_true_w(float(k)) for k in ks])
     ws[10] *= 0.02
-    with pytest.raises(sf.SurfaceError):
+    with pytest.raises(sf.SurfaceError, match="^SVI fit did not converge: "):
         sf.fit_slice(ks, ws)
+
+
+def test_unrepairable_butterfly_arbitrage_raises_from_the_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Data that is itself arbitrageable: a near-zero total variance with a
+    right wing of slope 1.5. The unconstrained fit converges, its smile
+    prices negative density, the constrained refit runs but cannot explain
+    the slice within REPAIR_MAX_REL_RMS, and the butterfly guard raises.
+    Lifting the evaluation cap changes nothing, so this is the guard, not
+    the solver budget."""
+    ks = np.linspace(-0.1, 0.1, 21)
+    ws = 5e-4 + 1.5 * np.maximum(ks, 0.0)
+
+    repairs: list[np.ndarray | None] = []
+    real_repair = sf._repair_fit
+
+    def recording(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        out = real_repair(*args, **kwargs)
+        repairs.append(out)
+        return out
+
+    monkeypatch.setattr(sf, "_repair_fit", recording)
+    for cap in (sf.MAX_NFEV, 10 * sf.MAX_NFEV):
+        monkeypatch.setattr(sf, "MAX_NFEV", cap)
+        repairs.clear()
+        with pytest.raises(sf.SurfaceArbitrageError, match="^butterfly arbitrage: min g"):
+            sf.fit_slice(ks, ws)
+        # The repair was tried and found a candidate, which was rejected on
+        # fit quality: the arbitrage is in the data, not in wing noise.
+        assert len(repairs) == 1 and repairs[0] is not None
+        w0, b, rho, m, sigma = (float(v) for v in repairs[0])
+        a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
+        rms = float(np.sqrt(np.mean((sf._svi_w(ks, a, b, rho, m, sigma) - ws) ** 2)))
+        assert rms > sf.REPAIR_MAX_REL_RMS * float(np.mean(ws))
 
 
 def test_svi_w_jac_matches_finite_differences() -> None:

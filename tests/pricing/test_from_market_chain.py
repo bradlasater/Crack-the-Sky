@@ -7,10 +7,13 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from ingest.common import landing
+from ingest.schemas import SCHEMAS
+from marketdata.catalog import SchemaError
 from marketdata.opra import parse_opra
 from pricing.bsm import price as bsm_price
 from pricing.engine import crr_price
@@ -19,6 +22,7 @@ from pricing.from_market import (
     ChainCounts,
     ChainError,
     greeks_asof,
+    index_forwards,
     main,
     year_fraction,
 )
@@ -534,7 +538,7 @@ def test_extra_schema_column_is_error(tmp_path: Path) -> None:
         "forwards",
         [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
     )
-    with pytest.raises(Exception, match="extra columns"):
+    with pytest.raises(SchemaError, match=r"option_snapshots: extra columns \['bonus'\], missing columns \[\]"):
         greeks_asof(DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPXW",))
 
 
@@ -1023,3 +1027,104 @@ def test_cli_default_asof_covers_a_forwards_file_written_after_the_snapshot(
     assert _cli_no_asof(tmp_path, out) == 0
     row = pq.read_table(out).to_pylist()[0]
     assert row["asof_ns"] == (ASOF_MS + 7) * 1_000_000
+
+
+
+# ---------------------------------------------------------------------------
+# index_forwards guards
+# ---------------------------------------------------------------------------
+
+
+def _forwards_table(*rows: dict) -> pa.Table:
+    schema = SCHEMAS["forwards"]
+    return pa.Table.from_pylist(
+        [{f.name: r.get(f.name) for f in schema} for r in rows], schema=schema
+    )
+
+
+def test_index_forwards_keys_on_canonical_underlying_and_expiry() -> None:
+    out = index_forwards(_forwards_table(
+        forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX),
+        forward_row(underlying="SPY", expiry=EXPIRY, forward=S_SPY),
+    ))
+    assert set(out) == {("SPX", date(2026, 9, 18)), ("SPY", date(2026, 9, 18))}
+    assert out[("SPX", date(2026, 9, 18))].forward == F_SPX
+
+
+def test_index_forwards_rejects_a_row_with_no_underlying() -> None:
+    with pytest.raises(ChainError, match="^forwards row missing underlying_ticker$"):
+        index_forwards(_forwards_table(forward_row(underlying="", expiry=EXPIRY)))
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_index_forwards_rejects_a_non_positive_or_non_finite_forward(bad: float) -> None:
+    with pytest.raises(ChainError, match=r"^invalid forward .* for SPX 2026-09-18$"):
+        index_forwards(_forwards_table(
+            forward_row(underlying="I:SPX", expiry=EXPIRY, forward=bad)
+        ))
+
+
+def test_index_forwards_rejects_duplicates_across_spellings() -> None:
+    """I:SPX and SPX are one underlier, so two rows for one expiry clash."""
+    with pytest.raises(ChainError, match="^duplicate forward for SPX 2026-09-18$"):
+        index_forwards(_forwards_table(
+            forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX),
+            forward_row(underlying="SPX", expiry=EXPIRY, forward=F_SPX + 1.0),
+        ))
+
+
+def test_index_forwards_rejects_an_empty_table() -> None:
+    with pytest.raises(ChainError, match="^no valid forwards rows$"):
+        index_forwards(_forwards_table())
+
+
+# ---------------------------------------------------------------------------
+# American price at intrinsic: the inverter returns 0.0, the chain refuses it
+# ---------------------------------------------------------------------------
+
+SPY_DEEP_PUT = "O:SPY260918P00650000"
+
+
+def _deep_itm_spy_put_at_intrinsic() -> dict:
+    """SPY 650 put with spot 500: exercised now on the tree, so its price is
+    K - S at every sigma and no vol reproduces it."""
+    rec = snapshot_row(
+        SPY_DEEP_PUT, strike=650.0, expiry=EXPIRY, underlying="SPY", cp="put"
+    )
+    rec["underlying_price"] = S_SPY
+    rec["last_trade_price"] = 650.0 - S_SPY
+    rec["day_close"] = 650.0 - S_SPY
+    return rec
+
+
+def test_american_put_at_intrinsic_raises_with_the_zero_iv_message(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        snap=[_deep_itm_spy_put_at_intrinsic()],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    with pytest.raises(ValueError) as exc:
+        greeks_asof(DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPY",), crr_steps=21)
+    assert str(exc.value) == (
+        f"{SPY_DEEP_PUT}: inverted IV is 0.0; engines require sigma > 0 "
+        "(price at the intrinsic bound)"
+    )
+
+
+def test_american_put_at_intrinsic_is_skipped_as_uninvertible_not_below(tmp_path: Path) -> None:
+    last = _spy_last_american(n_steps=21)
+    _write(
+        tmp_path,
+        snap=[_spy_snap(last), _deep_itm_spy_put_at_intrinsic()],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    counts = ChainCounts()
+    table = greeks_asof(
+        DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPY",), crr_steps=21,
+        uninvertible="skip", counts=counts,
+    )
+    assert [row["ticker"] for row in table.to_pylist()] == [SPY]
+    assert counts.n_uninvertible == 1
+    assert counts.n_below_intrinsic == 0

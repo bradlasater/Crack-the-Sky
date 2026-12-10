@@ -264,6 +264,28 @@ def test_cli_reports_stored_pair_greeks_without_failing(
     assert '"pair_greeks"' in logged
 
 
+def test_no_landed_curve_fails_the_canary_with_no_fallback_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no --r, no DRIFT_CHECK_R and no treasury_yields, nothing falls
+    back to DEFAULT_R: every row is skipped as uninvertible and the run
+    FAILs because no contracts were priced."""
+    monkeypatch.delenv("DRIFT_CHECK_R", raising=False)
+    monkeypatch.setattr(drift_mod, "_dotenv", lambda: {})
+    _null_vendor_warehouse(tmp_path)
+    argv = list(_CLI)
+    i = argv.index("--r")
+    del argv[i : i + 2]
+    assert main([*argv, "--data-root", str(tmp_path)]) == 1
+    payload = json.loads(
+        landing.meta_path("drift_check.json", data_root=tmp_path).read_text(encoding="utf-8")
+    )
+    assert payload["status"] == "FAIL"
+    assert payload["failures"] == [
+        "no contracts priced (expired=0 no_price=0 uninvertible=1 stale=0 otm=0)"
+    ]
+
+
 def test_null_vendor_iv_identities_hold_exit_0(tmp_path: Path) -> None:
     _null_vendor_warehouse(tmp_path)
     rc = main([*_CLI, "--data-root", str(tmp_path)])

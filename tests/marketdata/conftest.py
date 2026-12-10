@@ -49,23 +49,6 @@ def snapshot_row(
     return rec
 
 
-def contract_row(ticker: str, *, strike: float = 420.0, underlying: str = "SPY") -> dict[str, Any]:
-    schema = SCHEMAS["contracts"]
-    rec = {f.name: None for f in schema}
-    rec.update(
-        {
-            "ticker": ticker,
-            "underlying_ticker": underlying,
-            "contract_type": "call",
-            "exercise_style": "american" if underlying == "SPY" else "european",
-            "expiration_date": "2026-08-31",
-            "strike_price": strike,
-            "shares_per_contract": 100,
-        }
-    )
-    return rec
-
-
 def forward_row(
     *,
     underlying: str = "SPY",

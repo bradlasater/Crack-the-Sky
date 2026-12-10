@@ -408,3 +408,65 @@ def test_pair_greeks_list_is_capped() -> None:
 def test_pair_greeks_gate_defaults_off() -> None:
     assert drift_mod.PAIR_GREEKS_GATE is False
     assert DEFAULT_THRESHOLDS.pair_greeks_gate is False
+
+
+# ---------------------------------------------------------------------------
+# fail_frac: more than this fraction of ATM names must fail before the run does
+# ---------------------------------------------------------------------------
+
+
+def _atm_calls(n: int, n_bad: int) -> list[dict]:
+    """``n`` unpaired ATM calls (strikes 100..), the first ``n_bad`` of which
+    miss the reprice band by 1.0. Unpaired, so only the reprice identity runs,
+    and most rows are exact, so the median reprice stays 0."""
+    rows = []
+    for i in range(n):
+        row = _euro_row("call", strike=100.0 + 0.5 * i, ticker=f"O:SPXW260918C{100_000 + 500 * i:08d}")
+        if i < n_bad:
+            row["own_price"] = row["market_price"] + 1.0
+        rows.append(row)
+    return rows
+
+
+def test_fail_frac_at_the_boundary_passes() -> None:
+    """2 of 8 is exactly 25%; the rule is strictly more than fail_frac."""
+    report = evaluate_drift(
+        pa.Table.from_pylist(_atm_calls(8, 2)), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.counts["atm_compared"] == 8
+    assert report.counts["identity_beyond"] == 2
+    assert report.frac_identity_beyond == pytest.approx(0.25)
+    assert report.median_abs_reprice == 0.0
+    assert report.failures == []
+    assert report.status == "PASS"
+
+
+def test_fail_frac_above_the_boundary_fails_on_that_rule_alone() -> None:
+    report = evaluate_drift(
+        pa.Table.from_pylist(_atm_calls(8, 3)), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.counts["identity_beyond"] == 3
+    assert report.median_abs_reprice == 0.0
+    assert report.failures == ["3/8 ATM names fail identities (38% > 25%)"]
+    assert report.status == "FAIL"
+
+
+def test_a_broken_pair_counts_both_legs_toward_fail_frac() -> None:
+    """One PCP break among 8 names marks the call and the put: 2/8 passes,
+    and one more bad name tips it over."""
+    call, put = _euro_row("call"), _euro_row("put")
+    call["market_price"] = call["own_price"] = call["own_price"] + 5.0
+    others = _atm_calls(7, 0)[1:]  # strikes 100.5.., never paired with K=100
+    rows = [call, put, *others]
+    report = evaluate_drift(
+        pa.Table.from_pylist(rows), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.beyond_by_identity["pcp"] == 1
+    assert report.counts["identity_beyond"] == 2
+    assert report.status == "PASS"
+    others[0]["own_price"] = others[0]["market_price"] + 1.0
+    report = evaluate_drift(
+        pa.Table.from_pylist(rows), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.counts["identity_beyond"] == 3
+    assert report.status == "FAIL"

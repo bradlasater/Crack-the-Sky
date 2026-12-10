@@ -46,6 +46,13 @@ def _main_fn(
     records = [
         _holiday_record(r) for r in raw_results if isinstance(r, dict) and r.get("date")
     ]
+    raw_path = None
+    if not args.dry_run:
+        # Land the answer before the check below. Raw is the archive, and
+        # after an empty or odd answer it is what tells a vendor fault from
+        # a parsing fault. With no results, land the whole body instead.
+        raw_path = landing.write_raw("holidays", run_date, raw_results or [body],
+                                     job=JOB, data_root=settings.data_root)
     if not records:
         # The exchanges always publish upcoming holidays, so an empty answer
         # is a vendor or parsing fault. Writing it would wipe the calendar
@@ -56,8 +63,6 @@ def _main_fn(
             f"({len(raw_results)} raw results); keeping the old holidays.json"
         )
     if not args.dry_run:
-        raw_path = landing.write_raw("holidays", run_date, raw_results, job=JOB,
-                                     data_root=settings.data_root)
         meta = landing.meta_path("holidays.json", settings.data_root)
         # Atomic, like rates_sync's cursor: every job's market gate reads this
         # file, so a crash mid-write must not leave it truncated.

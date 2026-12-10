@@ -73,6 +73,18 @@ def test_empty_answer_fails_and_keeps_the_old_file(run, body) -> None:
     assert json.loads(meta.read_text(encoding="utf-8")) == OLD
 
 
+def test_empty_answer_still_lands_the_raw_body(run, tmp_path: Path) -> None:
+    """Raw is the archive: it must show what the vendor sent on a bad day."""
+    run_fn, _ = run
+    with pytest.raises(RuntimeError):
+        run_fn({"results": [], "status": "OK"})
+    raw = list((tmp_path / "raw" / "holidays").glob("dt=*/*.jsonl"))
+    assert len(raw) == 1
+    assert json.loads(raw[0].read_text(encoding="utf-8")) == {
+        "results": [], "status": "OK",
+    }
+
+
 def test_empty_answer_fails_a_dry_run_too(run) -> None:
     run_fn, meta = run
     with pytest.raises(RuntimeError, match="no holidays"):

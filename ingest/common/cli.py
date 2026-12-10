@@ -40,7 +40,7 @@ from collections.abc import Callable, Mapping
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 import requests
@@ -231,7 +231,7 @@ def _host(url: str) -> str:
         return "unknown"
 
 
-def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> None:
+def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> NoReturn:
     """Run ``main_fn`` with standard job plumbing, then exit 0 (ok) / 1 (error).
 
     Steps: parse args -> load settings -> open run log -> market gate (unless

@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -211,7 +211,7 @@ def clean_files(
     return sorted(part.glob(f"{job}-*.parquet"))
 
 
-def _quarantine_candidates(dest: Path, name: str) -> Iterable[Path]:
+def _quarantine_candidates(dest: Path, name: str) -> Iterator[Path]:
     """Destination paths under ``dest`` for ``name``, first-free-first.
 
     Quarantining the same partition twice (a second refilter, or a reconcile

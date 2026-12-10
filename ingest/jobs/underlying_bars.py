@@ -15,6 +15,7 @@ price comes from ``snapshot_sweep``'s ``underlying_price`` field.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from typing import Any
 
@@ -44,7 +45,9 @@ def _bar_record(ticker: str, bar: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     run_date = run_date_from_args(args)
     client = MassiveClient(settings, priority=ratelimit.LOW)
     totals = {"rows": 0}

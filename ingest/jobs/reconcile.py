@@ -20,6 +20,7 @@ yesterday); pass ``--date`` explicitly to reconcile an older day.
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import sys
 from datetime import date
@@ -82,7 +83,9 @@ def _stats(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
+def _main(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)  # always set: main() injects the default
     data_root = Path(settings.data_root)
 

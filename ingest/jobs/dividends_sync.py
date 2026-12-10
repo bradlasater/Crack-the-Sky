@@ -6,6 +6,8 @@ and lands raw JSONL plus clean ``dividends`` / ``splits`` parquet partitions.
 
 from __future__ import annotations
 
+import argparse
+from collections.abc import Callable
 from itertools import islice
 from typing import Any
 
@@ -51,11 +53,11 @@ def _sync_dataset(
     client: MassiveClient,
     settings: Settings,
     logger: JsonlLogger,
-    args,
+    args: argparse.Namespace,
     ticker: str,
     dataset: str,
     path: str,
-    mapper,
+    mapper: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> int:
     """Fetch and land one reference dataset for one ticker; returns rows."""
     run_date = run_date_from_args(args)
@@ -84,7 +86,9 @@ def _sync_dataset(
     return len(records)
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     client = MassiveClient(settings, priority=ratelimit.LOW)
     tickers = parse_underlyings(args.underlying, DEFAULT_TICKERS)
     totals = {"rows": 0}

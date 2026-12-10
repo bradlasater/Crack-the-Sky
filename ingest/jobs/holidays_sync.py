@@ -12,6 +12,7 @@ the trading-day gate would otherwise skip every non-weekday run.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from typing import Any
@@ -35,7 +36,9 @@ def _holiday_record(result: dict[str, Any]) -> dict[str, Any]:
     return {k: result[k] for k in _KEPT_KEYS if k in result}
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     run_date = run_date_from_args(args)
     client = MassiveClient(settings, priority=ratelimit.LOW)
     body = client.get(MARKETSTATUS_UPCOMING_PATH)

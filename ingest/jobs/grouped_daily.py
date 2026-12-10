@@ -15,6 +15,7 @@ data timeframe"), so this job targets the previous trading day.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from typing import Any
 
@@ -50,7 +51,9 @@ def _bar_record(bar: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger, keep_all: bool):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger, keep_all: bool
+) -> dict[str, int]:
     run_date = run_date_from_args(args)
     client = MassiveClient(settings, priority=ratelimit.LOW)
     body = client.get(
@@ -107,7 +110,9 @@ def main(argv: list[str] | None = None) -> None:
     argv, keep_all = strip_flag(list(sys.argv[1:] if argv is None else argv), "--all")
     argv = with_default_date(argv)
 
-    def main_fn(a, s, log):
+    def main_fn(
+        a: argparse.Namespace, s: Settings, log: JsonlLogger
+    ) -> dict[str, int]:
         return _main_fn(a, s, log, keep_all)
 
     run_job(JOB, main_fn, argv)

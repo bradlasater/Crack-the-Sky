@@ -167,7 +167,7 @@
             <td class="job">ws_minute_bars<br><span class="tag ws">ws</span></td>
             <td class="when">starts 09:25, holds until ~16:35</td>
             <td>Mon–Fri</td>
-            <td>Delayed option minute bars (AM events). Hourly JSONL under <code>raw/option_minute_bars_ws</code>. Logs <code>ws_stats</code> every 5 min. Zero rows at window end fails the Healthcheck.</td>
+            <td>Delayed option minute bars (AM events). Hourly JSONL under <code>raw/option_minute_bars_ws</code>. Logs <code>ws_stats</code> every 5 min. Zero rows at window end fails the Healthcheck. On a weekday holiday, and after an early-close capture, the job stays up and pings <code>ws_minute_bars_alive</code> every 5 min until 15:57 ET, just after that check's last tick (15:55). It does not wait without a ping key, with <code>--force</code> or <code>--duration-minutes</code>, or for a <code>--date</code> that is not today. If the job starts after the capture window has closed, it pings success only when the latest run for that date ended ok. Otherwise it logs <code>ws_window_closed_unsettled</code>, sends no ping and exits 0, so the restart after a failed capture cannot clear the page.</td>
           </tr>
           <tr>
             <td class="job">snapshot_sweep<br><span class="tag rest">rest</span></td>

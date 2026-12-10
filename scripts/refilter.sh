@@ -20,8 +20,12 @@ cd "$(dirname "$0")/.."
 START="$1"; END="$2"
 PY="venv/bin/python"
 MIN_FREE_GB="${MIN_FREE_GB:-80}"
-DATA_ROOT="$(grep -E '^DATA_ROOT=' .env 2>/dev/null | cut -d= -f2 || true)"
+# The environment wins over .env, as in backfill.sh and the Python jobs, so
+# a staging run checks disk space and raw files on the root it was given.
+# Export it so flatfile_pull below writes to that same root.
+DATA_ROOT="${DATA_ROOT:-$(grep -E '^DATA_ROOT=' .env 2>/dev/null | cut -d= -f2 || true)}"
 DATA_ROOT="${DATA_ROOT:-/data/massive}"
+export DATA_ROOT
 
 free_gb() { df -BG --output=avail "$DATA_ROOT" 2>/dev/null | tail -1 | tr -dc '0-9' || true; }
 

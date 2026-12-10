@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -219,6 +220,48 @@ def test_poisoned_vendor_divergence_fails(tmp_path: Path) -> None:
     assert report.median_abs_iv is not None
     assert report.median_abs_iv > LOOSE.iv_median_abs
     assert any("ΔIV" in f or "beyond band" in f for f in report.failures)
+
+
+def test_cli_reports_stored_pair_greeks_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3 report-only: a call and put whose prints imply different vols.
+
+    Both legs reprice exactly on their own sigma, so every gating identity
+    holds and the job exits 0, but the stored gammas disagree. The report
+    JSON and the run log must both carry the ``pair_greeks`` block.
+    """
+    from marketdata.opra import parse_opra
+    from pricing.from_market import year_fraction
+    from tests.marketdata.conftest import snapshot_row
+
+    monkeypatch.setenv("LOG_ROOT", str(tmp_path / "logs"))
+    T = year_fraction(parse_opra(SPXW_PUT), ASOF_NS)
+    S = F_SPX * math.exp(-R * T)
+    call = _null_vendor(_spxw_snap(_spxw_last(), vendor_iv=None, vendor_delta=None))
+    put = _null_vendor(
+        snapshot_row(SPXW_PUT, strike=7700.0, expiry=EXPIRY, underlying="SPX", cp="put")
+    )
+    put["underlying_price"] = None
+    put["underlying_ticker"] = "I:SPX"
+    put_px = float(bsm_price(S, 7700.0, T, R, 0.05, "put", q=0.0))
+    put["last_trade_price"] = put_px
+    put["day_close"] = put_px
+    fwd = [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)]
+    _write(tmp_path, snap=[call, put], fwd=fwd)
+
+    assert main([*_CLI, "--data-root", str(tmp_path)]) == 0
+    payload = json.loads(
+        landing.meta_path("drift_check.json", data_root=tmp_path).read_text(encoding="utf-8")
+    )
+    assert payload["status"] == "PASS"
+    assert payload["pair_greeks"]["gating"] is False
+    assert payload["pair_greeks"]["compared"] == 1
+    assert payload["pair_greeks"]["gamma_beyond"] == 1
+    assert payload["pair_greeks"]["beyond_pairs"] == ["SPXW 2026-09-18 7700"]
+    assert payload["thresholds"]["pair_greeks_gate"] is False
+    logged = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "logs").rglob("*") if p.is_file())
+    assert '"pair_greeks"' in logged
 
 
 def test_null_vendor_iv_identities_hold_exit_0(tmp_path: Path) -> None:

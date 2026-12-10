@@ -292,3 +292,119 @@ def test_cutoff_asof_ns_is_1640_et_in_edt_and_est() -> None:
     assert est == 1_768_513_200_000_000_000
     assert datetime.fromtimestamp(edt / 1e9, tz=UTC).hour == 20
     assert datetime.fromtimestamp(est / 1e9, tz=UTC).hour == 21
+
+
+# ---------------------------------------------------------------------------
+# Stored pair greeks: call own_gamma/own_vega vs put (B3, report-only)
+# ---------------------------------------------------------------------------
+
+
+def test_stored_pair_greeks_agree_for_a_consistent_pair() -> None:
+    """Same S, K, T, r, q and sigma: BSM call and put gamma/vega are equal,
+    with r and q both non-zero (put-call parity is linear in S, flat in sigma)."""
+    call, put = _euro_row("call"), _euro_row("put")
+    assert call["own_gamma"] == pytest.approx(put["own_gamma"], rel=1e-12)
+    assert call["own_vega"] == pytest.approx(put["own_vega"], rel=1e-12)
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks == {
+        "gating": False,
+        "compared": 1,
+        "gamma_beyond": 0,
+        "vega_beyond": 0,
+        "beyond_pairs": [],
+    }
+    assert report.status == "PASS"
+
+
+def _pair_with_put_at(sigma_put: float) -> tuple[dict, dict]:
+    """A put whose stored greeks come from a different sigma than the call's,
+    as when the two prints imply different vols. Inputs stay identical."""
+    put_greeks = raw_greeks(100.0, 100.0, 1.0, 0.05, sigma_put, "put", q=0.02)
+    put = _euro_row(
+        "put",
+        own_gamma=float(put_greeks["gamma"]),
+        own_vega=float(put_greeks["vega"]),
+    )
+    return _euro_row("call"), put
+
+
+def test_stored_pair_greek_break_is_reported_but_does_not_fail() -> None:
+    """The leg-input check cannot see this: inputs agree, so the shared-sigma
+    recomputation gives equal values. The stored greeks do not agree."""
+    call, put = _pair_with_put_at(0.05)
+    # ATM vega is nearly flat in sigma (32 at 5% vs 38 at 20%, inside the
+    # band), so break it directly to cover the vega leg as well.
+    put["own_vega"] = 0.5 * call["own_vega"]
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.beyond_by_identity["gamma_pair"] == 0
+    assert report.beyond_by_identity["vega_pair"] == 0
+    assert report.pair_greeks["gating"] is False
+    assert report.pair_greeks["compared"] == 1
+    assert report.pair_greeks["gamma_beyond"] == 1
+    assert report.pair_greeks["vega_beyond"] == 1
+    assert report.pair_greeks["beyond_pairs"] == ["SPXW 2026-09-18 100"]
+    assert report.counts["identity_beyond"] == 0
+    assert report.status == "PASS"
+    assert report.thresholds["pair_greeks_gate"] is False
+
+
+def test_stored_pair_greek_break_fails_once_gating_is_switched_on() -> None:
+    call, put = _pair_with_put_at(0.05)
+    gated = Thresholds(min_compare=1, fail_frac=0.25, atm_pct=0.05, pair_greeks_gate=True)
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=gated, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["gating"] is True
+    assert report.counts["identity_beyond"] == 2
+    assert report.status == "FAIL"
+    assert any("fail identities" in f for f in report.failures)
+
+
+def test_stored_pair_greeks_inside_band_are_not_flagged() -> None:
+    """A small vol gap between the legs stays inside the 35% band."""
+    call, put = _pair_with_put_at(0.21)
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["compared"] == 1
+    assert report.pair_greeks["gamma_beyond"] == 0
+    assert report.pair_greeks["vega_beyond"] == 0
+
+
+def test_stored_pair_greeks_skip_american_and_incomplete_pairs() -> None:
+    am_call = _euro_row("call", exercise_style="american", greeks_engine="american_crr")
+    am_put = _euro_row(
+        "put", exercise_style="american", greeks_engine="american_crr", own_gamma=1.0
+    )
+    report = evaluate_drift(
+        pa.Table.from_pylist([am_call, am_put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["compared"] == 0
+    call, put = _euro_row("call"), _euro_row("put", own_vega=None)
+    report = evaluate_drift(
+        pa.Table.from_pylist([call, put]), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["compared"] == 0
+
+
+def test_pair_greeks_list_is_capped() -> None:
+    rows = []
+    for i in range(drift_mod.PAIR_GREEKS_LIST_MAX + 3):
+        call, put = _pair_with_put_at(0.05)
+        for row in (call, put):
+            row["expiry"] = f"2026-09-{i + 1:02d}"
+        rows.extend([call, put])
+    report = evaluate_drift(
+        pa.Table.from_pylist(rows), thresholds=LOOSE, dt=DT, asof_ns=1, r=0.05
+    )
+    assert report.pair_greeks["gamma_beyond"] == drift_mod.PAIR_GREEKS_LIST_MAX + 3
+    assert len(report.pair_greeks["beyond_pairs"]) == drift_mod.PAIR_GREEKS_LIST_MAX
+
+
+def test_pair_greeks_gate_defaults_off() -> None:
+    assert drift_mod.PAIR_GREEKS_GATE is False
+    assert DEFAULT_THRESHOLDS.pair_greeks_gate is False

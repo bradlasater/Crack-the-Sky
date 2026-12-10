@@ -347,3 +347,23 @@ def test_lock_falls_back_to_the_cache_dir(tmp_path: Path) -> None:
     assert (locks / f"massive-{job}.lock").is_file()
     assert stat.S_IMODE(locks.stat().st_mode) == 0o700
     assert not Path(f"/tmp/massive-{job}.lock").exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root owns every directory")
+@pytest.mark.parametrize("runtime_dir", ["/", "/nonexistent-crack-the-sky-runtime"])
+def test_a_runtime_dir_this_user_does_not_own_is_not_used(
+    tmp_path: Path, runtime_dir: str
+) -> None:
+    """A plain `su` keeps the previous user's XDG_RUNTIME_DIR. Locks there
+    would fail to open, or not be shared with the timer's runs."""
+    job = _job_name()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {**os.environ, "XDG_RUNTIME_DIR": runtime_dir, "HOME": str(home)}
+    result = subprocess.run(
+        ["bash", str(CRONJOB), job, "true"],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    lock = home / ".cache" / "crack-the-sky" / "locks" / f"massive-{job}.lock"
+    assert lock.is_file()

@@ -14,6 +14,14 @@ need your call.**
 item 1 of `docs/plans/outstanding-corrections.md`). Nothing in phase 1 is
 built yet, and decisions 1–3 still need your call.
 
+**Update 2026-12-10:** decision 0 is open again. Those two steps do not keep
+fork code off the runner, because a fork PR can bring its own workflow (see
+the 2026-12-10 note under item 1 of `docs/plans/outstanding-corrections.md`).
+Decision 0 is closed again only when both of these are true: the runner's
+job-started hook (`deploy/runner/job-started.sh`) is installed and checked as
+`deploy/runner/README.md` describes, and the repo setting "Require approval
+for all outside collaborators" is on. Do not land account data before that.
+
 ---
 
 ## What happened

@@ -338,6 +338,7 @@ def test_lock_falls_back_to_the_cache_dir(tmp_path: Path) -> None:
     env = os.environ.copy()
     env.pop("XDG_RUNTIME_DIR", None)
     env["HOME"] = str(home)
+    env["CTS_UID_RUN_DIR"] = str(tmp_path / "no-run-user-dir")
     result = subprocess.run(
         ["bash", str(CRONJOB), job, "true"],
         capture_output=True, text=True, env=env, timeout=30,
@@ -359,7 +360,8 @@ def test_a_runtime_dir_this_user_does_not_own_is_not_used(
     job = _job_name()
     home = tmp_path / "home"
     home.mkdir()
-    env = {**os.environ, "XDG_RUNTIME_DIR": runtime_dir, "HOME": str(home)}
+    env = {**os.environ, "XDG_RUNTIME_DIR": runtime_dir, "HOME": str(home),
+           "CTS_UID_RUN_DIR": str(tmp_path / "no-run-user-dir")}
     result = subprocess.run(
         ["bash", str(CRONJOB), job, "true"],
         capture_output=True, text=True, env=env, timeout=30,
@@ -367,3 +369,24 @@ def test_a_runtime_dir_this_user_does_not_own_is_not_used(
     assert result.returncode == 0, result.stderr
     lock = home / ".cache" / "crack-the-sky" / "locks" / f"massive-{job}.lock"
     assert lock.is_file()
+
+
+def test_lock_uses_the_uid_run_dir_when_xdg_runtime_dir_is_unset(tmp_path: Path) -> None:
+    """A shell without XDG_RUNTIME_DIR (cron, `su`, some ssh commands) must
+    still share the timer's lock, so /run/user/<uid> comes before the cache."""
+    job = _job_name()
+    home = tmp_path / "home"
+    home.mkdir()
+    run_dir = tmp_path / "run-user"
+    run_dir.mkdir()
+    env = os.environ.copy()
+    env.pop("XDG_RUNTIME_DIR", None)
+    env["HOME"] = str(home)
+    env["CTS_UID_RUN_DIR"] = str(run_dir)
+    result = subprocess.run(
+        ["bash", str(CRONJOB), job, "true"],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (run_dir / "locks" / f"massive-{job}.lock").is_file()
+    assert not (home / ".cache" / "crack-the-sky").exists()

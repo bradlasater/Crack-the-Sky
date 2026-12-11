@@ -64,11 +64,15 @@ shift
 # locks there would fail or not be shared. Otherwise the cache path is used.
 # Changing this path moves the lock: during the deploy, a job run by hand and
 # a timer run could take different lock files and overlap. Deploy between
-# sessions, when no job is running. For the same reason, run jobs by hand from
-# a login shell: a shell without its own XDG_RUNTIME_DIR uses the cache path
-# and does not share the timer's lock.
+# sessions, when no job is running. A shell without XDG_RUNTIME_DIR (cron,
+# `su`, some ssh commands) still finds /run/user/<uid> directly, so a job run
+# by hand there shares the timer's lock.
+# CTS_UID_RUN_DIR exists only so tests can point this step at a tmp dir.
+_uid_run="${CTS_UID_RUN_DIR:-/run/user/$(id -u)}"
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ]; then
   LOCK_DIR="$XDG_RUNTIME_DIR/locks"
+elif [ -d "$_uid_run" ] && [ -O "$_uid_run" ]; then
+  LOCK_DIR="$_uid_run/locks"
 else
   LOCK_DIR="$HOME/.cache/crack-the-sky/locks"
 fi

@@ -132,8 +132,6 @@ ET = ZoneInfo("America/New_York")
 
 # Last snapshot at or before this clock time (EOD sweep is 16:35 ET).
 DEFAULT_CUTOFF_ET = "16:40"
-# Not read by any code path: the rate is --r, DRIFT_CHECK_R or the landed
-# curve, and there is no fallback. Kept only because tests assert its value.
 DEFAULT_ATM_PCT = 0.05
 DEFAULT_SPY_ATM_PCT = 0.05
 DEFAULT_MAX_ROWS = 400

@@ -10,6 +10,7 @@ connection raises. Fixtures are frozen JSON captures of real API responses
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 from pathlib import Path
@@ -20,6 +21,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+# market_gate reads TZ_NAME once, when it is imported, so the per-test pin
+# below comes too late for it. Set it here, before any ingest import.
+os.environ["TZ_NAME"] = "America/New_York"
 
 from ingest.common import config, ratelimit  # noqa: E402 - needs REPO_ROOT on sys.path
 

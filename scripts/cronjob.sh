@@ -61,7 +61,8 @@ shift
 # first and make every run of the job skip. XDG_RUNTIME_DIR (/run/user/<uid>)
 # is set for systemd user services and for login sessions. It is used only
 # when this user owns it: a plain `su` keeps the previous user's value, and
-# locks there would fail or not be shared. Otherwise the cache path is used.
+# locks there would fail or not be shared. If it is not usable, the script
+# tries /run/user/<uid> directly, then the cache path.
 # Changing this path moves the lock: during the deploy, a job run by hand and
 # a timer run could take different lock files and overlap. Deploy between
 # sessions, when no job is running. A shell without XDG_RUNTIME_DIR (cron,

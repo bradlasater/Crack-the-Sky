@@ -146,10 +146,11 @@ jobs:
         # The generated user units must match a fresh render of
         # deploy/schedule.json, and every timer must be loaded by systemd.
         # ansible-core is installed into the CI venv only, at the exact version
-        # pinned in deploy/runner/requirements.txt: this runner holds live
-        # credentials, so it must not take whatever PyPI serves that day, and
-        # a file there lets Dependabot propose the updates. The units are
-        # rendered by the same templates the install playbook uses.
+        # pinned in deploy/runner/requirements.txt, because this runner holds
+        # live credentials; a file there lets Dependabot propose the updates.
+        # Only ansible-core is pinned: its own dependencies (jinja2, PyYAML,
+        # cryptography, ...) still come from PyPI at install time. The units
+        # are rendered by the same templates the install playbook uses.
         # This used to skip itself when no massive timer
         # was installed, so that a red build could not block the PR that
         # installed them. That escape hatch is gone with the crontab: the

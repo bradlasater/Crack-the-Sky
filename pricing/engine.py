@@ -323,8 +323,12 @@ def _bump_greeks(
         return h, at
 
     def delta_at(**kw: float) -> float:
+        # Five points, like gamma: with a step one tree node wide, the
+        # three-point difference is biased by about h^2/6 * speed, which
+        # is visible at the money on the chain's 51-step tree. The extra
+        # points at +-2h are the ones gamma prices anyway, so no new trees.
         h, at = spot_ladder(**kw)
-        return (at(1) - at(-1)) / (2.0 * h)
+        return (-at(2) + 8.0 * at(1) - 8.0 * at(-1) + at(-2)) / (12.0 * h)
 
     def gamma_at(shift: int = 0, **kw: float) -> float:
         # Five points: the hat averages at h and at 2h, combined so a smooth

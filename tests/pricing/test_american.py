@@ -213,3 +213,26 @@ def test_zero_price_zero_delta_elasticity_uses_the_option_side(
     assert put.elasticity == -float("inf")
     assert call.price == 0.0 and call.delta == 0.0
     assert call.elasticity == float("inf")
+
+
+_ATM_LONG_Q0_CALLS = [
+    (600.0, 600.0, 1.0, 0.04, 0.20),
+    (600.0, 600.0, 2.0, 0.04, 0.20),
+    (600.0, 600.0, 2.5, 0.04, 0.30),
+]
+
+
+@pytest.mark.parametrize("case", _ATM_LONG_Q0_CALLS)
+def test_chain_depth_crr_atm_delta_is_close_to_bsm(case: tuple) -> None:
+    """ATM delta on the chain's 51-step tree stays within 0.0015 of BSM.
+
+    The spot step is one tree node wide, which is large on a coarse tree.
+    A three-point difference over that step is biased low at the money by
+    about step^2 / 6 * speed (0.0024 to 0.0040 on these cases). The
+    five-point formula, on the same tree prices gamma already uses,
+    removes most of that error.
+    """
+    S, K, T, r, sig = case
+    am = AmericanCRR(n_steps=51).greeks(S, K, T, r, sig, "call", q=0.0, conventions=CONV)
+    eu = EURO.greeks(S, K, T, r, sig, "call", q=0.0, conventions=CONV)
+    assert abs(am.delta - eu.delta) < 1.5e-3

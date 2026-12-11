@@ -64,10 +64,18 @@ OK, GAP, PARTIAL, HOLIDAY, UNKNOWN = "OK", "GAP", "PARTIAL", "HOLIDAY", "UNKNOWN
 # Verdicts that mean data we should have is not there.
 BAD = (GAP, PARTIAL)
 
-# A vendor 404 counts as a holiday only for a day at least this many calendar
-# days old. For a newer day it can just mean the file is not published yet
-# (it normally comes out around 11:00 ET the next day). A week leaves room
+# A vendor 404 for a recent day can just mean the file is not published yet
+# (it normally comes out around 11:00 ET the next day). So a recent 404 is
+# trusted as a holiday only with other evidence: the vendor's own holiday
+# list names the day as closed, or a later day in the same audit has a
+# session (the vendor publishes in date order). Without either, it is
+# trusted once it is at least this many calendar days old. A week leaves room
 # for a long weekend and a vendor that is several days late.
+#
+# The evidence rules matter because the audit runs only on Saturdays. A
+# holiday that waits a whole week to be saved falls out of the forward
+# holiday window at Sunday's holidays_sync, and then the pricing calendar
+# cannot answer for it and the T-1 signal jobs fail all week.
 HOLIDAY_MIN_AGE_DAYS = 7
 
 
@@ -153,6 +161,9 @@ def audit_range(
     statuses: list[DayStatus] = []
     s3 = None
     today = market_gate.today_et()
+    announced_closed = market_gate.load_holidays(settings.data_root)
+    # Recent 404s that are waiting for evidence, by their index in statuses.
+    deferred: dict[int, date] = {}
 
     for d in candidate_days(start, end):
         present = {ds: _partition_has_rows(settings, ds, d) for ds in CLEAN_DATASETS}
@@ -176,7 +187,13 @@ def audit_range(
             # published yet. Saving False would stop this day from ever being
             # asked about again, so a hole here could never turn into a GAP.
             # Leave it UNKNOWN and ask again on the next run.
-            too_recent = answer is False and (today - d).days < HOLIDAY_MIN_AGE_DAYS
+            too_recent = (
+                answer is False
+                and (today - d).days < HOLIDAY_MIN_AGE_DAYS
+                and d not in announced_closed
+            )
+            if too_recent:
+                deferred[len(statuses)] = d
             known = None if too_recent else answer
             if known is not None:
                 calendar[d.isoformat()] = known
@@ -192,6 +209,15 @@ def audit_range(
             statuses.append(DayStatus(d, HOLIDAY, present))
         else:
             statuses.append(DayStatus(d, UNKNOWN, present))
+
+    # A later session in this audit proves a deferred 404 was a closure.
+    for i, d in deferred.items():
+        if any(calendar.get(s.day.isoformat()) is True for s in statuses[i + 1:]):
+            calendar[d.isoformat()] = False
+            statuses[i] = DayStatus(d, HOLIDAY, statuses[i].present)
+            if logger is not None:
+                logger.log("history_probe_settled", date=d.isoformat(),
+                           reason="later session in the same audit")
 
     return statuses, calendar
 

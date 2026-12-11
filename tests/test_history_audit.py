@@ -454,3 +454,49 @@ def test_main_still_accepts_space_separated_start_and_end(monkeypatch) -> None:
     seen = _parse_via_main(monkeypatch, ["--start", "2023-02-15", "--end", "2023-02-16"])
     assert (seen["start"], seen["end"], seen["offline"]) == \
         ("2023-02-15", "2023-02-16", False)
+
+
+def test_a_recent_holiday_is_settled_when_a_later_day_has_data(tmp_path: Path,
+                                                                monkeypatch) -> None:
+    """The weekly Saturday audit must settle a Monday holiday the same week.
+
+    If it waits a week, Sunday's holidays_sync moves the forward holiday
+    window past the date, nothing covers it any more, and the pricing
+    calendar raises for every span across it (spy_spot and rv_forecast fail
+    for five runs). The vendor publishes in date order, so a later day with
+    data proves the earlier 404 is a closure, not a late file.
+    """
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 12))  # Sat
+    for d in (8, 9, 10, 11):
+        _land(tmp_path, date(2026, 9, d))
+    s3 = _S3(sessions=set())  # Labor Day, Mon 09-07, is a 404
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 7), date(2026, 9, 11),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert statuses[0].verdict == ha.HOLIDAY
+    assert calendar["2026-09-07"] is False
+
+
+def test_a_recent_holiday_on_the_vendor_list_is_settled(tmp_path: Path,
+                                                         monkeypatch) -> None:
+    """A Friday holiday has no later day inside the Saturday audit, but the
+    vendor's own holiday list (holidays.json) still names it as closed."""
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 4, 4))  # Sat
+    landing.meta_path("holidays.json", tmp_path).write_text(json.dumps(
+        [{"date": "2026-04-03", "exchange": "NYSE", "status": "closed"}]))
+    for d in (30, 31):
+        _land(tmp_path, date(2026, 3, d))
+    for d in (1, 2):
+        _land(tmp_path, date(2026, 4, d))
+    s3 = _S3(sessions=set())  # Good Friday, 04-03, is a 404
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 3, 30), date(2026, 4, 3),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert statuses[-1].verdict == ha.HOLIDAY
+    assert calendar["2026-04-03"] is False

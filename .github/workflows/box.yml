@@ -84,9 +84,11 @@ jobs:
     # check a new, unreviewed dependency version would be installed and run
     # here, next to the credentials, before anyone reads the PR. ci.yml still
     # tests those branches on GitHub-hosted runners; the box sees the update
-    # once it is merged.
+    # once it is merged. The actor check applies to push only: GitHub can name
+    # a bot as the actor of a scheduled run, and the daily run must never be
+    # skipped, because it is the coverage alarm.
     if: >-
-      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'push' || github.actor != 'dependabot[bot]') &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux]

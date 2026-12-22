@@ -6,9 +6,13 @@ name: box
 # applies only to GitHub-hosted runners). Replaces Buildkite. Pure offline
 # correctness lives in ci.yml and is not duplicated beyond the same fast gate.
 #
-# The daily schedule is the point -- it is what turns coverage_audit into an
-# alarm. Times are UTC; 22:17 UTC lands mid-afternoon ET, after the day's
-# capture (incl. the 16:35 EOD sweep) has settled. coverage_audit checks T-1.
+# The daily schedule is a second, independent check. The coverage_audit alarm
+# itself is its own systemd timer (Tue-Sat 12:30 ET, deploy/schedule.json)
+# with a Healthchecks check; this run grades the same session again, together
+# with the live probes and the timer-drift check below. Times are UTC: 22:17
+# UTC is 17:17 EST / 18:17 EDT, after the day's capture (incl. the 16:35 ET
+# EOD sweep) has settled. coverage_audit grades the last completed session,
+# which at that hour is T-1.
 #
 # Runner setup (once, on the box): ~/actions-runner holds the runner,
 # configured against this repo and started by the user-level systemd unit
@@ -18,9 +22,10 @@ name: box
 # so the job sees the credentials.
 
 on:
-  # Runs on every push and PR. The runner's service environment holds the
-  # Massive API/S3 keys and the IBKR Flex token, so code that reaches this
-  # workflow executes next to those credentials and /data/massive.
+  # Runs on every push, on the daily schedule and by hand. The runner's
+  # service environment holds the Massive API/S3 keys and the IBKR Flex token,
+  # so code that reaches this workflow executes next to those credentials and
+  # /data/massive.
   #
   # THIS REPO IS PUBLIC, AND DELIBERATELY SO -- it is linked from the owner's
   # website as a work sample for hiring managers. An earlier version of this
@@ -34,23 +39,36 @@ on:
   # movement is reachable from this box) and the checks themselves are
   # read-only, which bounds the blast radius to disclosure, not loss.
   #
-  # CLOSED 2026-09-22, two ways, because one of them is a single line someone
-  # could undo without noticing:
+  # Narrowed 2026-09-22 and again 2026-12-10, in four layers:
   #
-  #   1. `pull_request` is gone from the triggers below. A fork PR now starts
-  #      no run here at all, so no fork-authored code is ever handed to this
-  #      runner. Nothing is lost on our own branches -- `push: ["**"]` already
-  #      builds every branch, and its run reports against the PR head, so a
-  #      pull request still shows the `live` check. It also retires a genuine
-  #      waste: push and pull_request were firing two identical runs per PR.
+  #   1. `pull_request` is gone from the triggers below, so a fork PR does not
+  #      start this workflow. Nothing is lost on our own branches --
+  #      `push: ["**"]` already builds every branch, and its run reports
+  #      against the PR head, so a pull request still shows the `live` check.
+  #      It also retires a genuine waste: push and pull_request were firing
+  #      two identical runs per PR. This alone does NOT keep fork code off the
+  #      runner: a pull_request run uses the workflow files from the PR, so a
+  #      fork can add its own workflow with `runs-on: [self-hosted, linux]`.
   #   2. The job below still carries a same-repo `if:` guard. With no
   #      `pull_request` trigger it never fires, and that is the point -- it is
   #      there so that re-adding the trigger cannot silently reopen this.
+  #   3. deploy/runner/job-started.sh, the runner's job-started hook, fails
+  #      every job whose event is not push, schedule or workflow_dispatch,
+  #      whatever workflow file asked for it. It is installed by hand on the
+  #      box; see deploy/runner/README.md.
+  #   4. The repo setting "Require approval for all outside collaborators"
+  #      makes a fork PR wait for the owner before any workflow runs. Only
+  #      the owner can set it, and this file cannot check it.
   push:
     branches: ["**"]
   schedule:
     - cron: "17 22 * * *" # daily, after the 16:35 ET EOD sweep
   workflow_dispatch:
+
+# The job only reads the repo. On a runner next to live credentials, the
+# token should be able to do no more than that.
+permissions:
+  contents: read
 
 concurrency:
   group: box-${{ github.ref }}
@@ -59,15 +77,29 @@ concurrency:
 jobs:
   live:
     # Belt and braces for the trigger list above: never run fork-authored code
-    # on the credentialed self-hosted runner. Always true today, since there
-    # is no `pull_request` trigger -- it earns its place the day someone adds
-    # one back.
+    # on the credentialed self-hosted runner. The pull_request part is always
+    # true today, since there is no `pull_request` trigger -- it earns its
+    # place the day someone adds one back.
+    # Dependabot pushes its update branches to this repo, so without the actor
+    # check a new, unreviewed dependency version would be installed and run
+    # here, next to the credentials, before anyone reads the PR. ci.yml still
+    # tests those branches on GitHub-hosted runners; the box sees the update
+    # once it is merged. The actor check applies to push only: GitHub can name
+    # a bot as the actor of a scheduled run, and the daily run must never be
+    # skipped, because it is the coverage alarm.
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
+      (github.event_name != 'push' || github.actor != 'dependabot[bot]') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux]
     steps:
-      - uses: actions/checkout@v4
+      # Pinned to a full commit SHA, because a tag can be moved to other code;
+      # Dependabot (.github/dependabot.yml) proposes the updates.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Nothing here pushes, so do not leave the token in .git/config on
+          # the self-hosted runner's disk.
+          persist-credentials: false
 
       - name: Credentials present
         # Fail fast with a clear message instead of six confusing 401s.
@@ -113,9 +145,13 @@ jobs:
       - name: Timer drift
         # The generated user units must match a fresh render of
         # deploy/schedule.json, and every timer must be loaded by systemd.
-        # ansible-core is installed into the CI venv only (it is a no-op when
-        # already present); the units are rendered by the same templates the
-        # install playbook uses. This used to skip itself when no massive timer
+        # ansible-core is installed into the CI venv only, at the exact version
+        # pinned in deploy/runner/requirements.txt, because this runner holds
+        # live credentials; a file there lets Dependabot propose the updates.
+        # Only ansible-core is pinned: its own dependencies (jinja2, PyYAML,
+        # cryptography, ...) still come from PyPI at install time. The units
+        # are rendered by the same templates the install playbook uses.
+        # This used to skip itself when no massive timer
         # was installed, so that a red build could not block the PR that
         # installed them. That escape hatch is gone with the crontab: the
         # timers are the only schedule now, so a box with no timers on it is
@@ -125,7 +161,7 @@ jobs:
             echo "::error::no massive timers installed -- the box is not collecting; run the install playbook"
             exit 1
           fi
-          venv/bin/pip install --quiet ansible-core
+          venv/bin/pip install --quiet -r deploy/runner/requirements.txt
           rm -rf /tmp/massive-units-rendered
           venv/bin/ansible-playbook deploy/ansible/render_units.yml -e out_dir=/tmp/massive-units-rendered
           venv/bin/python - <<'EOF'

@@ -6,6 +6,8 @@ and lands raw JSONL plus clean ``dividends`` / ``splits`` parquet partitions.
 
 from __future__ import annotations
 
+import argparse
+from collections.abc import Callable
 from itertools import islice
 from typing import Any
 
@@ -51,11 +53,11 @@ def _sync_dataset(
     client: MassiveClient,
     settings: Settings,
     logger: JsonlLogger,
-    args,
+    args: argparse.Namespace,
     ticker: str,
     dataset: str,
     path: str,
-    mapper,
+    mapper: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> int:
     """Fetch and land one reference dataset for one ticker; returns rows."""
     run_date = run_date_from_args(args)
@@ -65,8 +67,18 @@ def _sync_dataset(
     raw_results = list(stream)
     records = [mapper(r) for r in raw_results]
     if not args.dry_run:
-        raw_path = landing.write_raw(dataset, run_date, raw_results, job=f"{JOB}-{ticker}")
-        clean_path = landing.write_clean(dataset, run_date, records, job=f"{JOB}-{ticker}")
+        job = f"{JOB}-{ticker}"
+        raw_path = landing.write_raw(dataset, run_date, raw_results, job=job,
+                                     data_root=settings.data_root)
+        # Each run lands the full history, so a second run on the same day
+        # must replace the first. Two files would make signals.spot count
+        # every dividend twice. A --limit run or an empty answer is not the
+        # full history, and replacing with it would lose dividends, so those
+        # add a file as before.
+        full = args.limit is None and bool(records)
+        write = landing.replace_clean if full else landing.write_clean
+        clean_path = write(dataset, run_date, records, job,
+                           data_root=settings.data_root)
         logger.log(
             "reference_synced",
             dataset=dataset,
@@ -78,7 +90,9 @@ def _sync_dataset(
     return len(records)
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     client = MassiveClient(settings, priority=ratelimit.LOW)
     tickers = parse_underlyings(args.underlying, DEFAULT_TICKERS)
     totals = {"rows": 0}

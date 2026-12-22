@@ -286,13 +286,13 @@ def _flatfile_covered(settings: Settings, day: date, completed: set[str]) -> boo
 
     Both halves are required, and neither is sufficient.
 
-    ``landing.write_clean`` writes straight to the final ``.parquet`` path --
-    no temp-then-rename -- and ``flatfile_pull`` appends its manifest entry
-    only afterwards. The two jobs also overlap: flatfile_pull runs at 11:05
-    and this one runs every five minutes straight through it. So a bare glob
-    can match a half-written or failed-mid-write file, and dropping REST rows
-    on the strength of that -- then persisting cursors past them -- would
-    leave no usable copy of those trades anywhere.
+    ``landing.write_clean`` publishes the ``.parquet`` file under its final
+    name only when it is complete, but ``flatfile_pull`` adds its manifest
+    entry later, and can still fail between the two steps. The two jobs also
+    overlap: flatfile_pull runs at 11:05 and this one runs every five minutes
+    straight through it. So a file on disk does not yet prove the pull
+    finished, and dropping REST rows on the strength of it -- then saving
+    cursors past them -- could leave no usable copy of those trades anywhere.
 
     The manifest entry is the completion record, so require it too. Requiring
     only the manifest would be wrong in the other direction: an entry with the
@@ -382,12 +382,14 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
         errors=len(errors),
     )
 
-    # A quiet tape yields rows=0 and is fine; a run where EVERY ticker errored
-    # is an outage (lost entitlement, broken endpoint), and must not report
-    # success. One bad ticker still must not kill the run -- only 100%.
-    if tickers and len(errors) == len(tickers):
+    # A quiet tape yields rows=0 and is fine; a run where EVERY polled ticker
+    # errored is an outage (lost entitlement, broken endpoint), and must not
+    # report success. One bad ticker still must not kill the run -- only 100%.
+    # Compare with the due tickers, not the whole list: backoff skips some
+    # tickers on most slots, and a slot whose every poll failed learned nothing.
+    if due and len(errors) == len(due):
         raise RuntimeError(
-            f"every ticker poll failed ({len(errors)}/{len(tickers)}); "
+            f"every ticker poll failed ({len(errors)}/{len(due)}); "
             f"first: {errors[0]['error']}"
         )
 

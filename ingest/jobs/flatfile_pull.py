@@ -1,14 +1,15 @@
-"""Pull Massive flat files (S3) for the previous trading day and filter to SPY/SPX.
+"""Pull Massive flat files (S3) for the previous trading day and keep our option roots.
 
 For each dataset (``trades_v1``, ``minute_aggs_v1``, ``day_aggs_v1``) the job
 HEADs ``us_options_opra/{ds}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz`` on bucket
 ``flatfiles`` (endpoint ``https://files.massive.com``, signature v4). While
 the file is not yet published (404) and it is before 12:00 ET, the job sleeps
 300s and retries. The object is downloaded to
-``raw/flatfiles/{ds}/dt={date}/``, gzip-validated, then stream-filtered to
-tickers whose OPRA *root* is SPY, SPX or SPXW (a plain prefix match also
-swept in unrelated underlyings -- SPXL/SPXS/SPYG and friends are leveraged
-ETFs, not SPY or SPX) and written as
+``raw/flatfiles/{ds}/dt={date}/``, gzip-validated, then filtered to tickers
+whose OPRA *root* is one of ``OPTION_ROOTS`` (SPY, SPX, SPXW, VIX, VIXW). It
+matches the whole root because a plain prefix match also kept unrelated
+underlyings: SPXL/SPXS/SPYG and VIXY are ETFs, not SPY, SPX or VIX. The kept
+rows are written as
 clean parquet (``option_trades`` / ``option_minute_bars`` / ``option_day_bars``
 with ``src='flatfile'``). A manifest entry is appended to
 ``_meta/flatfile_manifest.json``.
@@ -32,7 +33,10 @@ for a historical date, or ``--dry-run`` -- are not failures and exit 0.
 On the unattended run (no explicit ``--date``) the job first sweeps the last
 ``BACKFILL_LOOKBACK`` session days and re-pulls anything the manifest shows
 missing, so a day left partial by a late publish heals the next morning
-instead of waiting for a human. ``--no-backfill`` skips it.
+instead of waiting for a human. ``--no-backfill`` skips it. If one pull in
+that sweep raises (a corrupt object, say), the sweep logs it and goes on, the
+T-1 pull still runs, and then the run fails: with ``FlatfilePullError``, or
+with the error itself when it is an S3 blip that run_job retries.
 """
 
 from __future__ import annotations
@@ -54,8 +58,8 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 
 from ingest import schemas
 from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
-from ingest.common.config import Settings
+from ingest.common.cli import _is_retryable, run_job
+from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.s3 import s3_client
 from ingest.jobs import OPTION_ROOTS, keep_ticker, strip_flag  # noqa: F401  (shared root filter)
@@ -68,6 +72,12 @@ CLEAN_DATASET = {
     "day_aggs_v1": "option_day_bars",
 }
 
+# The partition reconcile rewrites, and the job name on its files. Written
+# out here, not imported: reconcile imports this module, so the import would
+# be circular.
+RECONCILED_DATASET = "option_minute_bars"
+RECONCILE_JOB = "reconcile"
+
 RETRY_SLEEP_S = 300
 RETRY_UNTIL_ET = dtime(12, 0)  # T-1 file is normally published ~11:00 ET
 CHUNK = 1024 * 1024
@@ -76,6 +86,9 @@ CHUNK = 1024 * 1024
 # about. Ten covers a two-week vendor hiccup without turning a cold archive
 # into a re-pull of everything.
 BACKFILL_LOOKBACK = 10
+
+# How many backfill errors the FlatfilePullError message names.
+MAX_ERRORS_SHOWN = 5
 
 # Why a dataset produced no manifest entry. Only LATE is worth failing the run
 # over: the vendor has not published yet but will, so a retry can still win.
@@ -98,7 +111,8 @@ class PullResult:
 
 
 class FlatfilePullError(RuntimeError):
-    """A dataset the vendor should have published is still missing.
+    """A dataset the vendor should have published is still missing, or a
+    backfill pull raised.
 
     Raised so run_job exits 1 and pings /fail, which in turn lets the unit's
     Restart=on-failure have a turn. Deliberately absent from cli._is_retryable:
@@ -134,7 +148,13 @@ def _s3_client(settings: Settings) -> Any:
 
 
 def _creds_fail(detail: str) -> None:
-    """Print the actionable creds message and exit 3 (per SPEC)."""
+    """Print how to fix the S3 keys, then exit 3.
+
+    Exit 3, not 1, so that "a human must fix the keys in .env" stands apart
+    from an ordinary failure: run_job puts the exit code in the /fail ping,
+    and it never retries a SystemExit, which is right because new keys will
+    not appear on their own.
+    """
     print(
         "ERROR: Massive flat-file S3 authentication failed "
         f"({detail}).\nFix the S3 creds in .env "
@@ -489,7 +509,11 @@ def raw_columns(path: Path) -> list[str]:
 def _filter_file(
     path: Path, dataset: str, limit: int | None
 ) -> tuple[list[dict[str, Any]], int, int]:
-    """Stream-filter a csv.gz to SPY/SPX records; returns (records, rows_in, rows_kept).
+    """Filter a csv.gz row by row to the ``OPTION_ROOTS`` tickers.
+
+    Returns ``(records, rows_in, rows_kept)``. The job itself uses the much
+    faster ``_filter_table``; this slower path stays as the reference that
+    the tests compare it with.
 
     ``rows_in`` counts every data row read; ``rows_kept`` counts rows matching
     the ticker roots (``--limit`` only caps how many records are *returned*).
@@ -589,8 +613,13 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
         # behaviour for the 11:05 cron run and absurd for an inspection, which
         # would sit there for the best part of an hour before printing what it
         # already knew at the first HEAD.
+        #
+        # The calendar must be the configured root's, the same one main()
+        # used to pick T-1. Otherwise a holiday known only to that root makes
+        # T-1 look like an old date, and its 404 is an instant ABSENT.
         wait_for_publish = (
-            not args.dry_run and d >= previous_trading_day(market_gate.today_et())
+            not args.dry_run
+            and d >= previous_trading_day(market_gate.today_et(), settings.data_root)
         )
         miss = _head_with_retry(s3, bucket, key, logger, wait_for_publish)
         if args.dry_run:
@@ -629,6 +658,12 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     # a full disk, is exactly when losing the only copy hurts most.
     prior = (landing.clean_files(clean, d, JOB, settings.data_root)
              if getattr(args, "replace", False) else [])
+    if getattr(args, "replace", False) and clean == RECONCILED_DATASET:
+        # reconcile writes these same flat-file rows again under its own name
+        # and moves our file aside. Without this, a refilter of a reconciled
+        # day finds none of our files to replace, and the new file sits next
+        # to reconcile's copy: every row counted twice.
+        prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
     clean_path = landing.write_clean_table(
         clean, d, table, job=JOB, data_root=settings.data_root
     )
@@ -686,7 +721,8 @@ def incomplete_recent_days(
 
 
 def _backfill(s3: Any, settings: Settings, before: date,
-              logger: JsonlLogger, args: Any) -> dict[str, int]:
+              logger: JsonlLogger, args: Any,
+              errors: list[tuple[str, Exception]] | None = None) -> dict[str, int]:
     """Re-pull datasets missing from recent session days; returns counters.
 
     This is the fix for the class of bug rather than the instance. On
@@ -700,6 +736,14 @@ def _backfill(s3: Any, settings: Settings, before: date,
     and burning the restart budget on a hole that is not going to close.
     history_audit already alerts weekly on a gap that persists, with the
     oracle to tell a hole from a holiday.
+
+    An exception from one (day, dataset) is not a miss, though: it is a bad
+    object or a bug, and the vendor will not fix it by publishing. It is
+    counted in ``backfill_failed``, appended to ``errors`` as ``(where,
+    exception)``, and the sweep goes on. ``_main`` then fails the run after
+    the T-1 pull, so the T-1 data still lands and the error is still loud.
+    Broken S3 keys still exit 3 at once: ``_creds_fail`` raises SystemExit,
+    which is not caught here.
 
     Always logs ``flatfile_backfill_swept`` and always returns counters, even
     when it finds nothing. A silent no-op is the expected result on a healthy
@@ -720,7 +764,16 @@ def _backfill(s3: Any, settings: Settings, before: date,
     filled = failed = 0
     for day, missing in days:
         for dataset in missing:
-            result = _pull_dataset(s3, settings, dataset, day, logger, args)
+            try:
+                result = _pull_dataset(s3, settings, dataset, day, logger, args)
+            except Exception as exc:  # noqa: BLE001 - one bad object must not stop the T-1 pull
+                failed += 1
+                error = f"{type(exc).__name__}: {exc}"
+                logger.log("flatfile_backfill_failed", dataset=dataset,
+                           date=day.isoformat(), reason="error", error=error)
+                if errors is not None:
+                    errors.append((f"{day.isoformat()} {dataset}", exc))
+                continue
             if result.entry is not None:
                 filled += 1
                 logger.log("flatfile_backfilled", dataset=dataset,
@@ -738,7 +791,8 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
 
     # Heal recent partial days before pulling today's. Ordered this way so a
     # backfill still happens on a day the target itself fails.
-    swept = (_backfill(s3, settings, d, logger, args)
+    backfill_errors: list[tuple[str, Exception]] = []
+    swept = (_backfill(s3, settings, d, logger, args, backfill_errors)
              if getattr(args, "backfill", False) and not args.dry_run else {})
 
     results = [_pull_dataset(s3, settings, ds, d, logger, args) for ds in DATASETS]
@@ -752,15 +806,36 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
         "datasets_missing": len(DATASETS) - len(entries),
         **swept,
     }
-    if late:
+    if late or backfill_errors:
         # Log the counters the raise is about to cost: run_job writes
         # job_error instead of job_end on an exception, and this incident was
         # read off exactly these fields four days after the fact.
         logger.log("flatfile_summary", date=d.isoformat(), **summary)
-        raise FlatfilePullError(
-            f"{len(late)} dataset(s) still unpublished for {d} at "
-            f"{RETRY_UNTIL_ET:%H:%M} ET: {', '.join(late)}"
-        )
+        transient = [exc for _, exc in backfill_errors if _is_retryable(exc)]
+        if transient and not late:
+            # Before the sweep caught errors, an S3 blip here reached run_job,
+            # which retries the whole run after a short wait. Keep that: T-1
+            # was pulled already, so the retry only repeats the sweep. Not when
+            # T-1 is late, which systemd's restart handles, not a 30s wait.
+            raise transient[0]
+        problems = []
+        if late:
+            problems.append(
+                f"{len(late)} dataset(s) still unpublished for {d} at "
+                f"{RETRY_UNTIL_ET:%H:%M} ET: {', '.join(late)}"
+            )
+        if backfill_errors:
+            # Only the first few: this text becomes the /fail ping body, which
+            # has a size limit. Each error is in its flatfile_backfill_failed
+            # log event as well.
+            shown = "; ".join(f"{where}: {type(exc).__name__}: {exc}"
+                              for where, exc in backfill_errors[:MAX_ERRORS_SHOWN])
+            more = len(backfill_errors) - MAX_ERRORS_SHOWN
+            problems.append(
+                f"{len(backfill_errors)} backfill pull(s) raised: {shown}"
+                + (f" (+{more} more)" if more > 0 else "")
+            )
+        raise FlatfilePullError("; ".join(problems))
     return summary
 
 
@@ -775,8 +850,10 @@ def main(argv: list[str] | None = None) -> int:
     explicit_date = any(a == "--date" or a.startswith("--date=") for a in argv)
     if not explicit_date:
         # Resolve against DATA_ROOT without requiring full Settings (the
-        # market gate only needs the holidays cache location).
-        prev = previous_trading_day(market_gate.today_et())
+        # market gate only needs the holidays cache location). This runs
+        # before run_job's Settings.load(), so a DATA_ROOT that lives only in
+        # .env needs config.default_data_root.
+        prev = previous_trading_day(market_gate.today_et(), default_data_root())
         argv += ["--date", prev.isoformat()]
     def main_fn(a, st, log):
         a.force_download = force_download

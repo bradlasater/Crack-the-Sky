@@ -10,12 +10,18 @@ every output float stayed identical. Two pins:
   process. crr_price is deterministic, so exact equality is the right bar
   and holds on any CPU/OS/NumPy build.
 * ``test_greeks_golden_values`` — a tolerance-based sanity check against
-  fixed values captured from the pre-refactor implementation on 2026-09-07
-  (43 tree evaluations per greeks() call). Only the price and first-order
-  greeks are pinned (rel=1e-8): the higher-order bump ratios divide
-  last-bit exp/pow differences by h²/h³, so their fixed constants are not
-  portable across libm/NumPy builds at any meaningful tolerance. See
-  STABLE_GOLDEN_NAMES below.
+  fixed values. They were first captured from the pre-refactor
+  implementation on 2026-09-07 (43 tree evaluations per greeks() call) and
+  regenerated on 2026-12-10 when the spot and strike bumps were widened to
+  the tree's node spacing (B1 in the quality-pass plan). The old values
+  pinned the bug: call gamma of ~1e-11 instead of ~0.012. Delta, vanna,
+  charm and elasticity were regenerated once more that day, when delta moved
+  to the same five-point stencil as gamma. Only the price,
+  the first-order greeks and the spot-ladder greeks are pinned (rel=1e-8):
+  the other higher-order bump ratios divide last-bit exp/pow differences by
+  tiny sigma or time steps, so their fixed constants are not portable across
+  libm/NumPy builds at any meaningful tolerance. See STABLE_GOLDEN_NAMES
+  below.
 """
 
 from __future__ import annotations
@@ -49,129 +55,129 @@ CASES = [
 GOLDEN: list[dict[str, str]] = [
     {
         "price": "0x1.dd0882aa61b94p+3",
-        "delta": "0x1.234af8cae8829p-1",
-        "dual_delta": "-0x1.177f31898129fp-1",
+        "delta": "0x1.1d87cb1209709p-1",
+        "dual_delta": "-0x1.11b322c033f51p-1",
         "vega": "0x1.140cb75d43ab6p+6",
         "theta": "-0x1.4855bca5b1e27p+6",
         "rho": "0x1.ba6eb332a5387p+4",
         "rho_dividend": "-0x1.cf57ed8711f37p+4",
-        "gamma": "-0x1.761c924163ca0p-37",
-        "dual_gamma": "-0x1.1f4615ea60edap-41",
-        "vanna": "-0x1.66a42c18b4544p-5",
+        "gamma": "0x1.8d4601f6907e7p-7",
+        "dual_gamma": "0x1.914ed983520e5p-7",
+        "vanna": "-0x1.905a0bcc8c15ap-3",
         "volga": "0x1.9102eceba2ad3p+1",
-        "charm": "-0x1.4aae5736651b2p-3",
+        "charm": "-0x1.3fba86663da80p-9",
         "veta": "-0x1.86761af8e3b74p+8",
         "vera": "-0x1.0330930862045p+4",
-        "speed": "-0x1.2cc4d1deb013cp-38",
-        "zomma": "-0x1.172e00885bab3p-22",
-        "color": "0x1.5510b7125fbc8p-21",
+        "speed": "-0x1.391292c85495fp-14",
+        "zomma": "-0x1.09bc107fc89aap-4",
+        "color": "0x1.1d06ed923ec79p-4",
         "ultima": "-0x1.bb4626f6bd97bp+5",
-        "elasticity": "0x1.69af4f069efd1p+4",
+        "elasticity": "0x1.6287a5e40107cp+4",
     },
     {
         "price": "0x1.64b94597498c6p+3",
-        "delta": "-0x1.be3c9bf5b66c2p-2",
-        "dual_delta": "0x1.d354e438149c9p-2",
+        "delta": "-0x1.c905074eeca6dp-2",
+        "dual_delta": "0x1.de31922319c4bp-2",
         "vega": "0x1.140d33bf25eb5p+6",
         "theta": "-0x1.074e212a68118p+6",
         "rho": "-0x1.41c6a71cc1788p+4",
         "rho_dividend": "0x1.3624b6c7edc68p+4",
-        "gamma": "0x1.4b4a087eab640p-9",
-        "dual_gamma": "0x1.4de60ddfcfebfp-9",
-        "vanna": "-0x1.2748ab7de16afp-5",
+        "gamma": "0x1.94fa426dd5206p-7",
+        "dual_gamma": "0x1.98fe6336549bdp-7",
+        "vanna": "-0x1.53f9ea3a99bccp-3",
         "volga": "0x1.5d62da48e8a91p+1",
-        "charm": "-0x1.ba2e28b5d64d0p-4",
+        "charm": "0x1.b0189209389b8p-6",
         "veta": "-0x1.876397af335a4p+8",
         "vera": "-0x1.9d237a29a21bbp+3",
-        "speed": "0x1.3a54fd771b83ep-7",
-        "zomma": "0x1.0893c1452c2fdp-4",
-        "color": "0x1.4515530efccf6p-1",
+        "speed": "-0x1.5cc5d1f542943p-14",
+        "zomma": "-0x1.1470d9c7382cfp-4",
+        "color": "0x1.1ae61997275ebp-4",
         "ultima": "-0x1.9f37f296d604ep+5",
-        "elasticity": "-0x1.72782f0f67a87p+4",
+        "elasticity": "-0x1.7b6be82cc4e2ep+4",
     },
     {
         "price": "0x1.d060c612fba7ap-26",
-        "delta": "-0x1.feadb4c570c9ap-28",
-        "dual_delta": "0x1.30566790dc9b8p-27",
+        "delta": "-0x1.3661074e797abp-27",
+        "dual_delta": "0x1.87c25f664e4edp-27",
         "vega": "0x1.daac017cf6d3dp-19",
         "theta": "-0x1.51b3477f491e3p-16",
         "rho": "-0x1.ade9566138247p-24",
         "rho_dividend": "0x1.abb749500d61bp-24",
-        "gamma": "0x1.4e58315ad3567p-41",
-        "dual_gamma": "0x1.d524238bffffep-41",
-        "vanna": "-0x1.1807c1a917617p-30",
+        "gamma": "0x1.9756079e73904p-29",
+        "dual_gamma": "0x1.261aaada970b3p-28",
+        "vanna": "-0x1.2b9300e4e6f64p-20",
         "volga": "0x1.cc2c4b84c7d6fp-19",
-        "charm": "-0x1.3a995266a9be3p-25",
+        "charm": "0x1.aa2cfcae37e8dp-18",
         "veta": "-0x1.8697bca8ad0a3p-14",
         "vera": "-0x1.a186adcc81107p-17",
-        "speed": "-0x1.1dba419abb824p-33",
-        "zomma": "0x1.9d2cf0d349672p-28",
-        "color": "-0x1.312f18aa60e73p-25",
+        "speed": "-0x1.10fcda79bb33bp-30",
+        "zomma": "0x1.6f76714778b98p-22",
+        "color": "-0x1.054f4144ad83ap-19",
         "ultima": "-0x1.d5d4c3a0683eap-8",
-        "elasticity": "-0x1.45aed59f0b718p+7",
+        "elasticity": "-0x1.8be2ba10f9a84p+7",
     },
     {
         "price": "0x1.c2f399ec5b38dp+3",
-        "delta": "0x1.324f6a9a54ae6p-2",
-        "dual_delta": "-0x1.00ec5e8bbd227p-2",
+        "delta": "0x1.3363299954000p-2",
+        "dual_delta": "-0x1.025304d3d6e01p-2",
         "vega": "0x1.1fdd79979e4d5p+7",
         "theta": "-0x1.039ba38e9c2ddp+5",
         "rho": "0x1.429f80e21098cp+6",
         "rho_dividend": "-0x1.5e6be3cbcba9fp+6",
-        "gamma": "-0x1.f2d0c301da62ap-39",
-        "dual_gamma": "-0x1.d95f6e94731fcp-39",
-        "vanna": "-0x1.49a2f3b945cbfp-4",
+        "gamma": "0x1.1f4fe0b54973fp-8",
+        "dual_gamma": "0x1.dca28b1569f45p-9",
+        "vanna": "0x1.301475f2e64b2p+0",
         "volga": "-0x1.bc7d7265a52b3p+6",
-        "charm": "-0x1.decc3f212ec76p-5",
+        "charm": "-0x1.36195cde99d85p-2",
         "veta": "-0x1.16ed3d70ca74bp+7",
         "vera": "0x1.143f20dcc257ep+8",
-        "speed": "-0x1.9d8ea092321aep-35",
-        "zomma": "0x1.1e23cd7cdd997p-23",
-        "color": "0x1.60c75568569cap-27",
+        "speed": "0x1.63deca17f49c1p-16",
+        "zomma": "-0x1.ad23d37c66c3dp-7",
+        "color": "0x1.0f2cc0cb68ff3p-9",
         "ultima": "0x1.a3f8b58152a35p+10",
-        "elasticity": "0x1.92540fb39e6dcp+3",
+        "elasticity": "0x1.93be3ea525ea9p+3",
     },
     {
         "price": "0x1.3c14a87fbc47fp+6",
-        "delta": "0x1.7701d4b3ca647p-1",
-        "dual_delta": "-0x1.4a4b7a09dc974p-1",
+        "delta": "0x1.72314a404b735p-1",
+        "dual_delta": "-0x1.450b1bc3d2204p-1",
         "vega": "0x1.7cc32871d5e27p+7",
         "theta": "-0x1.c7d300d645600p+4",
         "rho": "0x1.5d4078d700673p+8",
         "rho_dividend": "-0x1.ac45a2ef0a29fp+8",
-        "gamma": "0x1.1d0994010f13dp-38",
-        "dual_gamma": "-0x1.4a9419637021ep-35",
-        "vanna": "-0x1.46c7dcaa66dc1p-4",
+        "gamma": "0x1.652929c34e1b7p-9",
+        "dual_gamma": "0x1.a2a7c77767f2bp-9",
+        "vanna": "-0x1.59d8e18b29f40p-1",
         "volga": "0x1.d63113c3047ffp+6",
-        "charm": "-0x1.f18435e0e9600p-6",
+        "charm": "0x1.ce317d8e2e600p-6",
         "veta": "-0x1.5b0810873cb80p+6",
         "vera": "-0x1.2741057f89740p+9",
-        "speed": "-0x1.77f606565c187p-32",
-        "zomma": "0x1.46330e1896392p-22",
-        "color": "0x0.0p+0",
+        "speed": "-0x1.38e6a9ef8792ep-16",
+        "zomma": "-0x1.69682f55e0e31p-7",
+        "color": "0x1.6cecedcb21e80p-10",
         "ultima": "-0x1.d52e24e0a667fp+10",
-        "elasticity": "0x1.5f5de28666dcap+2",
+        "elasticity": "0x1.5adb0b15224f9p+2",
     },
     {
         "price": "0x1.2a2a06d76f120p+2",
-        "delta": "-0x1.ba05bbaefa7a0p-2",
-        "dual_delta": "0x1.e9ba8948b2800p-2",
+        "delta": "-0x1.baa78aba7de4fp-2",
+        "dual_delta": "0x1.ea6c229ce93b8p-2",
         "vega": "0x1.b443226a35b61p+4",
         "theta": "-0x1.e3a473fc62940p+1",
         "rho": "-0x1.0bfe5ed453fc8p+4",
         "rho_dividend": "0x1.eaebc40d3c627p+3",
-        "gamma": "0x1.069bb8b9ea000p-7",
-        "dual_gamma": "0x1.0699274840000p-7",
-        "vanna": "-0x1.b10243aa5cfffp-6",
+        "gamma": "0x1.f8dec443906eap-6",
+        "dual_gamma": "0x1.f8b3fa4b26595p-6",
+        "vanna": "-0x1.7a671f21f54ffp-6",
         "volga": "0x1.841d4698127ffp-1",
-        "charm": "-0x1.c8e4864cf6000p-5",
+        "charm": "-0x1.c5b260f0e0400p-5",
         "veta": "-0x1.a7691dd52be80p+4",
         "vera": "-0x1.31d362fce6f40p+3",
-        "speed": "0x1.fe1092878f000p-5",
-        "zomma": "-0x1.0256b16b41700p+1",
-        "color": "-0x1.5fb2d17a96000p-2",
+        "speed": "-0x1.2228ae83694c5p-10",
+        "zomma": "-0x1.61d7feadbcacep-3",
+        "color": "0x1.bd314e7ba4a60p-6",
         "ultima": "-0x1.32dd9ad8796ffp+5",
-        "elasticity": "-0x1.287ef9049a790p+3",
+        "elasticity": "-0x1.28eb826996a51p+3",
     },
     {
         "price": "0x0.0p+0",
@@ -222,18 +228,18 @@ def test_cached_matches_uncached_bit_for_bit(case: tuple) -> None:
 # The golden sanity check can only cover outputs whose fixed values are
 # portable across libm/NumPy builds. Price and the first-order greeks
 # qualify: on the CI 3.11/3.12 runners every name up to rho_dividend
-# matched at rel=1e-9 (the per-case loop stopped at gamma, so those seven
-# are what CI actually observed; elasticity is delta*S/price and inherits
-# their stability). The higher-order bump ratios do not qualify: they
-# divide a last-bit price difference by h² or h³ (gamma: hS² ≈ 3.5e-3;
-# volga/ultima: hs² ≈ 3.4e-10, an amplification of ~3e9), so 1-ULP exp/pow
-# differences become larger than any formula-level signal. On the same
-# runners gamma moved by up to 0.76 relative (case0's gamma is a 1e-11
-# tree-noise value) and vanna by 3.8e-8 — no fixed tolerance is both
-# portable and meaningful for them. They stay characterized by
-# test_cached_matches_uncached_bit_for_bit, which is exact and covers every
-# output on any build; their golden values stay in GOLDEN below as the
-# historical record.
+# matched at rel=1e-9 (elasticity is delta*S/price and inherits their
+# stability). Since the B1 fix, gamma, dual_gamma and speed qualify too:
+# their steps are the tree's node spacing (h² ≈ 10 at these cases, not
+# the old 3.5e-3), so a last-bit price difference stays a last-bit
+# difference. With the old 1e-4*S step gamma moved by up to 0.76 relative
+# between runners. The other higher-order ratios still do not qualify:
+# they divide a last-bit difference by a tiny sigma or time step
+# (volga/ultima: hs² ≈ 3.4e-10, an amplification of ~3e9), so no fixed
+# tolerance is both portable and meaningful for them. They stay
+# characterized by test_cached_matches_uncached_bit_for_bit, which is exact
+# and covers every output on any build; their golden values stay in GOLDEN
+# above as a record.
 STABLE_GOLDEN_NAMES = (
     "price",
     "delta",
@@ -243,6 +249,9 @@ STABLE_GOLDEN_NAMES = (
     "rho",
     "rho_dividend",
     "elasticity",
+    "gamma",
+    "dual_gamma",
+    "speed",
 )
 
 
@@ -271,11 +280,14 @@ def test_greeks_golden_values(case: tuple, golden: dict[str, str]) -> None:
 
 
 def test_bumped_trees_are_reused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shared-bump cache caps tree evaluations at the 28 unique bumps.
+    """The shared-bump cache caps tree evaluations at the 36 unique bumps.
 
-    Pre-refactor each higher-order greek re-bumped from scratch: 43
-    evaluations per greeks() call. If this count climbs again, the drift
-    canary's dominant cost climbs with it.
+    Without the cache each higher-order greek re-bumps from scratch: 58
+    evaluations per greeks() call (43 before B1). B1 raised the cached count
+    from 28 to 36: gamma became a five-point stencil on the node-spacing
+    step, and the bumped-sigma and bumped-T trees now get their own spot
+    step. If this count climbs again, the drift canary's dominant cost
+    climbs with it.
     """
     import pricing.engine as engine
 
@@ -289,4 +301,4 @@ def test_bumped_trees_are_reused(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(engine, "crr_price", counting)
     AMER.greeks(592.31, 590.0, 32 / 365, 0.043, 0.185, "call", q=0.013, conventions=CONV)
-    assert calls == 28
+    assert calls == 36

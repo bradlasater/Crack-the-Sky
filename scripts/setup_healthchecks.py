@@ -70,6 +70,11 @@ API_KEY_ENV = "HEALTHCHECKS_API_KEY"
 # 17:25. Covering those two tails exactly would take a second and third check
 # for ~55 minutes of the session, which is not worth the alert surface.
 #
+# Weekday holidays and early closes are covered by the job, not by this
+# schedule: on those days ws_minute_bars stays up after its capture (or
+# without one) and pings this check every 5 minutes until 15:57, just past
+# the 15:55 tick (LIVENESS_LAST_TICK in ingest/jobs/ws_minute_bars.py).
+#
 # backfill_underlying: chips away at the rolling ~2-year equity-aggregate
 # window. Without its own check a dead backfill would stay invisible until
 # coverage_audit's *_window check escalated a gap to FAIL at the 30-day edge --
@@ -101,9 +106,10 @@ def api_key_from_env(env_path: Path | None = None) -> str | None:
     """Management key from the process environment, else from ``.env``.
 
     Deliberately a tiny local parser rather than ``ingest.common.config``:
-    ``scripts/`` is not a package and nothing in it imports ``ingest``, and
-    ``Settings.load`` would also demand unrelated variables like
-    ``MASSIVE_API_KEY`` that this script has no use for.
+    ``Settings.load`` would demand unrelated variables like
+    ``MASSIVE_API_KEY`` that this script has no use for. (Other scripts here
+    do import ``ingest`` by putting the repo root on ``sys.path``, so that is
+    not the reason.)
     """
     key = os.environ.get(API_KEY_ENV)
     if key and key.strip():

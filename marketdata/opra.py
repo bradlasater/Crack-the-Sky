@@ -19,7 +19,9 @@ from datetime import date
 
 from marketdata.types import CallPut, Contract, ExerciseStyle
 
-# Longest-first: SPXW must win against SPX, VIXW against VIX.
+# Order is only the default order for CLIs and reports. It does not decide
+# parsing: _TICKER_RE below anchors the root on the expiry digits, so "SPX"
+# cannot match the start of an SPXW ticker, nor "VIX" a VIXW one.
 ALLOWED_ROOTS: tuple[str, ...] = ("SPY", "SPX", "SPXW", "VIX", "VIXW")
 MULTIPLIER: int = 100
 
@@ -88,6 +90,14 @@ def expiry_year(yy: int) -> int:
     from here, so the two paths cannot drift apart again.
     """
     return 2000 + yy
+
+
+def root_underlying(root: str) -> str:
+    """Underlying an allowed root trades on (``SPXW`` -> ``SPX``).
+
+    Raises KeyError for a root outside :data:`ALLOWED_ROOTS`.
+    """
+    return _ROOT_META[root][0]
 
 
 def ticker_root(ticker: str) -> str | None:

@@ -14,7 +14,8 @@ explicit ``early_close`` boolean; both spellings are honoured. When the file
 is missing the gate fails *open* on weekdays (weekends are always closed).
 
 All ``data_root`` parameters default to the ``DATA_ROOT`` environment
-variable (``/data/massive`` if unset) so the SPEC signatures work bare.
+variable (``/data/massive`` if unset), so callers can use them without
+passing a root.
 """
 
 from __future__ import annotations
@@ -163,8 +164,17 @@ def save_calendar(
     """Persist the verified trading-day calendar, newest answers included."""
     path = _meta_file(CALENDAR_NAME, data_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(sorted(calendar.items())), indent=2) + "\n",
-                    encoding="utf-8")
+    # pricing.calendar reads this file. Writing it in place would leave broken
+    # JSON after a crash mid-write, so write a temp file in the same folder and
+    # swap it in with one rename.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(dict(sorted(calendar.items())), indent=2) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path
 
 

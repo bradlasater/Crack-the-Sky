@@ -85,7 +85,8 @@
           <code>reprice_rel = 0</code>, <code>reprice_median_abs = 1e-4</code>)
           track <code>CHAIN_CRR_STEPS</code> (currently 51): a tree-depth change
           invalidates them.</li>
-        <li>European pairs: Γ_call ≈ Γ_put and vega_call ≈ vega_put at a <em>shared</em> σ (mean of the two inverted IVs), plus PCP on day-close quotes vs <code>S e^{-qT} − K e^{-rT}</code>. PCP is skipped when either leg used a last-trade (possibly a different instant).</li>
+        <li>European pairs: PCP on day-close quotes vs <code>S e^{-qT} − K e^{-rT}</code>. PCP is skipped when either leg used a last-trade (possibly a different instant). Also a leg-input check (<code>gamma_pair</code> / <code>vega_pair</code>): Γ and vega are recomputed for both legs at one <em>shared</em> σ (mean of the two inverted IVs), each leg with its own S, T, r and q. With the same σ the two values are equal whenever the inputs agree, so this check can only catch legs that carry different inputs. It cannot see a pricing error.</li>
+        <li>Stored pair greeks, <strong>report-only</strong>: the stored <code>own_gamma</code> and <code>own_vega</code> of the call are compared with the put's, on the same bands as the leg-input check. For European options with the same inputs, Γ_call = Γ_put and vega_call = vega_put at the same σ. Each leg's stored greeks use that leg's own inverted σ, so a gap means the two prices imply different vols (prints from different moments, a stale leg, a wrong forward) or the engine treats calls and puts differently. The result goes to the report's <code>pair_greeks</code> block (pairs compared, hits per greek, the first 10 pairs beyond band, and the largest relative gaps) and to the <code>drift</code> log line. It does not count toward pass/fail while <code>PAIR_GREEKS_GATE = False</code> in <code>pricing/drift_check.py</code>. The owner wants a week of reports first; the largest gaps are there to tune the bands.</li>
         <li>FAIL when median reprice error exceeds its band, or &gt;25% of ATM names fail identities. Too few ATM names (&lt; 20) is also FAIL.</li>
       </ul>
       <p>
@@ -134,7 +135,7 @@
           </tr>
           <tr>
             <td>N/M ATM names fail identities (&gt; 25%)</td>
-            <td>Reprice and/or European pair tests (Γ, vega, PCP on day-close legs) are breaking as a fraction of the ATM set. One name inside band never trips this. PCP is skipped when either leg used a last-trade.</td>
+            <td>Reprice and/or European pair tests (PCP on day-close legs, and the Γ / vega leg-input check) are breaking as a fraction of the ATM set. The stored pair greeks in <code>pair_greeks</code> do not count here while they are report-only. One name inside band never trips this. PCP is skipped when either leg used a last-trade.</td>
           </tr>
           <tr>
             <td>median |ΔIV| exceeds 0.04, or vendor fraction &gt; 25%</td>
@@ -159,8 +160,9 @@
         (CRR rows only), <code>--max-trade-age-min 60</code> (stale last prints
         counted, not priced). <code>--r</code> from <code>DRIFT_CHECK_R</code>
         when set; otherwise the landed Treasury curve interpolated per
-        contract. <code>0.04</code> survives only as the fallback on a box
-        where <code>rates_sync</code> has never run. Report:
+        contract. There is no fallback rate: on a box where
+        <code>rates_sync</code> has never run, no contract can be priced and
+        the canary fails with <code>no contracts priced</code>. Report:
         <code>_meta/drift_check.json</code> + JSONL under
         <code>logs/drift_check/</code>. Exit 1 pings Healthchecks
         <code>massive-drift-check</code> <code>/fail</code>; optional

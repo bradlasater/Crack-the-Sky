@@ -8,7 +8,7 @@
 #   raw/underlying_day_bars    one grouped-daily REST call rebuilds it
 #
 # WHAT IS NEVER TOUCHED
-#   clean/**                   the ClickHouse source of truth
+#   clean/**                   the parquet every reader and model uses
 #   raw/option_snapshots       IV/greeks/OI cannot be rebuilt from anything
 #   raw/flatfiles              the authoritative vendor payload
 #   raw/contracts, dividends, splits, holidays   tiny reference data

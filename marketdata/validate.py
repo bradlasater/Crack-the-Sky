@@ -296,7 +296,11 @@ def main(argv: list[str] | None = None) -> int:
     print(_render(checks), file=sys.stderr)
     if any(c.status == FAIL for c in checks):
         return 1
-    # list_partitions is the other absence check: a date not in the catalog.
+    # This cannot fire after a successful read: read_asof / read_partition
+    # above already fail with "no parquet in ..." when the partition is
+    # missing. It is kept as a second guard, not as the absence check. Note
+    # that list_partitions raises CatalogError (not caught here) when a
+    # sibling dt= folder has a malformed name.
     if dt not in list_partitions(args.dataset, data_root=args.data_root):
         print("FAIL  partition  date missing from catalog", file=sys.stderr)
         return 1

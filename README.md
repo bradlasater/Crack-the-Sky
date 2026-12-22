@@ -12,9 +12,9 @@ Python 3.11+, no pandas (`pyarrow`, `numpy`, `scipy`, `requests`, `websockets`,
 ## What it captures
 
 - **Full-chain option snapshots, every minute** — IV, greeks, and open interest
-  for SPY and SPX/SPXW, plus underlying price for SPY (SPX spot is recovered
-  from put-call parity). Historical snapshots cannot be reproduced, so they
-  are swept live or lost forever.
+  for SPY, SPX/SPXW and VIX/VIXW, plus underlying price for SPY (SPX spot is
+  recovered from put-call parity). Historical snapshots cannot be reproduced,
+  so they are swept live or lost forever.
 - **Delayed option minute bars** over websocket during the session.
 - **Trades** on a liquid watchlist, polled every 5 minutes.
 - **S3 flat files** (trades / minute aggs / day aggs) pulled the next morning —
@@ -24,21 +24,31 @@ Python 3.11+, no pandas (`pyarrow`, `numpy`, `scipy`, `requests`, `websockets`,
   the Treasury curve for discounting.
 - **Broker executions** via IBKR's read-only Flex Web Service.
 
+## What it derives
+
+- **ATM term structure** for every root and a **raw-SVI vol surface** for
+  SPX/SPXW, built daily (Tue–Sat, around noon ET) from the previous session's
+  day bars.
+- **A SPY spot series** and a **HAR-RV realised-vol forecast** on top of it,
+  with a forecast distribution, not a single number.
+
 ## How it fits together
 
 ```
-Massive (WS / REST / S3) + IBKR ──cron──▶ ingest/ ──▶ /data/massive (parquet)
-                                                         │
-                                              marketdata/ (typed reads)
-                                                         │
-                                          pricing/ (own IV, BSM / CRR)
-                                                         │
-                                       drift_check canary → Healthchecks
+Massive (WS / REST / S3) + IBKR ──timers──▶ ingest/ ──▶ /data/massive (parquet)
+                                                           │
+                                                marketdata/ (typed reads)
+                                                           │
+                              pricing/ (own IV, BSM / CRR, term structure, SVI)
+                                    │                                │
+              signals/ (SPY spot, HAR-RV)          drift_check canary → Healthchecks
 ```
 
-Three packages: **`ingest/`** captures, **`marketdata/`** reads the warehouse
-with fail-loud schema validation, **`pricing/`** computes. Vendor IV/greeks are
-kept only as diagnostics — every number the system acts on is derived in-house.
+Four packages: **`ingest/`** captures, **`marketdata/`** reads the warehouse
+with fail-loud schema validation, **`pricing/`** computes, and **`signals/`**
+builds the SPY spot series and the HAR-RV forecast from what the others land.
+Vendor IV/greeks are kept only as diagnostics — every number the system acts on
+is derived in-house.
 
 ## The one thing to understand
 
@@ -87,5 +97,6 @@ systemctl --user list-timers 'massive-*'
 
 ## Security
 
-`.env` is gitignored — never commit it. All keys are read-only
-market-data credentials, sent only to the vendor hosts over TLS.
+`.env` is gitignored — never commit it. All keys are read-only: market-data
+credentials, plus an IBKR Flex token that can read account statements but
+cannot trade. They are sent only to the vendor hosts over TLS.

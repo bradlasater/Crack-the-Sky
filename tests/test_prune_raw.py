@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -247,3 +248,95 @@ def test_malformed_partition_names_are_never_pruned(
     (part / "x.parquet").write_bytes(b"x")
     assert str(part) not in _pruned_paths(_run(warehouse))
     assert part.exists()
+
+
+# ---------------------------------------------------------------------------
+# The main loop: raw datasets gated by the manifest and the retention cutoff
+# ---------------------------------------------------------------------------
+
+OLD = "2020-01-02"
+RECENT = (date.today() - timedelta(days=5)).isoformat()
+PRUNABLE = ("option_trades", "option_day_bars", "option_minute_bars_ws", "underlying_day_bars")
+FLATFILE_SETS = ("trades_v1", "day_aggs_v1", "minute_aggs_v1")
+
+
+def _part(root: Path, rel: str) -> Path:
+    part = root / rel
+    part.mkdir(parents=True, exist_ok=True)
+    (part / "x.parquet").write_bytes(b"x" * 64)
+    return part
+
+
+def _files(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+
+
+def test_raw_partitions_need_their_own_flatfile_in_the_manifest(warehouse: Path) -> None:
+    """Each raw dataset is gated by the flat file that rebuilds it, with rows."""
+    _manifest(warehouse, [
+        {"dataset": "trades_v1", "date": OLD, "rows_kept": 5},
+        {"dataset": "day_aggs_v1", "date": OLD, "rows_kept": 0},   # parsed to nothing
+        # no minute_aggs_v1 entry at all
+    ])
+    trades = _part(warehouse, f"raw/option_trades/dt={OLD}")
+    day_bars = _part(warehouse, f"raw/option_day_bars/dt={OLD}")
+    ws_bars = _part(warehouse, f"raw/option_minute_bars_ws/dt={OLD}")
+    underlying = _part(warehouse, f"raw/underlying_day_bars/dt={OLD}")
+
+    events = _run(warehouse, "--apply")
+    assert not trades.exists()
+    assert not underlying.exists()          # no manifest gate: REST rebuilds it
+    assert day_bars.exists()
+    assert ws_bars.exists()
+    kept = {(e["dataset"], e["reason"]) for e in events if e.get("msg") == "kept"}
+    assert kept == {
+        ("option_day_bars", "no day_aggs_v1 in manifest"),
+        ("option_minute_bars_ws", "no minute_aggs_v1 in manifest"),
+    }
+
+
+def test_another_datasets_flatfile_does_not_unlock_a_partition(warehouse: Path) -> None:
+    _manifest(warehouse, [{"dataset": "day_aggs_v1", "date": OLD, "rows_kept": 5}])
+    trades = _part(warehouse, f"raw/option_trades/dt={OLD}")
+    _run(warehouse, "--apply")
+    assert trades.exists()
+
+
+def test_partitions_inside_the_retention_window_are_kept(warehouse: Path) -> None:
+    _manifest(warehouse, [{"dataset": ds, "date": RECENT, "rows_kept": 5}
+                          for ds in FLATFILE_SETS])
+    parts = [_part(warehouse, f"raw/{ds}/dt={RECENT}") for ds in PRUNABLE]
+    assert not _pruned_paths(_run(warehouse, "--apply"))
+    assert all(p.exists() for p in parts)
+    # A shorter retention brings the same partitions into scope.
+    assert _pruned_paths(_run(warehouse, RETAIN_DAYS="1")) == {str(p) for p in parts}
+
+
+def test_apply_touches_nothing_outside_the_prunable_raw_datasets(warehouse: Path) -> None:
+    """Everything here is old enough and has a manifest entry, so only the
+    allow-list stands between it and deletion."""
+    _manifest(warehouse, [{"dataset": ds, "date": OLD, "rows_kept": 5}
+                          for ds in FLATFILE_SETS])
+    prunable = [_part(warehouse, f"raw/{ds}/dt={OLD}") for ds in PRUNABLE]
+    for rel in (
+        f"clean/option_trades/dt={OLD}",
+        f"clean/option_day_bars/dt={OLD}",
+        f"clean/underlying_day_bars/dt={OLD}",
+        f"raw/option_snapshots/dt={OLD}",
+        f"raw/contracts/dt={OLD}",
+        f"raw/dividends/dt={OLD}",
+        f"raw/splits/dt={OLD}",
+        f"raw/holidays/dt={OLD}",
+        f"raw/some_new_dataset/dt={OLD}",
+        f"logs/dt={OLD}",
+    ):
+        _part(warehouse, rel)
+    for ds in FLATFILE_SETS:
+        _flatfile_day(warehouse, ds, OLD)          # pruned only with --flatfiles
+    before = _files(warehouse)
+
+    _run(warehouse, "--apply")
+
+    removed = before - _files(warehouse)
+    assert removed == {str(p.relative_to(warehouse) / "x.parquet") for p in prunable}
+    assert (warehouse / "_meta" / "flatfile_manifest.json").exists()

@@ -36,14 +36,15 @@ def _sym(root: str, expiry: date, kind: str, strike: float) -> str:
             f"{int(round(strike * 1000)):08d}")
 
 
-def _chain_bars(root: str = "SPXW", vol: float = VOL, strikes=None) -> list[dict]:
+def _chain_bars(root: str = "SPXW", vol: float = VOL, strikes=None,
+                t: float = T) -> list[dict]:
     """Day bars for a chain priced at ``vol`` in the forward measure."""
     strikes = strikes if strikes is not None else [7600.0, 7650.0, 7700.0, 7750.0]
     bars = []
     for k in strikes:
         for kind in ("call", "put"):
             # S=F with q=r is Black-76: exactly what term_structure inverts.
-            px = float(price(F, k, T, R, vol, kind, q=R))
+            px = float(price(F, k, t, R, vol, kind, q=R))
             bars.append({"ticker": _sym(root, EXPIRY, kind, k),
                          "close": px, "window_end_ns": 1})
     return bars
@@ -134,7 +135,10 @@ def test_recovers_across_the_vol_range(vol: float) -> None:
 # ---------------------------------------------------------------------------
 
 def test_roots_are_not_merged() -> None:
-    bars = _chain_bars("SPXW") + _chain_bars("SPX", vol=0.25)
+    # SPX settles at the 09:30 open, so under ACT/365 its vol time stops 6.5
+    # hours before the 16:00 close that the SPXW chain runs to.
+    t_spx = (DTE - 6.5 / 24.0) / 365.0
+    bars = _chain_bars("SPXW") + _chain_bars("SPX", vol=0.25, t=t_spx)
     rows = ts.build_rows(bars, DAY, roots=("SPX", "SPXW"), rate_fn=_flat_rate, daycount=ACT_365)
     got = {r["underlying"]: r["atm_iv"] for r in rows}
     assert got["SPXW"] == pytest.approx(VOL, abs=1e-5)

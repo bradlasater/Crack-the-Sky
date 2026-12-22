@@ -106,8 +106,8 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from marketdata.catalog import CatalogError, SchemaError, read_asof
-from marketdata.opra import ALLOWED_ROOTS, settlement_time_et
+from marketdata.catalog import CatalogError, SchemaError, files_by_underlying, read_asof
+from marketdata.opra import ALLOWED_ROOTS, root_underlying, settlement_time_et
 from marketdata.types import (
     Contract,
     Forward,
@@ -148,12 +148,14 @@ CHAIN_CRR_STEPS = 51
 
 # A last-priced row whose trade printed more than this long before the as-of
 # is stale and skipped. Measured on 2026-09-01..04 at the canary's 16:40 ET
-# as-of: the freshest print in the warehouse is ~25 min old (the last sweep
-# before the cutoff is ~16:15 ET), so anything under ~30 min would skip
+# as-of: the freshest print in the warehouse is ~25 min old, because these
+# options stop trading at 16:15 ET and nothing can print after that (the
+# 16:35 EOD sweep only records it), so anything under ~30 min would skip
 # every row; the median traded SPY contract last printed ~7-25 h earlier;
 # and 74-100% of the session's below-intrinsic SPY put prints (issue #44)
-# were more than 60 min old. One hour clears the sweep cadence and catches
-# that population without needing the arbitrage violation to trigger first.
+# were more than 60 min old. One hour clears the gap after the close and
+# catches that population without needing the arbitrage violation to
+# trigger first.
 DEFAULT_MAX_TRADE_AGE_MIN = 60.0
 DEFAULT_MAX_TRADE_AGE_NS = int(DEFAULT_MAX_TRADE_AGE_MIN * 60 * 1e9)
 
@@ -279,11 +281,19 @@ def require_asof(quote: Quote) -> int:
     return int(quote.asof_ns)
 
 
-def resolve_r(quote: Quote, r: float | None, T: float) -> float:
+def resolve_r(
+    quote: Quote,
+    r: float | None,
+    T: float,
+    *,
+    data_root: str | os.PathLike[str] | None = None,
+) -> float:
     """Explicit ``r`` if given, else the curve for this quote's date and T.
 
-    Fails loudly when the curve is unavailable: a silently substituted default
-    rate is invisible in the output and quietly wrong in every downstream IV.
+    The curve is read from ``data_root`` (``DATA_ROOT`` when ``None``), the
+    same warehouse the quotes came from. Fails loudly when the curve is
+    unavailable: a silently substituted default rate is invisible in the
+    output and quietly wrong in every downstream IV.
     """
     if r is not None:
         return float(r)
@@ -291,7 +301,7 @@ def resolve_r(quote: Quote, r: float | None, T: float) -> float:
         raise ValueError("cannot resolve r: quote has no asof_ns")
     asof = datetime.fromtimestamp(quote.asof_ns / 1e9, tz=UTC).astimezone(ET).date()
     try:
-        return rate_for(asof, T)
+        return rate_for(asof, T, data_root)
     except RateCurveError as exc:
         raise ValueError(
             f"no Treasury curve at or before {asof} to price "
@@ -308,10 +318,11 @@ def price_quote(
     q: float | None = None,
     forward: Forward | None = None,
     engine: Engine | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> float:
     """Price using quote.underlying_price and contract fields — not vendor IV."""
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     eng = engine or engine_for(quote.contract)
     return float(eng.price(S, quote.contract.strike, T, rate, sigma, cp, q=q, F=F))
@@ -326,10 +337,11 @@ def greeks_quote(
     forward: Forward | None = None,
     engine: Engine | None = None,
     conventions: GreeksConventions = DEFAULT_CONVENTIONS,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> GreeksCatalog:
     """Greeks from market spot and our σ. Vendor greeks on the quote are ignored."""
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     eng = engine or engine_for(quote.contract)
     return eng.greeks(
@@ -353,6 +365,7 @@ def implied_vol_quote(
     q: float | None = None,
     forward: Forward | None = None,
     engine: Engine | None = None,
+    data_root: str | os.PathLike[str] | None = None,
 ) -> float:
     """Invert the quote's last/close; ignore the vendor IV diagnostic.
 
@@ -369,7 +382,7 @@ def implied_vol_quote(
     if px is None:
         raise ValueError("quote has no last or day_close to invert")
     T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T)
+    rate = resolve_r(quote, r, T, data_root=data_root)
     S, T, cp, F = _spot_t_cp(quote, forward, rate)
     if isinstance(engine, AmericanCRR):
         # n_steps must match the tree that reprices this row: sigma is the
@@ -609,6 +622,11 @@ def greeks_asof(
     Expired (T≤0) rows and rows with no last/close are omitted; an empty
     result is an error. Pass ``counts`` to recover those skip tallies.
 
+    With ``asof_ns=None`` the newest file per underlying is read and each row
+    is priced at its quote's own stamp, which can be the trade time (see
+    :func:`latest_stamp_ns`). Pass one explicit instant when T and the trade
+    age matter; the CLI does.
+
     Each row's sigma is inverted with the engine that row is priced with, so
     an American row round-trips through the tree rather than through closed
     form; ``iv_engine`` records which. ``european_iv=True`` forces the
@@ -616,7 +634,7 @@ def greeks_asof(
     American solver existed for an A/B comparison.
 
     ``moneyness`` (if set) skips strikes farther than that fraction of the
-    parity forward so a cron CRR pass can stay on an ATM slice.
+    parity forward so a scheduled CRR pass can stay on an ATM slice.
     ``max_rows`` (if set) caps **American CRR** rows only; remaining American
     names are European-priced so an SPX-first file concat cannot starve SPY.
     ``max_trade_age_ns`` skips last-priced rows whose trade stamp is older
@@ -739,7 +757,9 @@ def greeks_asof(
             # each helper would look up the curve three times and, worse, let
             # the q_out reconstruction below use a different rate than the IV
             # it is reconciling against.
-            rate = resolve_r(qte, r, year_fraction(qte.contract, qte.asof_ns))
+            rate = resolve_r(
+                qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
+            )
             # The inverter follows the engine this row will actually be
             # repriced with, so the reprice identity closes. --euro-iv pins it
             # back to the European invert for A/B against the old behaviour.
@@ -853,12 +873,55 @@ def greeks_asof(
     return pa.Table.from_pylist(rows, schema=CHAIN_SCHEMA)
 
 
+def latest_stamp_ns(
+    dt: date,
+    data_root: str | os.PathLike[str] | None = None,
+    roots: tuple[str, ...] | None = None,
+) -> int:
+    """Newest file stamp (ns epoch) among the snapshot and forwards files.
+
+    The CLI's default as-of. :func:`greeks_asof` with ``asof_ns=None`` prices
+    each row at the quote's own stamp, and that stamp falls back to the
+    trade time when the snapshot has no underlying stamp (all of SPX on this
+    tier, see :func:`marketdata.types.quotes_from_snapshot_rows`). T is then
+    measured from the trade, and every trade looks 0 minutes old, so the
+    stale-trade filter never fires. One instant for the whole chain fixes
+    both. The newest stamp across both datasets is used because the sweep
+    writes the forwards file a few ms after the snapshot file, and every
+    file at or before it is exactly the set ``asof_ns=None`` would read.
+
+    ``roots`` keeps only files of the underlyings those roots trade on, so
+    ``--roots SPY`` is not aged against an SPX sweep that landed later. A
+    file name with no underlying label is always kept, because it may hold
+    any root. The sweep writes labels like ``I:SPX``; the ``I:`` index
+    prefix is dropped before matching.
+    """
+    wanted = None if roots is None else {root_underlying(root) for root in roots}
+    newest: int | None = None
+    for dataset in ("option_snapshots", "forwards"):
+        by_underlying, _unstamped = files_by_underlying(dataset, dt, data_root)
+        for label, path in by_underlying.items():
+            if (
+                wanted is not None
+                and label is not None
+                and label.removeprefix("I:") not in wanted
+            ):
+                continue
+            # files_by_underlying only returns stamped names, so this parses.
+            ms = int(path.stem.rsplit("-", 1)[1])
+            newest = ms if newest is None else max(newest, ms)
+    if newest is None:
+        scope = "" if roots is None else f" (roots {','.join(roots)})"
+        raise CatalogError(f"no stamped snapshot or forwards file for {dt}{scope}")
+    return newest * 1_000_000
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI: compute own IV and Greeks as-of a calendar date. Exit 1 on failure."""
     parser = argparse.ArgumentParser(
         prog="python -m pricing.from_market",
         description=(
-            "Prove warehouse → own IV → own Greeks on SPY/SPX/SPXW. "
+            "Prove warehouse → own IV → own Greeks on SPY/SPX/SPXW/VIX/VIXW. "
             "Vendor snapshot greeks/IV are diagnostics (own − vendor diffs), "
             "never pricing inputs. Market price is last_trade_price else "
             "day_close (no NBBO on this tier)."
@@ -869,7 +932,10 @@ def main(argv: list[str] | None = None) -> int:
         "--asof-ns",
         type=int,
         default=None,
-        help="as-of instant (ns epoch); default = latest file per underlying",
+        help=(
+            "as-of instant (ns epoch); default = the newest snapshot or "
+            "forwards file stamp for --date, used for every row"
+        ),
     )
     parser.add_argument(
         "--r",
@@ -953,9 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
         else int(args.max_trade_age_min * 60 * 1e9)
     )
     try:
+        asof_ns = (
+            args.asof_ns if args.asof_ns is not None else latest_stamp_ns(dt, args.data_root, roots)
+        )
         table = greeks_asof(
             dt,
-            asof_ns=args.asof_ns,
+            asof_ns=asof_ns,
             r=args.r,
             data_root=args.data_root,
             roots=roots,
@@ -978,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
         iv_engines[str(name)] = iv_engines.get(str(name), 0) + 1
     print(
         f"PASS  rows={table.num_rows}  engines={engines}  iv_engines={iv_engines}  "
-        f"date={dt.isoformat()}  asof_ns={args.asof_ns}",
+        f"date={dt.isoformat()}  asof_ns={asof_ns}",
         file=sys.stderr,
     )
     if args.output:

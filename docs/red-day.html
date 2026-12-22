@@ -96,6 +96,11 @@
             <td>Wait for tomorrow's <code>reconcile</code> — the flat file overwrites WS minute bars. The liveness check is so a 09:26 death does not stay green until evening.</td>
           </tr>
           <tr>
+            <td class="job">massive-flatfile-pull</td>
+            <td>Red by design when the vendor has not published a T-1 flat file by 12:00 ET. The run fails, and the unit retries every 30 min to about 15:30. <code>term_structure</code>, <code>surface</code> and <code>coverage_audit</code> read what it lands, so they may also go red, and they keep retrying to 16:00–16:30.</td>
+            <td>Wait. A later retry usually lands the file, and the downstream jobs then go green on their own retries. If the last retry has failed, run <code>bash scripts/repair.sh YYYY-MM-DD</code> once the file is published. Its audit step can still be red for the derived data. Rebuild what is missing with <code>scripts/build_term_structure.py</code> and <code>scripts/build_surface.py</code> (<code>--start D --end D</code>), then re-run <code>coverage_audit --date D</code>.</td>
+          </tr>
+          <tr>
             <td class="job">disk_runway FAIL</td>
             <td>Inside <code>coverage_audit</code>: &lt; 60 days of snapshot growth left on the volume (WARN at 180).</td>
             <td><code>bash scripts/prune_raw.sh</code> dry-run, then <code>--apply</code>. Never touches <code>clean/</code> or <code>raw/option_snapshots</code>.</td>
@@ -113,6 +118,14 @@
         <li><code>reconcile --date DATE</code> — rewrites clean <code>option_minute_bars</code> from that file; prior WS output is quarantined, not deleted.</li>
         <li><code>coverage_audit --date DATE</code> — must go green, or the script exits 1 with <strong>snapshots cannot be repaired: they are only capturable live.</strong></li>
       </ol>
+      <p>
+        <code>repair.sh</code> runs these jobs with an empty
+        <code>HEALTHCHECKS_PING_KEY</code> and <code>HEALTHCHECKS_PING_URL</code>,
+        so it never pings the production checks. Read its result in the
+        terminal. A check that is red stays red until the job's next scheduled
+        run pings it. <code>backfill.sh</code> and <code>refilter.sh</code> work
+        the same way.
+      </p>
       <p>
         A <code>snapshots[SPY]</code> FAIL (&lt; 95% of expected in-session
         sweeps, or no in-session files at all) is that last line. Missing
@@ -149,11 +162,12 @@
       <p>
         The audit window shrinks with <code>market_gate</code> (13:00 close →
         13:30 end). The <em>schedule</em> still fires snapshot_sweep through
-        16:30, so those post-close files land as <code>stray</code> (reported,
-        never counted) and 13:32–16:30 is unchecked. That is a known hole in
-        <a href="latent.html">latent holes</a>, not a capture failure — do not
-        treat ~178 stray sweeps on a 13:00 day as something <code>repair.sh</code>
-        should fix.
+        16:30. <code>coverage_audit</code> puts those post-close sweeps (about
+        178 on a 13:00 day) in their own <code>post_close</code> bucket: they
+        are reported, but never counted towards the ratio and never required.
+        They are the schedule working as installed, not a capture failure, so
+        do not repair them. A sweep still counted as <code>stray</code> on that
+        day is a real out-of-schedule sweep and is worth a look.
       </p>
 
       <footer>

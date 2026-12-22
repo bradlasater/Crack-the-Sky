@@ -159,3 +159,63 @@ def test_paginate_stops_on_a_repeated_next_url(client: MassiveClient) -> None:
     items = list(client.paginate("/v3/trades/O:X"))
     assert [i["a"] for i in items] == [1, 2]
     assert len(client.session.calls) == 2  # the repeat is not followed
+
+
+# ---------------------------------------------------------------------------
+# The apiKey only goes to the configured API host, over https
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "next_url",
+    [
+        "https://evil.example.com/v3/trades/O:X?cursor=C",        # foreign host
+        "http://api.polygon.io/v3/trades/O:X?cursor=C",           # plain http
+        "https://api.polygon.io.evil.example.com/v3/x?cursor=C",  # lookalike
+        "https://api.polygon.io:8443/v3/trades/O:X?cursor=C",     # other port
+        "https://api.polygon.io@evil.example.com/v3/x?cursor=C",  # userinfo trick
+    ],
+)
+def test_paginate_refuses_a_next_url_off_the_api_host(
+    client: MassiveClient, next_url: str
+) -> None:
+    """next_url comes from the vendor's response body. Following it blindly
+    would send the apiKey wherever that body points."""
+    client.session = FakeSession([
+        FakeResponse(200, {"results": [{"a": 1}], "next_url": next_url}),
+        FakeResponse(200, {"results": [{"a": 2}]}),
+    ])
+    with pytest.raises(http_client.UntrustedURLError) as excinfo:
+        list(client.paginate("/v3/trades/O:X"))
+    assert len(client.session.calls) == 1, "the foreign URL must never be requested"
+    assert API_KEY not in str(excinfo.value)
+
+
+def test_an_absolute_url_on_the_api_host_is_still_followed(client: MassiveClient) -> None:
+    # The host compare ignores case, as DNS does.
+    client.session = FakeSession([FakeResponse(200, {"status": "OK"})])
+    client.get("https://API.Polygon.io/v3/x?cursor=C")
+    assert f"apiKey={API_KEY}" in client.session.calls[0]["url"]
+
+
+def test_the_allowed_host_follows_the_configured_base() -> None:
+    client = MassiveClient(Settings(massive_api_key=API_KEY,
+                                    massive_api_base="https://api.massive.com/"))
+    client.session = FakeSession([
+        FakeResponse(200, {"results": [{"a": 1}],
+                           "next_url": "https://api.massive.com/v3/x?cursor=C"}),
+        FakeResponse(200, {"results": [{"a": 2}],
+                           "next_url": "https://api.polygon.io/v3/x?cursor=D"}),
+    ])
+    items = []
+    with pytest.raises(http_client.UntrustedURLError):
+        for item in client.paginate("/v3/x"):
+            items.append(item)
+    assert [i["a"] for i in items] == [1, 2]
+    assert len(client.session.calls) == 2
+
+
+def test_an_untrusted_url_error_is_not_retried_by_run_job() -> None:
+    """A host change will not fix itself in 30 s, so the job fails at once."""
+    from ingest.common import cli
+
+    assert not cli._is_retryable(http_client.UntrustedURLError("x"))

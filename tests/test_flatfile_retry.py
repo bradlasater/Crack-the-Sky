@@ -135,7 +135,7 @@ def clock(monkeypatch):
     """
     monkeypatch.setattr(market_gate, "now_et",
                         lambda: datetime(2026, 9, 16, 13, 0))
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
 
 
@@ -195,7 +195,7 @@ def test_dry_run_does_not_wait_for_publication(tmp_path: Path, monkeypatch) -> N
     passing quietly.
     """
     monkeypatch.setattr(market_gate, "now_et", lambda: datetime(2026, 9, 16, 9, 0))
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
 
     def _no_sleep(_s):
@@ -206,6 +206,41 @@ def test_dry_run_does_not_wait_for_publication(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
     out = fp._main(_args(dry_run=True), _settings(tmp_path), _log())
     assert out["datasets_missing"] == 3
+
+
+def test_the_publish_wait_uses_the_same_calendar_as_the_t1_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """main() and _pull_dataset must agree on which day is T-1.
+
+    main() picks T-1 from the configured root's calendar. If _pull_dataset
+    read a different calendar (the environment's DATA_ROOT), a holiday known
+    only to the configured root made it think the target was an old date:
+    no publish wait, so an 11:05 404 was an instant ABSENT and the run
+    exited 0 with T-1 missing.
+    """
+    root = tmp_path / "configured"
+    (root / "_meta").mkdir(parents=True)
+    # Monday 2026-09-07 is closed only in the configured root.
+    (root / "_meta" / "holidays.json").write_text(json.dumps([
+        {"date": "2026-09-07", "exchange": "NYSE",
+         "name": "Labor Day", "status": "closed"}
+    ]), encoding="utf-8")
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "env-root"))
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 8))
+    monkeypatch.setattr(market_gate, "now_et", lambda: datetime(2026, 9, 8, 11, 5))
+
+    class _Waited(Exception):
+        pass
+
+    def _sleep(_s):
+        raise _Waited
+
+    monkeypatch.setattr(fp.time, "sleep", _sleep)
+    friday = date(2026, 9, 4)
+    with pytest.raises(_Waited):
+        fp._pull_dataset(FakeS3(), _settings(root), "trades_v1", friday, _log(),
+                         _args(date=friday.isoformat()))
 
 
 def test_a_not_entitled_dataset_does_not_fail_the_run(tmp_path: Path, clock,
@@ -224,7 +259,7 @@ def test_an_absent_historical_date_does_not_fail_the_run(tmp_path: Path,
                                                          monkeypatch) -> None:
     """A backfill of a date the vendor never published is a miss, not a failure."""
     old = date(2023, 4, 3)
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
     s3 = FakeS3()
     monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
@@ -353,6 +388,129 @@ def test_the_sweep_names_the_holes_it_found(tmp_path: Path, clock) -> None:
     ]
 
 
+class _CorruptS3(FakeS3):
+    """Like FakeS3, but serves bytes that are not gzip for the `corrupt` keys."""
+
+    def __init__(self, corrupt: set[tuple[str, str]], **kw: Any) -> None:
+        super().__init__(**kw)
+        self.corrupt = corrupt
+
+    def get_object(self, Bucket: str, Key: str):  # noqa: N803 - boto3 kwarg
+        if self._parse(Key) in self.corrupt:
+            self.gets.append(self._parse(Key))
+            return {"Body": io.BytesIO(b"this is not gzip")}
+        return super().get_object(Bucket, Key)
+
+
+def test_one_bad_object_does_not_stop_the_sweep(tmp_path: Path, clock) -> None:
+    """A corrupt object is counted as a failure, and the sweep moves on.
+
+    It used to raise out of _backfill, so the other datasets of the sweep
+    and the T-1 pull after it never ran.
+    """
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day)})
+    log = _RecordingLog()
+    errors: list[tuple[str, Exception]] = []
+    out = fp._backfill(s3, _settings(tmp_path), TARGET, log, _args(), errors)
+    assert out == {"backfilled": 1, "backfill_failed": 1}
+    assert ("day_aggs_v1", day) in s3.gets
+    assert [where for where, _ in errors] == [f"{day} minute_aggs_v1"]
+    assert isinstance(errors[0][1], gzip.BadGzipFile)
+    failed = [kw for event, kw in log.events if event == "flatfile_backfill_failed"]
+    assert failed == [{"dataset": "minute_aggs_v1", "date": day, "reason": "error",
+                       "error": failed[0]["error"]}]
+    assert "BadGzipFile" in failed[0]["error"]
+
+
+def test_a_bad_backfill_object_still_lets_t1_land_and_fails_loud(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    """T-1 lands, and the run still ends non-zero because something broke."""
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day),
+                             *((ds, TARGET.isoformat()) for ds in fp.DATASETS)})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    log = _RecordingLog()
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), log)
+    assert "backfill" in str(exc.value) and "minute_aggs_v1" in str(exc.value)
+    assert fp.manifest_dates(tmp_path, "minute_aggs_v1") == {TARGET.isoformat()}
+    for ds in fp.DATASETS:
+        assert TARGET.isoformat() in fp.manifest_dates(tmp_path, ds)
+    summary = next(kw for event, kw in log.events if event == "flatfile_summary")
+    assert summary["datasets_ok"] == 3
+    assert summary["backfill_failed"] == 1 and summary["backfilled"] == 1
+
+
+def test_a_bad_backfill_object_and_a_late_t1_are_both_named(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    day = LATE_DAY.isoformat()
+    s3 = _CorruptS3(corrupt={("minute_aggs_v1", day)},
+                    present={("minute_aggs_v1", day), ("day_aggs_v1", day),
+                             ("trades_v1", TARGET.isoformat())})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    msg = str(exc.value)
+    assert "still unpublished" in msg and "day_aggs_v1" in msg
+    assert "backfill" in msg and day in msg
+
+
+def test_a_transient_backfill_error_keeps_run_jobs_retry(
+    tmp_path: Path, clock, monkeypatch
+) -> None:
+    """An S3 blip in the sweep still reaches run_job, which retries the run.
+
+    It is raised as itself, after T-1 has landed, so cli._is_retryable sees
+    a 503 and backs off rather than paging on the first try.
+    """
+    from ingest.common import cli
+
+    class _Blip(FakeS3):
+        def head_object(self, Bucket: str, Key: str):  # noqa: N803 - boto3 kwarg
+            if self._parse(Key) == ("minute_aggs_v1", LATE_DAY.isoformat()):
+                raise ClientError(
+                    {"Error": {"Code": "SlowDown"},
+                     "ResponseMetadata": {"HTTPStatusCode": 503}}, "HeadObject")
+            return super().head_object(Bucket, Key)
+
+    _write_manifest(tmp_path, [("trades_v1", LATE_DAY.isoformat())])
+    s3 = _Blip(present={("day_aggs_v1", LATE_DAY.isoformat()),
+                        *((ds, TARGET.isoformat()) for ds in fp.DATASETS)})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(ClientError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    assert cli._is_retryable(exc.value)
+    for ds in fp.DATASETS:
+        assert TARGET.isoformat() in fp.manifest_dates(tmp_path, ds)
+
+
+def test_the_error_message_names_only_the_first_few(tmp_path: Path, clock,
+                                                    monkeypatch) -> None:
+    """The message becomes the /fail ping body, which has a size limit."""
+    days = [date(2026, 9, d) for d in (1, 2, 3, 4, 8, 9, 10)]
+    _write_manifest(tmp_path, [("trades_v1", day.isoformat()) for day in days])
+    s3 = _CorruptS3(corrupt={("day_aggs_v1", day.isoformat()) for day in days},
+                    present={("day_aggs_v1", day.isoformat()) for day in days}
+                    | {(ds, TARGET.isoformat()) for ds in fp.DATASETS})
+    monkeypatch.setattr(fp, "_s3_client", lambda _s: s3)
+    with pytest.raises(fp.FlatfilePullError) as exc:
+        fp._main(_args(backfill=True), _settings(tmp_path), _log())
+    msg = str(exc.value)
+    # Each day misses two datasets: day_aggs_v1 is corrupt (an error) and
+    # minute_aggs_v1 is a 404 (a miss, which is not in the message).
+    assert msg.startswith("7 backfill pull(s) raised: ")
+    assert msg.count("BadGzipFile") == fp.MAX_ERRORS_SHOWN
+    assert msg.endswith(f"(+{7 - fp.MAX_ERRORS_SHOWN} more)")
+
+
 def test_a_disabled_sweep_is_not_a_zero(tmp_path: Path, clock, monkeypatch) -> None:
     """Absent counters mean "disabled"; zeroed counters mean "found nothing".
 
@@ -391,7 +549,9 @@ def test_who_gets_the_sweep(monkeypatch, argv: list[str], expected: bool) -> Non
         main_fn(SimpleNamespace(date=TARGET.isoformat()), None, None)
         return 0
 
-    monkeypatch.setattr(fp, "previous_trading_day", lambda _today=None: TARGET)
+    # main() passes the configured data root as a second argument.
+    monkeypatch.setattr(fp, "previous_trading_day",
+                        lambda _today=None, _root=None: TARGET)
     monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
     monkeypatch.setattr(fp, "run_job", _fake_run_job)
     monkeypatch.setattr(fp, "_main", lambda a, st, log: seen.update(backfill=a.backfill))

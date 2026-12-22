@@ -7,7 +7,9 @@
 #
 # Each date's previous flatfile_pull output is moved to _quarantine/refilter/
 # rather than deleted, so a whole-partition read cannot double-count and the
-# old output stays recoverable.
+# old output stays recoverable. For option_minute_bars, reconcile's
+# reconcile-* file for that date is moved there too: it holds the same
+# flat-file rows, so keeping it would store every minute bar twice.
 #
 #   bash scripts/refilter.sh 2022-08-31 2026-08-31
 #
@@ -18,10 +20,35 @@ cd "$(dirname "$0")/.."
 
 [ $# -eq 2 ] || { echo "usage: $0 START END   (YYYY-MM-DD)" >&2; exit 2; }
 START="$1"; END="$2"
+
+# Operator runs must not ping the production Healthchecks checks. The jobs
+# below read ./.env through Settings.load, and a value set in the environment
+# beats the file, so an empty key here means "no pings" for every job this
+# script starts. HEALTHCHECKS_PING_URL is emptied too: a legacy URL left in
+# .env without a key makes Settings.load refuse to start.
+export HEALTHCHECKS_PING_KEY= HEALTHCHECKS_PING_URL=
 PY="venv/bin/python"
 MIN_FREE_GB="${MIN_FREE_GB:-80}"
-DATA_ROOT="$(grep -E '^DATA_ROOT=' .env 2>/dev/null | cut -d= -f2 || true)"
+dotenv_data_root() {
+    # DATA_ROOT from .env, read the way Settings.load reads it: the last
+    # DATA_ROOT= line, without a trailing CR or surrounding quotes. The value
+    # is exported to the jobs, and there the environment beats .env, so a
+    # quoted value would otherwise become a path with quotes in it.
+    local v
+    v="$(grep -E '^DATA_ROOT=' .env 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    v="${v%$'\r'}"
+    case "$v" in
+        \"*\") v="${v#\"}"; v="${v%\"}" ;;
+        \'*\') v="${v#\'}"; v="${v%\'}" ;;
+    esac
+    printf '%s' "$v"
+}
+# The environment wins over .env, as in backfill.sh and the Python jobs, so
+# a staging run checks disk space and raw files on the root it was given.
+# Export it so flatfile_pull below writes to that same root.
+DATA_ROOT="${DATA_ROOT:-$(dotenv_data_root)}"
 DATA_ROOT="${DATA_ROOT:-/data/massive}"
+export DATA_ROOT
 
 free_gb() { df -BG --output=avail "$DATA_ROOT" 2>/dev/null | tail -1 | tr -dc '0-9' || true; }
 

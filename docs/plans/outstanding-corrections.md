@@ -101,6 +101,18 @@ fake one.
 
 **Verify:** a test PR from a fork produces no `box` run.
 
+**Note 2026-12-10** — the "Closed" record above was too strong. Removing
+`pull_request` from `box.yml` stops a fork PR from starting `box.yml`, but a
+fork PR brings its own workflow files. The fork can add a new workflow, or
+change one, with a job for `[self-hosted, linux]`, and that job could reach
+the runner. What protects the runner now is two layers. First, the repo
+setting "Require approval for all outside collaborators" (Settings → Actions
+→ General), which the owner must set: no fork PR workflow starts until the
+owner approves it. Second, the runner's job-started hook,
+`deploy/runner/job-started.sh`, which fails any job whose event is not
+`push`, `schedule` or `workflow_dispatch` in this repository. See
+`deploy/runner/README.md` for how to install it.
+
 ---
 
 ## 2. Confirm Saturday's two fixes on their first unattended run

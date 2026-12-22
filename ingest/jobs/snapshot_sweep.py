@@ -77,8 +77,8 @@ def _sweep_underlying(
     """Snapshot the full chain of one underlying; returns pages/rows.
 
     Gets its own ``MassiveClient`` (the shared token bucket still bounds the
-    process-wide request rate) so page counting stays per-chain when chains
-    run concurrently.
+    request rate of every job on the box) so page counting stays per-chain
+    when chains run concurrently.
     """
     run_date = run_date_from_args(args)
     client = MassiveClient(settings)

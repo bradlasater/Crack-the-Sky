@@ -87,9 +87,15 @@
         <tr><td><code>IBKR_FLEX_QUERY_ID</code> <span class="tag ok">set 2026-09-01</span></td><td>Numeric id of the Activity Flex Query <em>“Trades Last Business Day”</em> (period: Last Business Day, format: XML, Trades section fields). Read-only reporting; no gateway, no trading permission.</td></tr>
         <tr><td><code>IBKR_ACCOUNT_ID</code></td><td>IBKR account id the Flex query reports on.</td></tr>
       </table>
-      <p>The Healthchecks <em>management</em> API key (<code>hcw_…</code>) is deliberately <strong>not</strong>
-      stored anywhere on the box or in the repo; it is needed only when re-running
-      <code>scripts/setup_healthchecks.py --api-key …</code>.</p>
+      <p>The Healthchecks <em>management</em> API key is a different key from the ping key.
+      It is needed only to run <code>scripts/setup_healthchecks.py</code>, and is normally
+      <strong>not</strong> kept on the box. Do not tell the two keys apart by their prefix
+      (Healthchecks has used more than one); the management key is the one on the
+      API Access page. For a run, set <code>HEALTHCHECKS_API_KEY</code> in <code>.env</code>
+      (or <code>export</code> it in a shell on the box) and remove it afterwards.
+      Do not pass it with <code>--api-key</code>, and do not put it on a remote SSH command
+      line: a run over Tailscale SSH once copied the whole command line, key included,
+      into the systemd journal.</p>
 
       <h2 id="box-schedule">Installed schedule</h2>
       <p><span class="tag ok">active</span> The canonical schedule is
@@ -102,8 +108,9 @@
       <p>The timers are the only schedule. A crontab installed from the repo ran the same
       jobs before them and stayed installed alongside them through the cutover, so that a
       timer problem could not stop collection; it was removed on 2026-09-10 after the bake.
-      Both paths went through <code>scripts/cronjob.sh</code> and shared
-      <code>/tmp/massive-&lt;job&gt;.lock</code>, so each scheduled minute one path ran and the
+      Both paths went through <code>scripts/cronjob.sh</code> and shared one lock file per
+      job (then <code>/tmp/massive-&lt;job&gt;.lock</code>; see
+      <a href="box-operations.html#box-timers">job locks</a> for where it lives now), so each scheduled minute one path ran and the
       other logged <code>job_skipped</code> and exited 0 — visible in
       <code>/data/massive/logs/cron.log</code> as exactly one skip per scheduled fire per job
       (423 for <code>snapshot_sweep</code> on each of 2026-09-08 and 2026-09-09), which is what
@@ -128,6 +135,7 @@
       <code>massive-snapshot-sweep-eod</code> runs <code>snapshot_sweep --eod</code>.</p>
       <ul>
         <li><code>Type=oneshot</code> services through <code>scripts/cronjob.sh</code>; logs still append to <code>/data/massive/logs/cron.log</code>, and journald keeps unit start/stop/exit status — <code>journalctl --user -u massive-coverage-audit</code>.</li>
+        <li>Job locks: <code>cronjob.sh</code> takes a non-blocking lock per job, <code>massive-&lt;job&gt;.lock</code>, in a directory only this user can use (mode 700). The directory is <code>$XDG_RUNTIME_DIR/locks</code> when that variable is set and names a directory this user owns, which is true for the systemd user units and a login shell. When the variable is not set (cron, a plain <code>su</code>, some ssh commands), the script uses <code>/run/user/&lt;uid&gt;/locks</code> if this user owns that directory, so a job run by hand still shares the timer's lock. Only when neither exists is it <code>~/.cache/crack-the-sky/locks</code>. The locks used to be in <code>/tmp</code>, where another local user could create the file first and make every run skip.</li>
         <li><code>AccuracySec=1s</code> + <code>Persistent=false</code> + <code>RandomizedDelaySec=0</code> on every timer. The 1s accuracy was load-bearing for the crontab overlap (systemd's default is 1&nbsp;min — a timer firing up to 60s late would have double-captured <code>snapshot_sweep</code>) and stays load-bearing without it: a sweep is stamped with the minute it claims to sample, so a minute of slack lets a fire slide into the next minute's slot, which <code>coverage_audit</code> reads as a gap plus a stray. No persistence because a missed sweep is worthless an hour later and catch-up would stampede the day's backlog after a reboot.</li>
         <li><code>Restart=on-failure</code> with <code>StartLimitBurst=3</code> / <code>StartLimitIntervalSec=1800</code> only on low-frequency jobs — cross-run retry, the thing cron never had. Those are the defaults; <code>flatfile_pull</code> carries 8 starts 1800s apart (through ~15:30 ET), and <code>term_structure</code>, <code>surface</code> and <code>coverage_audit</code>, which read what it lands, carry 9 so their last retry always follows its last (see the <code>$comment</code> in <code>deploy/schedule.json</code>). The 1/min and 5/min jobs get no retry: the next tick is closer than any sane delay.</li>
         <li><code>OnFailure=massive-alert@&lt;check-slug&gt;.service</code> pings the check's <code>/fail</code> for deaths the job cannot report itself (OOM kill, unit start failure, exhausted restarts). Ordinary non-zero exits already ping <code>/fail</code> from the job.</li>
@@ -149,17 +157,42 @@ ansible-playbook deploy/ansible/render_units.yml  # render to /tmp only, no inst
   Restart = always
 loginctl enable-linger brad-lasater          # survives logout/reboot</code></pre>
       <p>Verify from anywhere: <code>gh api repos/{owner}/{repo}/actions/runners</code> should show
-      <code>ingest-box</code> online. Accepted risk (documented in the workflow header): pushed code runs
-      next to the market-data credentials and <code>/data/massive</code> — fine for a private,
-      single-owner repo with 2FA; the keys are read-only and no brokerage access is reachable.</p>
+      <code>ingest-box</code> online. Accepted risk (documented in the workflow header): code that
+      reaches this runner runs next to the credentials and <code>/data/massive</code>.
+      The repo is public on purpose, so a private repo is not the protection. What protects
+      the runner:</p>
+      <ul>
+        <li><code>box.yml</code> has no <code>pull_request</code> trigger, so a fork PR does not
+        start a <code>box.yml</code> run. Own branches still build on <code>push</code>.
+        This alone is not enough: a fork PR runs the fork's own workflow files, so the fork
+        can add a job for this runner.</li>
+        <li>A job-started hook, <code>deploy/runner/job-started.sh</code>, runs before every
+        job on the runner. It allows a job only for a <code>push</code>, <code>schedule</code>
+        or <code>workflow_dispatch</code> event in this repository, and fails every other job
+        (<code>pull_request</code>, for example) before any step runs. It is installed once on
+        the box, outside the repo checkout; see
+        <code>deploy/runner/README.md</code>.</li>
+        <li>The owner must also set the GitHub repo setting Settings → Actions → General →
+        “Fork pull request workflows from outside collaborators” →
+        <strong>“Require approval for all outside collaborators”</strong>. Then no workflow
+        from a fork PR starts until the owner approves it. Only the owner can change this
+        setting, and the hook does not replace it.</li>
+        <li>The <code>live</code> job keeps a same-repo <code>if:</code> guard, so adding the
+        <code>pull_request</code> trigger back later cannot quietly reopen the hole.</li>
+        <li><code>push</code> needs write access to the repo, and the owner's GitHub account uses 2FA.</li>
+        <li>The keys are read-only. The market-data keys cannot change anything at the vendor.
+        The IBKR Flex token can read account statements, but it cannot place orders or move money.</li>
+      </ul>
 
       <h2 id="box-healthchecks">Healthchecks.io</h2>
-      <p><span class="tag ok">active</span> Twenty-two user-timer units, twenty unique jobs.
+      <p><span class="tag ok">active</span> Twenty-three user-timer units, twenty-one unique jobs
+      (one unit per entry in <code>deploy/schedule.json</code>).
       The expired-contracts and EOD-snapshot passes share their parent job's lock and
-      Healthchecks check. That leaves twenty scheduled checks named <code>massive-&lt;job&gt;</code>, plus two extra
-      checks pinged by a running job rather than by cron —
+      Healthchecks check. That leaves twenty-one scheduled checks named <code>massive-&lt;job&gt;</code>, plus two extra
+      checks pinged by a running job rather than by a timer —
       <code>massive-ws-minute-bars-alive</code> and
-      <code>massive-snapshot-sweep-all-chains</code> — twenty-two checks in all. Jobs ping via the ping
+      <code>massive-snapshot-sweep-all-chains</code> (the <code>extra_checks</code> in
+      <code>deploy/schedule.json</code>) — twenty-three checks in all. Jobs ping via the ping
       key in <code>.env</code>; schedules and grace
       periods come from <code>deploy/schedule.json</code> via
       <code>scripts/setup_healthchecks.py</code> (without that step, auto-created checks get a
@@ -167,6 +200,13 @@ loginctl enable-linger brad-lasater          # survives logout/reboot</code></pr
       every day for monthly <code>prune</code>). A
       notification channel (email/Slack) must exist in the Healthchecks UI or alerts go
       nowhere.</p>
+      <p>Operator scripts never ping these checks. <code>scripts/backfill.sh</code>,
+      <code>scripts/refilter.sh</code> and <code>scripts/repair.sh</code> start jobs by hand
+      with <code>HEALTHCHECKS_PING_KEY</code> and <code>HEALTHCHECKS_PING_URL</code> set to
+      empty. A value set in the environment beats <code>.env</code>, and an empty key means
+      no pings, so a hand run cannot turn a check green or red. Read the script's own
+      output instead. <code>backfill.sh</code> carries on past a date that fails, then
+      lists the failed dates and exits 1; re-run the same command to retry them.</p>
 
       <h2 id="box-ibkr-flex">IBKR Flex Web Service</h2>
       <p><span class="tag ok">active</span> Verified live 2026-09-01: token + query id authenticate, the

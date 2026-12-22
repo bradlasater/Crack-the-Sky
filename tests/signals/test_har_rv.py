@@ -303,7 +303,7 @@ def test_build_for_date_ignores_partitions_landed_later(tmp_path) -> None:
     after = build_for_date(settings, sessions[159])
     # pytest 9's approx() refuses a list of dicts, so compare row by row.
     assert len(before) == len(after)
-    for b, a in zip(before, after):
+    for b, a in zip(before, after, strict=True):
         assert b == pytest.approx(a)
 
 

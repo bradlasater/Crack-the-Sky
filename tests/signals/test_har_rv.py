@@ -301,7 +301,10 @@ def test_build_for_date_ignores_partitions_landed_later(tmp_path) -> None:
     before = build_for_date(settings, sessions[159])
     _seed_spy_spot(tmp_path, sessions[160:], _synthetic_spots(170)[160:])
     after = build_for_date(settings, sessions[159])
-    assert before == pytest.approx(after)
+    # pytest 9's approx() refuses a list of dicts, so compare row by row.
+    assert len(before) == len(after)
+    for b, a in zip(before, after):
+        assert b == pytest.approx(a)
 
 
 def test_build_for_date_without_history_is_empty(tmp_path) -> None:

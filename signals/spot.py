@@ -1,31 +1,22 @@
 """SPY spot time series: actual close where it exists, parity proxy otherwise.
 
-``underlying_day_bars`` only reaches as far as the equity-aggs entitlement
-(~2 years, and the backfill is still filling it). ``atm_term_structure``
-reaches 2022-08-31. Realised-vol work needs a single SPY level on every
-session, so this reduction prefers the bar close and fills the hole from the
-shortest-DTE SPY parity forward.
+Realised-vol work needs a single SPY level on every session. This reduction
+prefers the ``underlying_day_bars`` close (~2 years) and fills the hole from the
+shortest-DTE SPY parity forward in ``atm_term_structure`` (from 2022-08-31).
 
 The proxy is the cash identity, not a yield guess::
 
     S = F e^{-r T} + PV(dividends in (session, expiry])
 
 ``q`` is then :func:`pricing.bsm.resolve_q` of that ``(S, F)`` pair, so
-``F = S e^{(r-q)T}`` holds by construction. Shortest DTE is the point: a
-1-4 day option almost never contains an ex-date, so ``q`` is 0 and the
-proxy is ``F e^{-rT}``.
+``F = S e^{(r-q)T}`` holds by construction.
 
 On overlap sessions ``resid = proxy − actual`` and ``src="bars"`` (the
 stored spot is the actual close). Elsewhere ``resid`` is null.
 
-Measured 2022-08-31..2026-09-04 (1007 sessions, 169 overlap — the SPY
-day-bar backfill is still filling the ~2-year entitlement window):
-median |resid| $0.35, p90 $1.01, max $5.91, lag-1 autocorr −0.09.
-That is 11% of the median |daily SPY move|, below
-``ROLL_DEBIAS_FRAC`` (0.25), so Stage 1.1 should **not** Roll-debias.
-Re-run ``scripts/build_spy_spot.py --force`` after the day-bar backfill
-catches up (without ``--force`` already-written parity rows are skipped);
-the report is ``_meta/spy_spot_calibration.json``.
+The calibration report ``_meta/spy_spot_calibration.json`` says whether the
+proxy's noise needs a Roll debias (:data:`ROLL_DEBIAS_FRAC`). The last result,
+"no", is out of date: see docs/decisions/spy-spot-series.md.
 
 Run: ``python -m signals.spot [--date YYYY-MM-DD]`` (default: previous
 trading day). Archive + calibration: ``scripts/build_spy_spot.py``.
@@ -62,8 +53,7 @@ SRC_BARS = "bars"
 SRC_PARITY = "parity"
 CALIBRATION_NAME = "spy_spot_calibration.json"
 # Residual as a fraction of the median |daily SPY move|. Above this, a
-# realised-vol estimator that treats the parity-only tail as observed spot
-# must Roll-debias rather than ignore the noise (Stage 1.1).
+# realised-vol estimator must Roll-debias the parity-only part of the series.
 ROLL_DEBIAS_FRAC = 0.25
 
 
@@ -139,9 +129,8 @@ def proxy_spot(
     F = float(term["forward"])
     r = float(term["rate"])
     expiry = date.fromisoformat(str(term["expiration_date"])[:10])
-    # Money time, not the row's vol-time ``t_years``. After the hybrid default
-    # flip those two diverge, and using sessions/252 here would silently
-    # shorten the discount -- the mistake finding 3 exists to prevent.
+    # Money time, never the row's vol-time ``t_years``: sessions/252 here would
+    # silently shorten the discount.
     T = discount_year_fraction(session, expiry)
     income = pv_dividends(dividends, session, expiry, r)
     if T <= 0:
@@ -201,12 +190,7 @@ def assemble(
 
 
 def _median(values: list[float]) -> float | None:
-    """Statistical median: average the two middle values when ``n`` is even.
-
-    Matches :func:`ingest.jobs._median` / :func:`pricing.drift_check._median`.
-    Taking ``ordered[n // 2]`` alone is the upper middle and would pin the
-    four-residual overlap test at 0.2 instead of 0.15.
-    """
+    """Statistical median: average the two middle values when ``n`` is even."""
     if not values:
         return None
     ordered = sorted(values)
@@ -245,15 +229,12 @@ def _next_session(
     """True when ``cur`` is dated the session right after ``prev``.
 
     With a calendar this is the test :func:`signals.har_rv.realized_variances`
-    uses. Without one (a fresh box or a test root), the next weekday stands
-    in: a holiday then looks like a gap, which only drops a real daily move.
-    It never counts a two-session move as one, which is the error that
-    matters here.
+    uses. Without one, the next weekday stands in: a holiday then looks like a
+    gap, which only drops a real daily move. It never counts a two-session move
+    as one.
 
-    A row with no usable date proves nothing about adjacency, so its moves
-    are dropped instead of ending the whole report. A date the calendar does
-    not cover still raises, as it does in har_rv: that means a calendar job
-    has stopped, which is worth being loud about.
+    A row with no usable date proves nothing, so its moves are dropped. A date
+    the calendar does not cover still raises: a calendar job has stopped.
     """
     try:
         a = date.fromisoformat(str(prev.get("date"))[:10])
@@ -280,12 +261,9 @@ def calibrate(
     overlap = [r for r in ordered if r.get("resid") is not None]
     abs_err = [abs(float(r["resid"])) for r in overlap]
     signed = [float(r["resid"]) for r in overlap]
-    # Only two bar rows on adjacent sessions make a daily move. Two bars with
-    # a parity fill or a missing session between them are a multi-day move,
-    # and counting it as daily inflates median_abs_daily_move, which makes
-    # the Roll-debias decision lean toward "no". Moves across a gap are
-    # dropped, not scaled by sqrt(gap): that would assume a random walk the
-    # calibration is meant to measure, not take for granted.
+    # Only two bar rows on adjacent sessions make a daily move. A multi-day move
+    # would inflate median_abs_daily_move and push the decision toward "no
+    # debias". Moves across a gap are dropped, never scaled by sqrt(gap).
     moves: list[float] = []
     for i in range(1, len(ordered)):
         prev, cur = ordered[i - 1], ordered[i]
@@ -361,10 +339,8 @@ def load_dividends(
     """One full-history SPY dividend snapshot.
 
     Each ``dividends_sync`` partition is the whole stream, not that day's
-    events. ``on_or_before`` is the scheduled job's as-of. If no partition
-    exists at or before that date — every archive session before the first
-    sync — fall back to the latest snapshot so ``pv_dividends`` still sees
-    historical ex-dates.
+    events. ``on_or_before`` is the scheduled job's as-of; a session before the
+    first sync falls back to the latest snapshot.
     """
     if on_or_before is not None:
         rows = latest_clean_records(settings, "dividends", on_or_before)

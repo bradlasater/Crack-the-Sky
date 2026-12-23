@@ -27,18 +27,11 @@ ASOF_DATASETS: frozenset[str] = frozenset(
     {"option_snapshots", "contracts", "contracts_expired", "forwards"}
 )
 
-# Datasets a partition can hold from more than one source, where the sources
-# overlap. ``option_trades`` is the case: ``flatfile_pull`` lands the
-# authoritative T+1 record for the day, and ``trades_watchlist`` lands a
-# same-day REST approximation of the same trades. Reading the partition whole
-# returns both, which double-counts every trade the two agree on -- measured
-# at ~74% of same-day REST rows on 2026-09-02, with the remainder differing
-# only in timestamp precision (flat files are millisecond-aligned, REST is
-# not), so the true overlap is higher still.
-#
-# There is no defensible default here: "flatfile" is authoritative but does
-# not exist until T+1, and "rest" is the only same-day record but is partial.
-# So the choice is the caller's, and not making it is an error.
+# Datasets a partition can hold from more than one overlapping source:
+# ``flatfile_pull`` lands the authoritative T+1 trades and ``trades_watchlist``
+# a same-day REST approximation. A whole read double-counts, and no default is
+# right, so not choosing a ``src`` is an error.
+# See docs/decisions/trades-two-sources.md.
 MULTI_SOURCE_DATASETS: frozenset[str] = frozenset({"option_trades"})
 
 # Values of the ``src`` column, which is what the choice actually selects.
@@ -60,10 +53,9 @@ class AsOfError(CatalogError):
 def check_src(dataset: str, src: str | None) -> None:
     """Validate a ``src`` argument against the dataset. Raises, or returns None.
 
-    Its own function because the rule must not depend on whether data has
-    landed: callers that short-circuit on a missing partition have to apply it
-    *before* short-circuiting, or ``option_trades`` would quietly accept a
-    missing ``src`` on any date not yet pulled.
+    Callers that short-circuit on a missing partition must call this *before*
+    short-circuiting, or ``option_trades`` would accept a missing ``src`` on any
+    date not yet pulled.
     """
     if dataset in MULTI_SOURCE_DATASETS:
         if src is None:

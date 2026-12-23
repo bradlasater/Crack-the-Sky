@@ -1,10 +1,7 @@
 """HAR-RV baseline realised-variance forecast on the ``spy_spot`` series.
 
-docs/plans/build-plan.md, week-1 item 4. The input is :mod:`signals.spot`'s continuous SPY
-series (bar close where it exists, shortest-DTE parity proxy otherwise),
-taken as observed spot with **no Roll debias** -- the Stage 1.1 calibration
-measured the parity-proxy noise at 11% of the median daily move, under the
-0.25 debias threshold (``_meta/spy_spot_calibration.json``).
+The input is :mod:`signals.spot`'s continuous SPY series, taken as observed
+spot with **no Roll debias** (docs/decisions/spy-spot-series.md).
 
 **Model.** Corsi's HAR cascade in logs. A daily series supports one RV
 proxy, the squared close-to-close log return::
@@ -15,15 +12,8 @@ proxy, the squared close-to-close log return::
                             + b_w log mean(rv_{t-4..t})
                             + b_m log mean(rv_{t-21..t}) + e
 
-Both sides are logs of average RV over a window, so the equation is
-dimensionally consistent and forecasts exponentiate back to variance.
-Fitting in logs rather than levels keeps the heavy right tail of RV from
-dominating the loss and makes the residual band multiplicative -- a
-distribution, not a point estimate, which is what the diagram asks for.
-
-**Horizons.** Sessions, matched to the 5-45 DTE book: 3, 5, 10, 21 and 32
-sessions are ~4, 7, 14, 30 and 45 calendar days. One row per (date,
-horizon).
+**Horizons.** Sessions: 3, 5, 10, 21 and 32 sessions are ~4, 7, 14, 30 and 45
+calendar days. One row per (date, horizon).
 
 **Uncertainty.** Per (origin, horizon) the band is the in-sample residual
 sd of that origin's own fit, ``sigma = sqrt(RSS / (n - 4))``, read as a
@@ -31,44 +21,27 @@ lognormal distribution of the average daily RV over the horizon:
 ``log_rv_mean`` / ``log_rv_sd`` carry the whole distribution; ``rv_daily``
 is its mean (with the sigma^2/2 Jensen correction, so it is an E[rv], not
 exp(E[log rv])); ``vol_ann`` annualises it and ``vol_ann_p10`` /
-``vol_ann_p90`` are the 80% band. In-sample residual sd slightly
-understates out-of-sample error -- acceptable for a baseline the
-walk-forward backtester will grade anyway.
+``vol_ann_p90`` are the 80% band.
 
-**Reproducibility.** Every row stamps ``blas_threads``, the BLAS thread pin
-the fit ran under (null when unpinned), the same contract ``vol_surface``
-keeps -- see :func:`pricing.surface.blas_thread_pin`. Both writers pin:
-``scripts/cronjob.sh`` for the scheduled job and
-``scripts/build_rv_forecast.py`` for the archive rebuild, so a daily row and
-a rebuilt row are fit under the same count, and a row that was not says so.
+**Reproducibility.** Every row stamps ``blas_threads``, the BLAS thread pin the
+fit ran under (null when unpinned); see :func:`pricing.surface.blas_thread_pin`.
 
 **Point-in-time discipline.** The fit for origin ``t`` is an expanding
 walk-forward: training rows are origins ``j`` whose *entire* target window
-lies at or before ``t`` (``j + h <= t``), so no forecast touches data after
-its origin. ``forecast_rows`` is written so truncating the series at ``t``
-cannot change the row for ``t`` -- there is a test pinning exactly that.
-The origin-``d`` row is computable after ``d``'s close, i.e. it is the
-forecast available on the morning of the next session, the same T-1
-convention as ``spy_spot`` and ``atm_term_structure``.
+lies at or before ``t`` (``j + h <= t``). Truncating the series at ``t`` cannot
+change the row for ``t``; a test pins that.
 
-**Gaps.** ``rv_t`` is only defined between sessions adjacent on the session
-calendar -- :class:`pricing.calendar.SessionCalendar`, the union of attested
-history (``_meta/trading_days.json``) and the forward holiday window. The
-union matters: ``history_audit`` refreshes the attested file only on
-Saturdays, so on most daily runs the origin sits in the unaudited tail,
-which the holiday window (refreshed Sundays) covers. A missing session makes
-the surrounding rv null, and any feature or target window containing a null
-is unusable -- a hole shortens the training set rather than fabricating a
-multi-day "daily" return. When no calendar infrastructure exists at all
-(fresh box, tests) consecutive rows are assumed adjacent; a weekday no
-source attests to raises ``CalendarRangeError`` rather than guessing, the
-calendar module's own convention for "one of the two jobs is behind".
+**Gaps.** ``rv_t`` is only defined between sessions adjacent on the
+:class:`pricing.calendar.SessionCalendar`. A missing session makes the
+surrounding rv null, and any feature or target window containing a null is
+unusable. With no calendar files at all, consecutive rows are assumed adjacent;
+a weekday no source attests to raises ``CalendarRangeError``.
+
+The reasons are in docs/decisions/har-rv-model.md.
 
 Run: ``python -m signals.har_rv [--date YYYY-MM-DD]`` (default: previous
-trading day). Scheduled Tue-Sat 12:10 ET, behind ``spy_spot`` at 12:05
-(``deploy/schedule.json``); by hand, go through ``scripts/cronjob.sh`` so
-the row is pinned like the scheduled one. Archive:
-``scripts/build_rv_forecast.py``.
+trading day). By hand, go through ``scripts/cronjob.sh`` so the row is pinned
+like the scheduled one. Archive: ``scripts/build_rv_forecast.py``.
 """
 
 from __future__ import annotations
@@ -282,12 +255,9 @@ def read_series(
 ) -> tuple[list[dict[str, Any]], SessionCalendar | None]:
     """Every landed ``spy_spot`` row at or before a date, plus the calendar.
 
-    The calendar is the session union (attested history + holiday forward
-    window), because the attested file alone lags the newest ``spy_spot``
-    rows between Saturday audits. ``CalendarSourceError`` -- no holiday
-    infrastructure at all, e.g. a fresh box or a test root -- falls back to
-    ``None``, the assume-adjacent behavior. A *partial* calendar stays loud:
-    an adjacency question about a weekday no source covers raises
+    ``CalendarSourceError`` (no calendar files at all, e.g. a fresh box or a
+    test root) falls back to ``None``, the assume-adjacent behavior. A
+    *partial* calendar stays loud: a weekday no source covers raises
     ``CalendarRangeError`` out of :func:`realized_variances`.
     """
     try:

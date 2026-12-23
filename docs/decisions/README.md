@@ -54,8 +54,14 @@ options we rejected.
 - [Build the term structure from day bars, with the forward from parity](day-bar-reductions.md)
 - [The daily canary tests our own maths, not the vendor's numbers](canary-design.md)
 
+### Signals
+
+- [One SPY price for every session: the close, or the parity price](spy-spot-series.md) (open)
+- [HAR-RV in logs as the first realized vol forecast](har-rv-model.md)
+
 ### Operations
 
+- [Always fit with 8 BLAS threads, and store the number](blas-thread-pin.md)
 - [One Healthchecks check for each job, and an end for every start](healthchecks-per-job.md)
 
 ## How to add one

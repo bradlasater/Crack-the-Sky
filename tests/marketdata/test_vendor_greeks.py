@@ -70,6 +70,7 @@ _QUOTE_GLUE = (
     "price_quote",
     "greeks_quote",
     "implied_vol_quote",
+    "_quote_inputs",
     "_spot_t_cp",
 )
 

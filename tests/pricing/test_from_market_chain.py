@@ -346,16 +346,13 @@ def test_moneyness_band_includes_the_ieee754_boundary() -> None:
     assert is_atm({"F": 100.0, "strike": 95.0}, 0.05) is True
 
 
-def test_vendor_unit_constants_match_drift_check() -> None:
+def test_vendor_unit_constants() -> None:
     """theta × 365 (per day → per year), vega × 100 (per 1% → per 1.00)."""
     from pricing.conventions import CALENDAR_DAYS_PER_YEAR
-    from pricing.drift_check import VENDOR_THETA_TO_YEAR, VENDOR_VEGA_TO_PER_1
-    from pricing.from_market import _VENDOR_THETA_TO_YEAR, _VENDOR_VEGA_TO_PER_1
+    from pricing.from_market import VENDOR_THETA_TO_YEAR, VENDOR_VEGA_TO_PER_1
 
-    assert _VENDOR_THETA_TO_YEAR == VENDOR_THETA_TO_YEAR
-    assert _VENDOR_VEGA_TO_PER_1 == VENDOR_VEGA_TO_PER_1
-    assert _VENDOR_THETA_TO_YEAR == float(CALENDAR_DAYS_PER_YEAR) == 365.0
-    assert _VENDOR_VEGA_TO_PER_1 == 100.0
+    assert VENDOR_THETA_TO_YEAR == float(CALENDAR_DAYS_PER_YEAR) == 365.0
+    assert VENDOR_VEGA_TO_PER_1 == 100.0
 
 
 def test_vendor_diffs_null_when_vendor_cols_null(tmp_path: Path) -> None:

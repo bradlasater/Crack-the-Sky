@@ -60,7 +60,7 @@ import argparse
 import math
 import os
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -115,9 +115,9 @@ DEFAULT_MAX_TRADE_AGE_MIN = 60.0
 DEFAULT_MAX_TRADE_AGE_NS = int(DEFAULT_MAX_TRADE_AGE_MIN * 60 * 1e9)
 
 # Vendor snapshot units differ from ours: theta is per calendar day, vega per
-# 1% vol. Same conversions as pricing.drift_check (kept here to avoid a cycle).
-_VENDOR_THETA_TO_YEAR = float(CALENDAR_DAYS_PER_YEAR)
-_VENDOR_VEGA_TO_PER_1 = 100.0
+# 1% vol. pricing.drift_check imports these.
+VENDOR_THETA_TO_YEAR = float(CALENDAR_DAYS_PER_YEAR)
+VENDOR_VEGA_TO_PER_1 = 100.0
 
 Uninvertible = Literal["raise", "skip"]
 
@@ -255,6 +255,19 @@ def resolve_r(
         ) from exc
 
 
+def _quote_inputs(
+    quote: Quote,
+    r: float | None,
+    forward: Forward | None,
+    data_root: str | os.PathLike[str] | None,
+) -> tuple[float, float, float, CallPut, float | None]:
+    """``(S, T, r, call_put, F)`` for one quote, the rate resolved if not given."""
+    T = year_fraction(quote.contract, require_asof(quote))
+    rate = resolve_r(quote, r, T, data_root=data_root)
+    S, T, cp, F = _spot_t_cp(quote, forward, rate)
+    return S, T, rate, cp, F
+
+
 def price_quote(
     quote: Quote,
     *,
@@ -266,9 +279,7 @@ def price_quote(
     data_root: str | os.PathLike[str] | None = None,
 ) -> float:
     """Price using quote.underlying_price and contract fields — not vendor IV."""
-    T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T, data_root=data_root)
-    S, T, cp, F = _spot_t_cp(quote, forward, rate)
+    S, T, rate, cp, F = _quote_inputs(quote, r, forward, data_root)
     eng = engine or engine_for(quote.contract)
     return float(eng.price(S, quote.contract.strike, T, rate, sigma, cp, q=q, F=F))
 
@@ -285,9 +296,7 @@ def greeks_quote(
     data_root: str | os.PathLike[str] | None = None,
 ) -> GreeksCatalog:
     """Greeks from market spot and our σ. Vendor greeks on the quote are ignored."""
-    T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T, data_root=data_root)
-    S, T, cp, F = _spot_t_cp(quote, forward, rate)
+    S, T, rate, cp, F = _quote_inputs(quote, r, forward, data_root)
     eng = engine or engine_for(quote.contract)
     return eng.greeks(
         S, quote.contract.strike, T, rate, sigma, cp, q=q, F=F, conventions=conventions
@@ -323,9 +332,7 @@ def implied_vol_quote(
     px = quote.market_price
     if px is None:
         raise ValueError("quote has no last or day_close to invert")
-    T = year_fraction(quote.contract, require_asof(quote))
-    rate = resolve_r(quote, r, T, data_root=data_root)
-    S, T, cp, F = _spot_t_cp(quote, forward, rate)
+    S, T, rate, cp, F = _quote_inputs(quote, r, forward, data_root)
     if isinstance(engine, AmericanCRR):
         # n_steps must match the tree that reprices this row: sigma is the
         # value that reproduces the price on *that* tree, and a finer one
@@ -524,17 +531,12 @@ def _chain_engine(
 
 def _vendor_diagnostics(quote: Quote) -> dict[str, float | None]:
     """Copy vendor IV/greeks for diffs. Not consumed by invert or Engine."""
-    vendor_iv = _opt_finite(quote.vendor_implied_volatility)
-    vendor_delta = _opt_finite(quote.vendor_delta)
-    vendor_gamma = _opt_finite(quote.vendor_gamma)
-    vendor_theta = _opt_finite(quote.vendor_theta)
-    vendor_vega = _opt_finite(quote.vendor_vega)
     return {
-        "vendor_iv": vendor_iv,
-        "vendor_delta": vendor_delta,
-        "vendor_gamma": vendor_gamma,
-        "vendor_theta": vendor_theta,
-        "vendor_vega": vendor_vega,
+        "vendor_iv": _opt_finite(quote.vendor_implied_volatility),
+        "vendor_delta": _opt_finite(quote.vendor_delta),
+        "vendor_gamma": _opt_finite(quote.vendor_gamma),
+        "vendor_theta": _opt_finite(quote.vendor_theta),
+        "vendor_vega": _opt_finite(quote.vendor_vega),
     }
 
 
@@ -624,13 +626,9 @@ def greeks_asof(
     fwd_index = index_forwards(forwards_table)
     quotes = quotes_from_snapshot_rows(snapshots)
     rows: list[dict[str, Any]] = []
-    n_expired = 0
-    n_no_price = 0
-    n_no_asof = 0
-    n_skipped = 0
-    n_below_intrinsic = 0
-    n_stale = 0
-    n_otm = 0
+    # Counted here and copied to ``counts`` at the end, so a run that raises
+    # leaves the caller's object as it was.
+    tally = ChainCounts(n_quotes=len(quotes))
     n_crr = 0
 
     for quote in quotes:
@@ -643,7 +641,7 @@ def greeks_asof(
         if priced_asof is None:
             # Untraded VIX contracts carry no timestamp at all. Count a skip:
             # one unquoted wing must not abort the chain.
-            n_no_asof += 1
+            tally.n_no_asof += 1
             continue
         qte = replace(quote, asof_ns=int(priced_asof))
 
@@ -652,16 +650,16 @@ def greeks_asof(
             and qte.contract.expiry == dt
             and int(priced_asof) >= session_close_ns
         ):
-            n_expired += 1
+            tally.n_expired += 1
             continue
         try:
             year_fraction(qte.contract, int(priced_asof))
         except ValueError:
-            n_expired += 1
+            tally.n_expired += 1
             continue
 
         if qte.market_price is None:
-            n_no_price += 1
+            tally.n_no_price += 1
             continue
 
         # A stale last trade against today's spot fabricates an IV. Skip,
@@ -674,7 +672,7 @@ def greeks_asof(
             and qte.last_trade_asof_ns is not None
             and int(priced_asof) - qte.last_trade_asof_ns > max_trade_age_ns
         ):
-            n_stale += 1
+            tally.n_stale += 1
             continue
 
         try:
@@ -682,13 +680,13 @@ def greeks_asof(
         except ChainError:
             if uninvertible == "raise":
                 raise
-            n_skipped += 1
+            tally.n_uninvertible += 1
             continue
 
         if moneyness is not None and _beyond_moneyness(
             float(qte.contract.strike), float(fwd.forward), moneyness
         ):
-            n_otm += 1
+            tally.n_otm += 1
             continue
 
         try:
@@ -741,8 +739,8 @@ def greeks_asof(
             if uninvertible == "raise":
                 raise
             if isinstance(exc, BelowIntrinsicError):
-                n_below_intrinsic += 1
-            n_skipped += 1
+                tally.n_below_intrinsic += 1
+            tally.n_uninvertible += 1
             continue
 
         vendor = _vendor_diagnostics(qte)
@@ -751,12 +749,12 @@ def greeks_asof(
         vendor_theta_year = (
             None
             if vendor["vendor_theta"] is None
-            else vendor["vendor_theta"] * _VENDOR_THETA_TO_YEAR
+            else vendor["vendor_theta"] * VENDOR_THETA_TO_YEAR
         )
         vendor_vega_per_1 = (
             None
             if vendor["vendor_vega"] is None
-            else vendor["vendor_vega"] * _VENDOR_VEGA_TO_PER_1
+            else vendor["vendor_vega"] * VENDOR_VEGA_TO_PER_1
         )
         rows.append(
             {
@@ -786,11 +784,7 @@ def greeks_asof(
                 "own_gamma": own_gamma,
                 "own_theta": own_theta,
                 "own_vega": own_vega,
-                "vendor_iv": vendor["vendor_iv"],
-                "vendor_delta": vendor["vendor_delta"],
-                "vendor_gamma": vendor["vendor_gamma"],
-                "vendor_theta": vendor["vendor_theta"],
-                "vendor_vega": vendor["vendor_vega"],
+                **vendor,
                 "diff_iv": _signed_diff(float(own_iv), vendor["vendor_iv"]),
                 "diff_delta": _signed_diff(own_delta, vendor["vendor_delta"]),
                 "diff_gamma": _signed_diff(own_gamma, vendor["vendor_gamma"]),
@@ -801,22 +795,17 @@ def greeks_asof(
         if eng.name == "american_crr":
             n_crr += 1
 
+    tally.n_priced = len(rows)
     if counts is not None:
-        counts.n_quotes = len(quotes)
-        counts.n_priced = len(rows)
-        counts.n_expired = n_expired
-        counts.n_no_price = n_no_price
-        counts.n_no_asof = n_no_asof
-        counts.n_uninvertible = n_skipped
-        counts.n_below_intrinsic = n_below_intrinsic
-        counts.n_stale = n_stale
-        counts.n_otm = n_otm
+        for f in fields(tally):
+            setattr(counts, f.name, getattr(tally, f.name))
 
     if not rows:
         raise ChainError(
             "no contracts priced "
-            f"(expired={n_expired} no_price={n_no_price} "
-            f"uninvertible={n_skipped} stale={n_stale} otm={n_otm})"
+            f"(expired={tally.n_expired} no_price={tally.n_no_price} "
+            f"uninvertible={tally.n_uninvertible} stale={tally.n_stale} "
+            f"otm={tally.n_otm})"
         )
     return pa.Table.from_pylist(rows, schema=CHAIN_SCHEMA)
 

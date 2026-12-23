@@ -92,14 +92,16 @@ from marketdata.opra import ALLOWED_ROOTS
 from marketdata.validate import narrow_roots
 from pricing.bsm import greeks as bsm_greeks
 from pricing.bsm import price as bsm_price
-from pricing.conventions import CALENDAR_DAYS_PER_YEAR
 from pricing.from_market import (
     CHAIN_CRR_STEPS,
     DEFAULT_MAX_TRADE_AGE_MIN,
+    VENDOR_THETA_TO_YEAR,
+    VENDOR_VEGA_TO_PER_1,
     ChainCounts,
     ChainError,
     greeks_asof,
 )
+from pricing.from_market import _opt_finite as _opt
 from pricing.iv import implied_vol
 from pricing.surface import (
     DATASET as SURFACE_DATASET,
@@ -123,10 +125,6 @@ DEFAULT_SPY_ATM_PCT = 0.05
 DEFAULT_MAX_ROWS = 400
 DEFAULT_FAIL_FRAC = 0.25
 DEFAULT_MIN_COMPARE = 20
-
-# Vendor snapshot → our catalog units. Documented in the module docstring.
-VENDOR_THETA_TO_YEAR = float(CALENDAR_DAYS_PER_YEAR)
-VENDOR_VEGA_TO_PER_1 = 100.0
 
 CORE_GREEKS: tuple[str, ...] = ("iv", "delta", "vega", "gamma", "theta")
 PASS, FAIL = "PASS", "FAIL"
@@ -237,16 +235,6 @@ def _median(values: list[float]) -> float:
     if n % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2.0
-
-
-def _opt(value: Any) -> float | None:
-    if value is None:
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 def align_vendor(row: Mapping[str, Any]) -> dict[str, float | None]:

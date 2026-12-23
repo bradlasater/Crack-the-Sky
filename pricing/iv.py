@@ -91,18 +91,10 @@ def brenner_subrahmanyam_seed(market_price: float, S: float, T: float, q: float 
     return float(np.sqrt(2.0 * np.pi / T_) * (market_price_ / max(disc_s, 1e-12)))
 
 
-def implied_vol(
-    market_price: ArrayLike,
-    S: ArrayLike,
-    K: ArrayLike,
-    T: ArrayLike,
-    r: ArrayLike,
-    call_put: CallPut | ArrayLike = "call",
-    *,
-    q: ArrayLike | None = None,
-    F: ArrayLike | None = None,
-) -> float:
-    """Invert European BSM. Raises ``ValueError`` instead of returning NaN."""
+def _scalar_inputs(
+    market_price: ArrayLike, S: ArrayLike, K: ArrayLike, T: ArrayLike, r: ArrayLike
+) -> tuple[float, float, float, float, float]:
+    """The solver inputs as floats. Raises on a value no solver can use."""
     target = float(np.asarray(market_price, dtype=float))
     S_ = float(np.asarray(S, dtype=float))
     K_ = float(np.asarray(K, dtype=float))
@@ -115,17 +107,44 @@ def implied_vol(
         raise ValueError(f"invalid S, K, T: S={S_}, K={K_}, T={T_}")
     if target < 0:
         raise ValueError(f"market_price is negative: {target}")
+    return target, S_, K_, T_, r_
+
+
+def _require_within_bounds(
+    target: float, lower: float, upper: float, S: float, K: float, T: float
+) -> float:
+    """Raise when the price is outside its bounds; return the slack allowed.
+
+    The slack is tiny and only for floating point: a price outside the bounds
+    is not invertible.
+    """
+    slack = 1e-10 * max(S, 1.0)
+    if target < lower - slack:
+        raise BelowIntrinsicError(
+            f"price {target} below intrinsic bound {lower} (S={S} K={K} T={T})"
+        )
+    if target > upper + slack:
+        raise ValueError(f"price {target} above max bound {upper} (S={S} K={K} T={T})")
+    return slack
+
+
+def implied_vol(
+    market_price: ArrayLike,
+    S: ArrayLike,
+    K: ArrayLike,
+    T: ArrayLike,
+    r: ArrayLike,
+    call_put: CallPut | ArrayLike = "call",
+    *,
+    q: ArrayLike | None = None,
+    F: ArrayLike | None = None,
+) -> float:
+    """Invert European BSM. Raises ``ValueError`` instead of returning NaN."""
+    target, S_, K_, T_, r_ = _scalar_inputs(market_price, S, K, T, r)
 
     qv = float(resolve_q(S_, T_, r_, q=q, F=F))
     lower, upper = discounted_bounds(S_, K_, T_, r_, call_put, q=qv)
-    # Tiny slack for floating point; a price outside bounds is not invertible.
-    slack = 1e-10 * max(S_, 1.0)
-    if target < lower - slack:
-        raise BelowIntrinsicError(
-            f"price {target} below intrinsic bound {lower} (S={S_} K={K_} T={T_})"
-        )
-    if target > upper + slack:
-        raise ValueError(f"price {target} above max bound {upper} (S={S_} K={K_} T={T_})")
+    slack = _require_within_bounds(target, lower, upper, S_, K_, T_)
     if target <= lower + slack:
         return 0.0
 
@@ -258,30 +277,13 @@ def implied_vol_american(
     :func:`pricing.term_structure._invert` does, never as zero vol.
     See docs/decisions/iv-follows-engine.md.
     """
-    target = float(np.asarray(market_price, dtype=float))
-    S_ = float(np.asarray(S, dtype=float))
-    K_ = float(np.asarray(K, dtype=float))
-    T_ = float(np.asarray(T, dtype=float))
-    r_ = float(np.asarray(r, dtype=float))
-
-    if not all(np.isfinite(x) for x in (target, S_, K_, T_, r_)):
-        raise ValueError(f"non-finite input: price={market_price!r} S={S_} K={K_} T={T_} r={r_}")
-    if S_ <= 0 or K_ <= 0 or T_ <= 0:
-        raise ValueError(f"invalid S, K, T: S={S_}, K={K_}, T={T_}")
-    if target < 0:
-        raise ValueError(f"market_price is negative: {target}")
+    target, S_, K_, T_, r_ = _scalar_inputs(market_price, S, K, T, r)
     if int(n_steps) < 2:
         raise ValueError(f"n_steps must be >= 2, got {n_steps}")
 
     qv = float(resolve_q(S_, T_, r_, q=q, F=F))
     lower, upper = american_bounds(S_, K_, T_, r_, call_put, q=qv)
-    slack = 1e-10 * max(S_, 1.0)
-    if target < lower - slack:
-        raise BelowIntrinsicError(
-            f"price {target} below intrinsic bound {lower} (S={S_} K={K_} T={T_})"
-        )
-    if target > upper + slack:
-        raise ValueError(f"price {target} above max bound {upper} (S={S_} K={K_} T={T_})")
+    _require_within_bounds(target, lower, upper, S_, K_, T_)
 
     cp: CallPut = "call" if bool(np.asarray(_normalize_cp(call_put))) else "put"
 

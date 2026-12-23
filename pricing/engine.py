@@ -228,19 +228,11 @@ def _bump_greeks(
 ) -> dict[str, float]:
     """Raw (per 1.00, per year, spot) Greeks via CRR bump-and-revalue."""
 
-    # The higher-order greeks below re-bump parameters the first-order suite
-    # already priced: color/charm/veta reprice theta's T-hT tree, speed
-    # reprices gamma's spot ladder, zomma reprices vanna's bumped-sigma
-    # spot pairs, and so on. crr_price is a pure function of its scalar
-    # inputs and every call site computes bumped arguments with the same
-    # expressions, so caching by the exact argument tuple reuses those trees
-    # bit-for-bit, with identical outputs.
-    # tests/pricing/test_bump_greeks_characterization.py pins that identity
-    # by comparing this path against _use_cache=False in the same process;
-    # the fixed golden constants there are only a tolerance-based sanity
-    # check on price and the first-order greeks, because exp/pow are not
-    # bit-stable across libm/NumPy builds (and the higher-order bump ratios
-    # amplify those last-bit differences past any fixed tolerance).
+    # Trees are cached by their exact argument tuple, because the higher-order
+    # greeks re-bump parameters that the first-order suite already priced.
+    # crr_price is a pure function of its scalars, so the reuse is bit-for-bit;
+    # tests/pricing/test_bump_greeks_characterization.py compares this path
+    # with _use_cache=False.
     cache: dict[tuple[float, ...], float] = {}
 
     def v(
@@ -264,40 +256,23 @@ def _bump_greeks(
             )
         return cache[key]
 
-    # Spot and strike bumps must be as wide as the tree's grid. With a fixed
-    # number of steps the tree price is piecewise linear in S (and in K): it
-    # bends only where a terminal node crosses the strike, and those bends
-    # are 2*sigma*sqrt(T/n) apart in log terms. The old bump of 1e-4*S was
-    # about 70 times smaller than that, so it measured the slope of a single
-    # straight piece: call gamma came out as ~0 and dual_gamma, speed,
-    # zomma, color, vanna and charm were noise. A step of one bend spacing
-    # turns the second difference into a hat-shaped average over the bends
-    # that gives every position the same weight, so the result no longer
-    # depends on where S sits between two nodes.
+    # Spot and strike bumps must be as wide as the tree's grid. The tree price
+    # is piecewise linear in S and K and bends only every 2*sigma*sqrt(T/n) in
+    # log terms, so a small bump measures one straight piece and gamma reads ~0.
     #
-    # The spacing depends on the sigma and T of the tree being bumped, so it
-    # is worked out again for the bumped-sigma and bumped-T trees. With one
-    # fixed step those trees would be slightly out of line with their own
-    # grid, and vanna, zomma, charm and color would measure that drift
-    # instead of the greek. The step is always taken from the base S (or K),
-    # so speed's shifted gammas share it. The cap keeps S - 3h (the lowest point
-    # speed reaches) positive on very coarse trees.
+    # The spacing follows the sigma and T of the tree being bumped, or vanna,
+    # zomma, charm and color would measure the drift between two grids. The step
+    # is always taken from the base S (or K), so speed's shifted gammas share
+    # it. The cap keeps S - 3h positive on very coarse trees.
     #
-    # Limit: on a coarse tree (the chain's 51 steps) zomma and color for a
-    # contract far from the money can still be several times off, because
-    # only a few terminal nodes lie past the strike. Using the base step for
-    # the bumped trees does not help there and makes vanna and charm much
-    # worse near the money (measured against BSM on q=0 calls), so the
-    # per-tree step stays. Read those two greeks with care below ~200 steps.
+    # Limit: below ~200 steps, zomma and color far from the money can be several
+    # times off. See docs/decisions/crr-bump-width.md.
     def h_grid(level: float, sig: float, T_: float) -> float:
         return max(level * min(2.0 * sig * math.sqrt(T_ / n_steps), 0.25), 1e-6)
 
-    # Sigma, rate, dividend and time bumps stay small. The tree price is
-    # smooth in each of them between the rare points where a node crosses
-    # the strike, so a small bump gives the tree's own local derivative.
-    # Volga, ultima and veta therefore carry the tree's discretization error
-    # in sigma; a wider sigma bump only swaps that error for another one, so
-    # it is not a fix (measured against BSM on q=0 calls).
+    # Sigma, rate, dividend and time bumps stay small: the tree price is smooth
+    # in them between rare points. A wider sigma bump is not a fix for volga,
+    # ultima and veta; it only swaps one discretization error for another.
     hs = max(1e-4 * sigma, 1e-6)
     hr = 1e-5
     hq = 1e-5
@@ -323,18 +298,16 @@ def _bump_greeks(
         return h, at
 
     def delta_at(**kw: float) -> float:
-        # Five points, like gamma: with a step one tree node wide, the
-        # three-point difference is biased by about h^2/6 * speed, which
-        # is visible at the money on the chain's 51-step tree. The extra
-        # points at +-2h are the ones gamma prices anyway, so no new trees.
+        # Five points: with a step one tree node wide, the three-point
+        # difference is visibly biased at the money on the 51-step tree. The
+        # points at +-2h are the ones gamma prices anyway.
         h, at = spot_ladder(**kw)
         return (-at(2) + 8.0 * at(1) - 8.0 * at(-1) + at(-2)) / (12.0 * h)
 
     def gamma_at(shift: int = 0, **kw: float) -> float:
-        # Five points: the hat averages at h and at 2h, combined so a smooth
-        # price is exact up to fourth order. With a step this wide, the
-        # three-point stencil's h^2 error would be visible. ``shift`` moves
-        # the centre by whole steps, for speed.
+        # Five points: the averages at h and at 2h, combined so a smooth price
+        # is exact up to fourth order. ``shift`` moves the centre by whole
+        # steps, for speed.
         h, at = spot_ladder(**kw)
         c = shift
         return (
@@ -355,10 +328,8 @@ def _bump_greeks(
     gamma = gamma_at()
 
     hK = h_grid(K, sigma, T)
-    # dual_gamma uses the plain 3-point stencil (gamma uses 5 points), so on
-    # a 51-step tree it reads about 1.5-3% low. It is only used when
-    # conventions.gamma_kind is "dual" (not the default), and a wider stencil
-    # would cost two more trees per contract.
+    # The plain 3-point stencil reads about 1.5-3% low on a 51-step tree. It is
+    # used only when conventions.gamma_kind is "dual" (not the default).
     kp, km = v(K_=K + hK), v(K_=K - hK)
     dual_delta = (kp - km) / (2.0 * hK)
     dual_gamma = (kp - 2.0 * px + km) / (hK**2)

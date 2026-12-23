@@ -41,6 +41,19 @@ options we rejected.
 - [Discount with the Treasury curve, and fail when there is none](treasury-curve-no-default-rate.md)
 - [Jobs that read yesterday find it on the configured data root](default-target-date.md)
 
+### Pricing
+
+- [Vol time counts sessions; money time counts calendar days](vol-time-and-money-time.md)
+- [Count sessions where the calendar can answer, and stamp every row](hybrid-daycount-stamps.md)
+- [An option ends at its settlement time, not at the end of a date](settlement-and-half-days.md)
+- [Skip an expiry when no trading is left](zero-session-spans.md)
+- [Join two calendar files, and refuse to guess outside them](session-calendar-sources.md)
+- [Every price is a trade, so old trades are dropped](traded-prices-only.md)
+- [Invert each price with the engine that prices it again](iv-follows-engine.md)
+- [Bump spot and strike by one step of the tree](crr-bump-width.md)
+- [Build the term structure from day bars, with the forward from parity](day-bar-reductions.md)
+- [The daily canary tests our own maths, not the vendor's numbers](canary-design.md)
+
 ### Operations
 
 - [One Healthchecks check for each job, and an end for every start](healthchecks-per-job.md)

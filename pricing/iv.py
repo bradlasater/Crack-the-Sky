@@ -246,28 +246,17 @@ def implied_vol_american(
 ) -> float:
     """Invert an American CRR price. Raises ``ValueError`` instead of NaN.
 
-    Brent only, with no Newton pre-solve. Newton needs vega, the tree has no
-    closed form for it, and a central-difference vega costs two extra trees on
-    every step -- more tree evaluations than the bracketed search it was meant
-    to accelerate.
+    Brent only: the tree has no closed-form vega to make Newton pay.
 
-    ``n_steps`` must match the tree that will reprice this contract. The
-    inverted sigma is the one that reproduces the price *on that tree*; run
-    through a finer tree it reprices to a slightly different number, so
-    :mod:`pricing.from_market` passes the engine's own step count.
+    ``n_steps`` must match the tree that will reprice this contract, because
+    the inverted sigma reproduces the price *on that tree* only. Accuracy is
+    bounded by the tree's discretisation error, not by ``xtol``.
 
-    Accuracy in sigma is bounded by the tree's discretisation error at
-    ``n_steps``, not by ``xtol``. Tightening the tolerance past ~1e-6 buys
-    precision the model does not have.
-
-    Returns ``0.0`` for a price with no time value, which is a larger set of
-    contracts than on the European side. A deep-in-the-money American put is
-    optimally exercised now, so the tree returns ``K - S`` for *every* sigma
-    and no volatility reproduces the price. That is a real property of the
-    contract, not a solver failure, so it reports the same boundary zero the
-    European inverter uses -- and callers should treat it the way
-    :func:`pricing.term_structure._invert` does, as no information rather
-    than as a claim that the market implied no volatility.
+    Returns ``0.0`` for a price with no time value. That includes a
+    deep-in-the-money American put, which is optimally exercised now and is
+    worth ``K - S`` at *every* sigma. Treat 0.0 as no information, as
+    :func:`pricing.term_structure._invert` does, never as zero vol.
+    See docs/decisions/iv-follows-engine.md.
     """
     target = float(np.asarray(market_price, dtype=float))
     S_ = float(np.asarray(S, dtype=float))
@@ -311,10 +300,8 @@ def implied_vol_american(
         )
 
     flo = objective(lo)
-    # At the floor the tree is already at its zero-vol value. A price at or
-    # under it carries no volatility information -- the same boundary the
-    # European solver reports as 0.0, reached from the model rather than from
-    # the analytic bound because early exercise moves that floor.
+    # At the floor the tree is already at its zero-vol value, so the price
+    # carries no volatility information: report the boundary zero.
     if flo >= 0.0:
         return 0.0
 

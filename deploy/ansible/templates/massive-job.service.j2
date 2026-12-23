@@ -6,25 +6,16 @@ After=network-online.target
 Wants=network-online.target
 {% set jobs_with_checks = schedule.units | selectattr('healthchecks') | map(attribute='job') | list -%}
 {% if item.job in jobs_with_checks -%}
-# The job pings Healthchecks /fail itself on any non-zero exit (ingest.common.cli);
-# this hook covers the deaths it cannot report (OOM kill, unit start failure,
-# exhausted restart budget). The instance is the check slug, so the --expired /
-# --eod variants alert on the same check their job pings. Jobs with no
-# healthchecks block get no hook: the alert unit would autocreate a check
-# nobody wants.
+# Covers the deaths the job cannot report itself (OOM kill, unit start failure,
+# exhausted restart budget). The instance is the check slug. Jobs with no
+# healthchecks block get no hook: the alert unit would autocreate a check.
 OnFailure=massive-alert@massive-{{ item.job | replace('_', '-') }}.service
 {% endif -%}
 {% if item.restart -%}
-# Low-frequency job: the next scheduled tick is far away, so a failure retries
-# instead of waiting for it. The start limit bounds the retries; tripping it
-# puts the unit in the failed state (firing the OnFailure hook where the job
-# has one). StartLimit* live in [Unit]: in [Service] they parse as unknown keys
-# and are silently ignored (deploy/systemd/massive-ws-minute-bars.service has
-# lived with that).
-# The interval must stay wider than burst x RestartSec, or the restarts
-# outrun the window that is meant to count them, no start limit is ever
-# reached, and the unit retries forever instead of failing and alerting.
-# tests/test_schedule.py asserts that for every unit.
+# StartLimit* must be in [Unit]: in [Service] they are silently ignored. The
+# interval must stay wider than burst x RestartSec, or the unit retries forever
+# instead of failing and alerting (tests/test_schedule.py asserts it).
+# See docs/decisions/retry-layers.md.
 StartLimitBurst={{ item.restart.burst | default(3) }}
 StartLimitIntervalSec={{ item.restart.interval_sec | default(1800) }}
 {% endif %}
@@ -33,15 +24,11 @@ StartLimitIntervalSec={{ item.restart.interval_sec | default(1800) }}
 Type=oneshot
 WorkingDirectory=%h/crack-the-sky
 EnvironmentFile=-%h/crack-the-sky/.env
-# cronjob.sh is the overlap-safety mechanism: lock not taken -> job_skipped ->
-# exit 0, so a fire landing while the previous run still holds
-# /tmp/massive-<job>.lock is a logged no-op, never a second concurrent run.
-# It carried the timer/crontab overlap through the cutover; what it guards now
-# is a run that outlives its own interval (snapshot_sweep has ~45s of headroom
-# on a 60s tick).
+# cronjob.sh holds one lock per job: a run that would overlap the previous one
+# is logged as job_skipped and exits 0. See docs/decisions/timers-and-job-locks.md.
 ExecStart=/bin/bash %h/crack-the-sky/scripts/cronjob.sh {{ item.job }} {% if item.command[0] == '-m' or item.command[0].endswith('.py') %}%h/crack-the-sky/venv/bin/python {% endif %}{{ item.command | join(' ') }}
-# cron.log keeps the append-only job log; the journal keeps unit start/stop and
-# exit status, which is the actual win (journalctl --user -u {{ item.unit }}).
+# cron.log has the job's output; the journal has unit start, stop and exit
+# status (journalctl --user -u {{ item.unit }}).
 StandardOutput=append:/data/massive/logs/cron.log
 StandardError=append:/data/massive/logs/cron.log
 {% if item.restart -%}

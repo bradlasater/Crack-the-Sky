@@ -551,6 +551,70 @@ def check_offatm_surface(
         )
     return result
 
+
+def _pair_identities_beyond(
+    call: Mapping[str, Any], put: Mapping[str, Any], thresholds: Thresholds
+) -> list[str]:
+    """Identities this European pair breaks: ``gamma_pair``, ``vega_pair``, ``pcp``."""
+    broken: list[str] = []
+    # Leg-input check: one sigma for both legs, each leg's own S, T, r, q.
+    iv_c, iv_p = _own(call, "iv"), _own(put, "iv")
+    if iv_c is not None and iv_p is not None:
+        sigma_shared = (iv_c + iv_p) / 2.0
+        gv_c = _bsm_gamma_vega(call, sigma_shared)
+        gv_p = _bsm_gamma_vega(put, sigma_shared)
+        if gv_c is not None and gv_p is not None:
+            (gamma_c, vega_c), (gamma_p, vega_p) = gv_c, gv_p
+            if beyond_band(
+                gamma_c, gamma_p, thresholds.gamma_pair_abs, thresholds.gamma_pair_rel
+            ):
+                broken.append("gamma_pair")
+            if beyond_band(
+                vega_c, vega_p, thresholds.vega_pair_abs, thresholds.vega_pair_rel
+            ):
+                broken.append("vega_pair")
+    # PCP requires contemporaneous prices; skip when either leg uses a
+    # last-trade price that may be from a different moment in the session.
+    if call.get("price_source") == "close" and put.get("price_source") == "close":
+        call_px = _opt(call.get("market_price"))
+        put_px = _opt(put.get("market_price"))
+        rhs = _pcp_rhs(call)
+        if (
+            None not in (call_px, put_px, rhs)
+            and beyond_band(call_px - put_px, rhs, thresholds.pcp_abs, thresholds.pcp_rel)
+        ):
+            broken.append("pcp")
+    return broken
+
+
+def _vendor_diffs(
+    vendor_atm: list[dict[str, Any]], thresholds: Thresholds
+) -> tuple[list[float], dict[str, int], int]:
+    """``(|own - vendor| IVs, names beyond the band by greek, names beyond any)``."""
+    beyond_by_greek = dict.fromkeys(CORE_GREEKS, 0)
+    iv_abs: list[float] = []
+    n_vendor_beyond = 0
+    for rec in vendor_atm:
+        aligned = align_vendor(rec)
+        hit = False
+        own_iv = _own(rec, "iv")
+        vend_iv = aligned["iv"]
+        if own_iv is not None and vend_iv is not None:
+            iv_abs.append(abs(own_iv - vend_iv))
+        for greek in CORE_GREEKS:
+            own = _own(rec, greek)
+            vend = aligned[greek]
+            if own is None or vend is None:
+                continue
+            abs_thr, rel_thr = _thr_for(thresholds, greek)
+            if beyond_band(own, vend, abs_thr, rel_thr):
+                beyond_by_greek[greek] += 1
+                hit = True
+        if hit:
+            n_vendor_beyond += 1
+    return iv_abs, beyond_by_greek, n_vendor_beyond
+
+
 def evaluate_drift(
     table: pa.Table,
     *,
@@ -572,9 +636,6 @@ def evaluate_drift(
 
     failures: list[str] = []
     beyond_by_identity = {"reprice": 0, "gamma_pair": 0, "vega_pair": 0, "pcp": 0}
-    beyond_by_greek = dict.fromkeys(CORE_GREEKS, 0)
-
-    pairs = atm_pairs(atm)
     n_euro_pairs = 0
     pair_failed: set[int] = set()
     pair_greeks: dict[str, Any] = {
@@ -586,62 +647,16 @@ def evaluate_drift(
         "max_rel_gamma_gap": None,
         "max_rel_vega_gap": None,
     }
-    for call, put in pairs:
+    for call, put in atm_pairs(atm):
         if not (_is_european_row(call) and _is_european_row(put)):
             continue
         n_euro_pairs += 1
-        hit = False
-        if _stored_pair_greeks_beyond(call, put, thresholds, pair_greeks):
-            hit = bool(thresholds.pair_greeks_gate)
-        # Leg-input check: one sigma for both legs, each leg's own S, T, r, q.
-        iv_c, iv_p = _own(call, "iv"), _own(put, "iv")
-        if iv_c is not None and iv_p is not None:
-            sigma_shared = (iv_c + iv_p) / 2.0
-            gv_c = _bsm_gamma_vega(call, sigma_shared)
-            gv_p = _bsm_gamma_vega(put, sigma_shared)
-        else:
-            gv_c = gv_p = None
-        gamma_c = gv_c[0] if gv_c is not None else None
-        gamma_p = gv_p[0] if gv_p is not None else None
-        if (
-            gamma_c is not None
-            and gamma_p is not None
-            and beyond_band(
-                gamma_c, gamma_p, thresholds.gamma_pair_abs, thresholds.gamma_pair_rel
-            )
-        ):
-            beyond_by_identity["gamma_pair"] += 1
-            hit = True
-        vega_c = gv_c[1] if gv_c is not None else None
-        vega_p = gv_p[1] if gv_p is not None else None
-        if (
-            vega_c is not None
-            and vega_p is not None
-            and beyond_band(
-                vega_c, vega_p, thresholds.vega_pair_abs, thresholds.vega_pair_rel
-            )
-        ):
-            beyond_by_identity["vega_pair"] += 1
-            hit = True
-        # PCP requires contemporaneous prices; skip when either leg uses a
-        # last-trade price that may be from a different moment in the session.
-        call_src = call.get("price_source")
-        put_src = put.get("price_source")
-        if call_src == "close" and put_src == "close":
-            call_px = _opt(call.get("market_price"))
-            put_px = _opt(put.get("market_price"))
-            rhs = _pcp_rhs(call)
-            if (
-                call_px is not None
-                and put_px is not None
-                and rhs is not None
-                and beyond_band(
-                    call_px - put_px, rhs, thresholds.pcp_abs, thresholds.pcp_rel
-                )
-            ):
-                beyond_by_identity["pcp"] += 1
-                hit = True
-        if hit:
+        broken = _pair_identities_beyond(call, put, thresholds)
+        for identity in broken:
+            beyond_by_identity[identity] += 1
+        # Always called: it also fills the report's pair_greeks block.
+        stored_beyond = _stored_pair_greeks_beyond(call, put, thresholds, pair_greeks)
+        if broken or (stored_beyond and thresholds.pair_greeks_gate):
             pair_failed.add(id(call))
             pair_failed.add(id(put))
 
@@ -687,27 +702,7 @@ def evaluate_drift(
             f"({frac_identity:.0%} > {thresholds.fail_frac:.0%})"
         )
 
-    iv_abs: list[float] = []
-    n_vendor_beyond = 0
-    for rec in vendor_atm:
-        aligned = align_vendor(rec)
-        hit = False
-        own_iv = _own(rec, "iv")
-        vend_iv = aligned["iv"]
-        if own_iv is not None and vend_iv is not None:
-            iv_abs.append(abs(own_iv - vend_iv))
-        for greek in CORE_GREEKS:
-            own = _own(rec, greek)
-            vend = aligned[greek]
-            if own is None or vend is None:
-                continue
-            abs_thr, rel_thr = _thr_for(thresholds, greek)
-            if beyond_band(own, vend, abs_thr, rel_thr):
-                beyond_by_greek[greek] += 1
-                hit = True
-        if hit:
-            n_vendor_beyond += 1
-
+    iv_abs, beyond_by_greek, n_vendor_beyond = _vendor_diffs(vendor_atm, thresholds)
     median_iv = _median(iv_abs) if iv_abs else None
     frac_vendor = (n_vendor_beyond / len(vendor_atm)) if vendor_atm else None
     vendor_compare_skipped = len(vendor_atm) < thresholds.min_compare

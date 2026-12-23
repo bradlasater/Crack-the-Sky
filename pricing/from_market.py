@@ -540,6 +540,97 @@ def _vendor_diagnostics(quote: Quote) -> dict[str, float | None]:
     }
 
 
+def _price_row(
+    qte: Quote,
+    fwd: Forward,
+    eng: Engine,
+    iv_eng: Engine | None,
+    *,
+    r: float | None,
+    conventions: GreeksConventions,
+    data_root: str | os.PathLike[str] | None,
+) -> dict[str, Any]:
+    """One :data:`CHAIN_SCHEMA` row: own IV, own Greeks and the vendor diffs.
+
+    ``iv_eng`` picks the inverter (None is the European one) and ``eng`` prices
+    the Greeks. Raises ``ValueError`` for a price that has no usable IV.
+    """
+    # Resolve the rate once, so q_out below uses the same rate as the IV.
+    rate = resolve_r(
+        qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
+    )
+    own_iv = implied_vol_quote(qte, r=rate, forward=fwd, engine=iv_eng)
+    if not math.isfinite(own_iv):
+        raise ValueError(f"{qte.contract.ticker}: inverted IV is not finite")
+    if own_iv <= 0:
+        raise ValueError(
+            f"{qte.contract.ticker}: inverted IV is {own_iv}; "
+            "engines require sigma > 0 (price at the intrinsic bound)"
+        )
+    catalog = greeks_quote(
+        qte, r=rate, sigma=own_iv, forward=fwd, engine=eng,
+        conventions=conventions,
+    )
+    S, T, _cp, F_passed = _spot_t_cp(qte, fwd, rate)
+    q_out = (
+        float(resolve_q(S, T, rate, F=F_passed))
+        if F_passed is not None
+        else 0.0
+    )
+    own_price = _finite(catalog.price, "own_price")
+    own_delta = _finite(catalog.delta, "own_delta")
+    own_gamma = _finite(catalog.gamma, "own_gamma")
+    own_theta = _finite(catalog.theta, "own_theta")
+    own_vega = _finite(catalog.vega, "own_vega")
+
+    vendor = _vendor_diagnostics(qte)
+    # diff_theta/diff_vega are against the unit-aligned vendor values;
+    # the raw vendor columns are carried unchanged.
+    vendor_theta_year = (
+        None
+        if vendor["vendor_theta"] is None
+        else vendor["vendor_theta"] * VENDOR_THETA_TO_YEAR
+    )
+    vendor_vega_per_1 = (
+        None
+        if vendor["vendor_vega"] is None
+        else vendor["vendor_vega"] * VENDOR_VEGA_TO_PER_1
+    )
+    return {
+        "ticker": qte.contract.ticker,
+        "root": qte.contract.root,
+        "underlying": qte.contract.underlying,
+        "expiry": qte.contract.expiry.isoformat(),
+        "call_put": qte.contract.call_put,
+        "strike": float(qte.contract.strike),
+        "exercise_style": qte.contract.exercise_style,
+        "greeks_engine": eng.name,
+        "iv_engine": iv_engine_name(iv_eng),
+        "asof_ns": int(qte.asof_ns),
+        "T": float(T),
+        # The rate used for THIS contract: with r=None, the curve
+        # interpolated to this maturity.
+        "r": float(rate),
+        "q": float(q_out),
+        "F": float(fwd.forward),
+        "S": float(S),
+        "market_price": float(qte.market_price),
+        "price_source": _price_source(qte),
+        "own_iv": float(own_iv),
+        "own_price": own_price,
+        "own_delta": own_delta,
+        "own_gamma": own_gamma,
+        "own_theta": own_theta,
+        "own_vega": own_vega,
+        **vendor,
+        "diff_iv": _signed_diff(float(own_iv), vendor["vendor_iv"]),
+        "diff_delta": _signed_diff(own_delta, vendor["vendor_delta"]),
+        "diff_gamma": _signed_diff(own_gamma, vendor["vendor_gamma"]),
+        "diff_theta": _signed_diff(own_theta, vendor_theta_year),
+        "diff_vega": _signed_diff(own_vega, vendor_vega_per_1),
+    }
+
+
 def greeks_asof(
     dt: date,
     asof_ns: int | None = None,
@@ -702,37 +793,12 @@ def greeks_asof(
                 and n_crr >= max_rows
             ):
                 eng = EuropeanBSM()
-            # Resolve the rate once per quote, so the q_out reconstruction below
-            # uses the same rate as the IV it is reconciling against.
-            rate = resolve_r(
-                qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
-            )
             # The inverter follows the engine this row will be repriced with,
             # so the reprice identity closes. --euro-iv pins it to European.
-            iv_eng = None if european_iv else eng
-            own_iv = implied_vol_quote(qte, r=rate, forward=fwd, engine=iv_eng)
-            if not math.isfinite(own_iv):
-                raise ValueError(f"{qte.contract.ticker}: inverted IV is not finite")
-            if own_iv <= 0:
-                raise ValueError(
-                    f"{qte.contract.ticker}: inverted IV is {own_iv}; "
-                    "engines require sigma > 0 (price at the intrinsic bound)"
-                )
-            catalog = greeks_quote(
-                qte, r=rate, sigma=own_iv, forward=fwd, engine=eng,
-                conventions=conventions,
+            row = _price_row(
+                qte, fwd, eng, None if european_iv else eng,
+                r=r, conventions=conventions, data_root=data_root,
             )
-            S, T, _cp, F_passed = _spot_t_cp(qte, fwd, rate)
-            q_out = (
-                float(resolve_q(S, T, rate, F=F_passed))
-                if F_passed is not None
-                else 0.0
-            )
-            own_price = _finite(catalog.price, "own_price")
-            own_delta = _finite(catalog.delta, "own_delta")
-            own_gamma = _finite(catalog.gamma, "own_gamma")
-            own_theta = _finite(catalog.theta, "own_theta")
-            own_vega = _finite(catalog.vega, "own_vega")
         except ChainError:
             raise
         except ValueError as exc:
@@ -743,55 +809,7 @@ def greeks_asof(
             tally.n_uninvertible += 1
             continue
 
-        vendor = _vendor_diagnostics(qte)
-        # diff_theta/diff_vega are against the unit-aligned vendor values;
-        # the raw vendor columns are carried unchanged above.
-        vendor_theta_year = (
-            None
-            if vendor["vendor_theta"] is None
-            else vendor["vendor_theta"] * VENDOR_THETA_TO_YEAR
-        )
-        vendor_vega_per_1 = (
-            None
-            if vendor["vendor_vega"] is None
-            else vendor["vendor_vega"] * VENDOR_VEGA_TO_PER_1
-        )
-        rows.append(
-            {
-                "ticker": qte.contract.ticker,
-                "root": qte.contract.root,
-                "underlying": qte.contract.underlying,
-                "expiry": qte.contract.expiry.isoformat(),
-                "call_put": qte.contract.call_put,
-                "strike": float(qte.contract.strike),
-                "exercise_style": qte.contract.exercise_style,
-                "greeks_engine": eng.name,
-                "iv_engine": iv_engine_name(iv_eng),
-                "asof_ns": int(qte.asof_ns),
-                "T": float(T),
-                # The rate actually used for THIS contract. With r=None it is
-                # the curve interpolated to this maturity, so a single scalar
-                # would misreport every row but one.
-                "r": float(rate),
-                "q": float(q_out),
-                "F": float(fwd.forward),
-                "S": float(S),
-                "market_price": float(qte.market_price),
-                "price_source": _price_source(qte),
-                "own_iv": float(own_iv),
-                "own_price": own_price,
-                "own_delta": own_delta,
-                "own_gamma": own_gamma,
-                "own_theta": own_theta,
-                "own_vega": own_vega,
-                **vendor,
-                "diff_iv": _signed_diff(float(own_iv), vendor["vendor_iv"]),
-                "diff_delta": _signed_diff(own_delta, vendor["vendor_delta"]),
-                "diff_gamma": _signed_diff(own_gamma, vendor["vendor_gamma"]),
-                "diff_theta": _signed_diff(own_theta, vendor_theta_year),
-                "diff_vega": _signed_diff(own_vega, vendor_vega_per_1),
-            }
-        )
+        rows.append(row)
         if eng.name == "american_crr":
             n_crr += 1
 

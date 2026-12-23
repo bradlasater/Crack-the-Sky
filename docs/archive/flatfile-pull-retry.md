@@ -1,5 +1,8 @@
 # Plan — make `flatfile_pull` retry a missing dataset
 
+> **Archived.** This file is history and is not updated. Open items are in
+> [`docs/backlog.md`](../backlog.md); decisions are in [`docs/decisions/`](../decisions/README.md).
+
 Written 2026-09-19 against `main` at `1b36dd2`, after repairing the
 `2026-09-14` hole by hand. Scope: `ingest/jobs/flatfile_pull.py`, its tests,
 and the `restart` block for `massive-flatfile-pull` in `deploy/schedule.json`.
@@ -11,7 +14,7 @@ against `~/.config/systemd/user/` but not applied.**
 
 **Update — closed.** The box was converged by 2026-09-21, and the first
 unattended run on 2026-09-22 landed all three datasets with one parquet each
-(see `docs/plans/outstanding-corrections.md`). The first live late publish
+(see `docs/archive/outstanding-corrections.md`). The first live late publish
 came on 2026-11-04: the 12:30 retry landed the late files (see the `$comment`
 in `deploy/schedule.json`). The "Still open" note at the end of this plan is
 history.

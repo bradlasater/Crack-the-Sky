@@ -304,10 +304,10 @@ def test_red_day_page_names_repair_and_snapshots() -> None:
     assert 'id="red-early"' in text
 
 
-def test_latent_page_points_at_improvements() -> None:
-    assert (REPO_ROOT / "IMPROVEMENTS.md").is_file()
+def test_latent_page_points_at_the_backlog() -> None:
+    assert (DOCS_DIR / "backlog.md").is_file()
     text = (DOCS_DIR / "latent.html").read_text()
-    assert "IMPROVEMENTS.md" in text
+    assert "docs/backlog.md" in text
     # The open half-day pricing hole and the BLAS-pin hole must be listed.
     assert "expiry_instant" in text
     assert "blas_threads" in text
@@ -330,3 +330,59 @@ def test_handbook_nav_includes_red_day_and_latent() -> None:
         if "latent.html" not in text:
             missing.append(f"{name} missing latent.html")
     assert not missing, missing
+
+
+# ---------------------------------------------------------------------------
+# Decision records
+# ---------------------------------------------------------------------------
+
+DECISIONS_DIR = DOCS_DIR / "decisions"
+_CODE_DIRS = ("ingest", "marketdata", "pricing", "signals", "scripts", "deploy", ".github")
+_CODE_SUFFIXES = {".py", ".sh", ".json", ".yml", ".j2", ".service"}
+
+
+def test_markdown_paths_named_in_code_and_handbook_exist() -> None:
+    files = [
+        path
+        for top in _CODE_DIRS
+        for path in (REPO_ROOT / top).rglob("*")
+        if path.suffix in _CODE_SUFFIXES
+    ]
+    files += [REPO_ROOT / ".env.example", *DOCS_DIR.glob("*.html")]
+    missing = [
+        f"{path.relative_to(REPO_ROOT)} names {name}"
+        for path in files
+        for name in set(re.findall(r"docs/[\w/.-]+\.md", path.read_text(encoding="utf-8")))
+        if not (REPO_ROOT / name).is_file()
+    ]
+    assert not missing, missing
+
+
+def test_every_decision_record_is_in_the_index() -> None:
+    index = (DECISIONS_DIR / "README.md").read_text(encoding="utf-8")
+    linked = set(re.findall(r"\]\(([\w-]+\.md)\)", index))
+    records = {path.name for path in DECISIONS_DIR.glob("*.md")} - {"README.md"}
+    assert linked == records
+
+
+def test_every_decision_record_follows_the_template() -> None:
+    wrong = []
+    for path in DECISIONS_DIR.glob("*.md"):
+        if path.name == "README.md":
+            continue
+        text = path.read_text(encoding="utf-8")
+        for part in ("- **Status:**", "- **Date:**", "- **Code:**", "## Decision", "## Why"):
+            if part not in text:
+                wrong.append(f"{path.name} has no {part}")
+    assert not wrong, wrong
+
+
+def test_markdown_links_resolve() -> None:
+    pages = [REPO_ROOT / "README.md", DOCS_DIR / "backlog.md", *DECISIONS_DIR.glob("*.md")]
+    broken = [
+        f"{page.relative_to(REPO_ROOT)} -> {target}"
+        for page in pages
+        for target in re.findall(r"\]\((?!https?://|#)([^)#]+)", page.read_text(encoding="utf-8"))
+        if not (page.parent / target).exists()
+    ]
+    assert not broken, broken

@@ -5,7 +5,7 @@ Maps the target architecture (the 16-box diagram dated 2026-09-06, now in
 sequences the next few weeks of work. Companion docs:
 
 - `docs/not-built.html` — the absence ledger (what is *not* in the tree).
-- `docs/latent.html` + `IMPROVEMENTS.md` — presence with known failure modes;
+- `docs/latent.html` + `docs/backlog.md` — presence with known failure modes;
   the fix backlog, not the build backlog. This plan is the build backlog.
 - `docs/architecture.html` — the target. Open in a browser; it is the source
   of the box names used below. (The diagram was first drawn in a
@@ -119,6 +119,6 @@ job or a script, not just a module.
 **Explicitly not these two weeks:** anything in the trading-control column
 (risk engine, OMS, ledger, kill switches). All are blocked on decisions
 1–3 and none is load-bearing for proving edge. Also keep one eye on
-`IMPROVEMENTS.md` — its open items (half-day `expiry_instant` pricing on the
+`docs/backlog.md` — its open items (half-day `expiry_instant` pricing on the
 live path, the BLAS pin that `.env` can override, and the archive rebuild owed
 for AM-settled vol time) are worth interleaving when a build item is soaking.

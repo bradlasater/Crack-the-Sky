@@ -82,6 +82,10 @@ The system handbook lives in `docs/` — start at `docs/index.html` (dark,
 multi-page, one file per section). Machine state the repo can't declare
 (secrets, installed schedule, runner) is in `docs/box-operations.html`.
 
+Why the code is the way it is: one short record per decision in
+[`docs/decisions/`](docs/decisions/README.md). What is still open:
+[`docs/backlog.md`](docs/backlog.md).
+
 ## Quickstart
 
 On the box: `bash scripts/bootstrap.sh`, fill in `.env` from `.env.example`,

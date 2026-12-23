@@ -1,5 +1,8 @@
 # Plan — outstanding corrections after the OS update and Saturday's fixes
 
+> **Archived.** This file is history and is not updated. Open items are in
+> [`docs/backlog.md`](../backlog.md); decisions are in [`docs/decisions/`](../decisions/README.md).
+
 Written 2026-09-21 (Mon) against `main` at `0d62b76`, after a full audit of the
 day's capture. Scope: what is still needed to consider Saturday's two fixes
 landed, plus everything else the audit turned up.

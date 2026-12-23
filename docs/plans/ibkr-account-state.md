@@ -11,12 +11,12 @@ need your call.**
 
 **Update 2026-09-22:** decision 0 is closed. `box.yml` no longer has a
 `pull_request` trigger, and the `live` job keeps a same-repo `if:` guard (see
-item 1 of `docs/plans/outstanding-corrections.md`). Nothing in phase 1 is
+item 1 of `docs/archive/outstanding-corrections.md`). Nothing in phase 1 is
 built yet, and decisions 1–3 still need your call.
 
 **Update 2026-12-10:** decision 0 is open again. Those two steps do not keep
 fork code off the runner, because a fork PR can bring its own workflow (see
-the 2026-12-10 note under item 1 of `docs/plans/outstanding-corrections.md`).
+the 2026-12-10 note under item 1 of `docs/archive/outstanding-corrections.md`).
 Decision 0 is closed again only when both of these are true: the runner's
 job-started hook (`deploy/runner/job-started.sh`) is installed and checked as
 `deploy/runner/README.md` describes, and the repo setting "Require approval
@@ -75,7 +75,7 @@ the Trades section, and lands nothing on a day without fills.
 
 ## Finding 2 — most of the "blocked on the API" broker inputs are already in Flex
 
-`PLAN.md` marks Broker / account inputs **partial** ("No positions, cash,
+`docs/plans/build-plan.md` marks Broker / account inputs **partial** ("No positions, cash,
 margin, and no TWS/Gateway API"), and its decision 3 says ledger and
 reconciliation need TWS/Gateway access. Checked against IBKR's Activity Flex
 Query Reference, which lists 46 sections, the same read-only token can return:
@@ -280,7 +280,7 @@ against guesses.
      `docs/data-flow.html` (two write-only datasets).
    - `docs/box-operations.html`: the second query's configuration, IBKR's USD
      500 plus subscriptions rule, and the accepted-risk note per decision 0.
-   - `PLAN.md`: the Broker / account inputs row and the wording of decision 3.
+   - `docs/plans/build-plan.md`: the Broker / account inputs row and the wording of decision 3.
 
 ## Verification
 
@@ -308,7 +308,7 @@ against guesses.
   - `ibkr_fees`
 
   The first consumer is an end-of-day check of the book against the broker.
-  That is the ledger box in `PLAN.md`, built without the API.
+  That is the ledger box in `docs/plans/build-plan.md`, built without the API.
 - **Executions history (phase 3).** A second saved executions query with the
   period "Last 365 Calendar Days", run by hand in a `--backfill` mode that lands
   rows per trade date instead of per statement `toDate`. Without that mode the

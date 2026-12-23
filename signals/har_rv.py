@@ -1,6 +1,6 @@
 """HAR-RV baseline realised-variance forecast on the ``spy_spot`` series.
 
-PLAN.md week-1 item 4. The input is :mod:`signals.spot`'s continuous SPY
+docs/plans/build-plan.md, week-1 item 4. The input is :mod:`signals.spot`'s continuous SPY
 series (bar close where it exists, shortest-DTE parity proxy otherwise),
 taken as observed spot with **no Roll debias** -- the Stage 1.1 calibration
 measured the parity-proxy noise at 11% of the median daily move, under the

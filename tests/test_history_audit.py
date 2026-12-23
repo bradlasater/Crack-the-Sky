@@ -173,6 +173,72 @@ def test_non_404_error_is_unknown_not_holiday(tmp_path: Path) -> None:
     assert "2023-02-15" not in calendar, "an ambiguous answer must not be cached"
 
 
+def test_a_recent_404_is_unknown_and_not_cached(tmp_path: Path, monkeypatch) -> None:
+    """A 404 for a recent day may only mean "not published yet".
+
+    Saving it as a holiday would stop the day from ever being asked about
+    again, so a later publish would never turn it into a GAP.
+    """
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions=set())
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 10), date(2026, 9, 15),
+        _logger(), s3_factory=lambda: s3,
+    )
+    # 09-10 (6 days old) .. 09-15 (1 day old): every one is too recent.
+    assert [s.verdict for s in statuses] == [ha.UNKNOWN] * 4
+    assert not any(day.startswith("2026-09-1") for day in calendar)
+
+
+def test_a_recent_404_is_not_logged_as_closed(tmp_path: Path, monkeypatch) -> None:
+    """A log reader must not see session=false for a day reported UNKNOWN."""
+    from ingest.common import market_gate
+
+    class _Log:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict]] = []
+
+        def log(self, event: str, **kw) -> None:
+            self.events.append((event, kw))
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    log = _Log()
+    ha.audit_range(_settings(tmp_path), date(2026, 9, 15), date(2026, 9, 15),
+                   log, s3_factory=lambda: _S3(sessions=set()))
+    assert log.events == [("history_probe", {"date": "2026-09-15", "session": None,
+                                             "too_recent": True})]
+
+
+def test_a_404_a_week_old_is_still_a_holiday(tmp_path: Path, monkeypatch) -> None:
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions=set())
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 8), date(2026, 9, 9),
+        _logger(), s3_factory=lambda: s3,
+    )
+    # 09-08 is 8 days old and 09-09 exactly 7: old enough to trust.
+    assert [s.verdict for s in statuses] == [ha.HOLIDAY, ha.HOLIDAY]
+    assert calendar["2026-09-08"] is False and calendar["2026-09-09"] is False
+
+
+def test_a_recent_200_is_still_cached_as_a_session(tmp_path: Path, monkeypatch) -> None:
+    """Only the "closed" answer can change later; "open" is final at once."""
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 16))
+    s3 = _S3(sessions={"2026-09-15"})
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 15), date(2026, 9, 15),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert [s.verdict for s in statuses] == [ha.GAP]
+    assert calendar["2026-09-15"] is True
+
+
 def test_offline_reports_unknown_rather_than_reaching_out(tmp_path: Path) -> None:
     statuses, _ = ha.audit_range(
         _settings(tmp_path), date(2023, 2, 15), date(2023, 2, 15),
@@ -322,6 +388,35 @@ def test_main_defaults_date_to_the_previous_trading_day(monkeypatch) -> None:
     assert seen["argv"][0] == "--date"
 
 
+def test_main_default_date_uses_the_configured_data_root(tmp_path: Path,
+                                                        monkeypatch) -> None:
+    """A DATA_ROOT that lives only in .env must decide the gate date.
+
+    main() runs before run_job's Settings.load(), so a bare
+    previous_trading_day() reads the holiday calendar of /data/massive (or
+    whatever the environment says), not the root this box is set up with.
+    """
+    from ingest.common import market_gate
+
+    data = tmp_path / "data"
+    (data / "_meta").mkdir(parents=True)
+    # Monday 2026-09-07 is closed in this root's calendar only.
+    (data / "_meta" / "holidays.json").write_text(json.dumps([
+        {"date": "2026-09-07", "exchange": "NYSE",
+         "name": "Labor Day", "status": "closed"}
+    ]), encoding="utf-8")
+    (tmp_path / ".env").write_text(f"DATA_ROOT={data}\n", encoding="utf-8")
+    monkeypatch.delenv("DATA_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 8))
+
+    seen: dict = {}
+    monkeypatch.setattr(ha, "run_job",
+                        lambda job, fn, argv: seen.setdefault("argv", argv))
+    ha.main([])
+    assert seen["argv"] == ["--date", "2026-09-04"]
+
+
 def _parse_via_main(monkeypatch, argv: list[str]) -> dict:
     """The (start, end, offline) main() peels off, and the argv it forwards."""
     seen: dict = {}
@@ -359,3 +454,49 @@ def test_main_still_accepts_space_separated_start_and_end(monkeypatch) -> None:
     seen = _parse_via_main(monkeypatch, ["--start", "2023-02-15", "--end", "2023-02-16"])
     assert (seen["start"], seen["end"], seen["offline"]) == \
         ("2023-02-15", "2023-02-16", False)
+
+
+def test_a_recent_holiday_is_settled_when_a_later_day_has_data(tmp_path: Path,
+                                                                monkeypatch) -> None:
+    """The weekly Saturday audit must settle a Monday holiday the same week.
+
+    If it waits a week, Sunday's holidays_sync moves the forward holiday
+    window past the date, nothing covers it any more, and the pricing
+    calendar raises for every span across it (spy_spot and rv_forecast fail
+    for five runs). The vendor publishes in date order, so a later day with
+    data proves the earlier 404 is a closure, not a late file.
+    """
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 12))  # Sat
+    for d in (8, 9, 10, 11):
+        _land(tmp_path, date(2026, 9, d))
+    s3 = _S3(sessions=set())  # Labor Day, Mon 09-07, is a 404
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 9, 7), date(2026, 9, 11),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert statuses[0].verdict == ha.HOLIDAY
+    assert calendar["2026-09-07"] is False
+
+
+def test_a_recent_holiday_on_the_vendor_list_is_settled(tmp_path: Path,
+                                                         monkeypatch) -> None:
+    """A Friday holiday has no later day inside the Saturday audit, but the
+    vendor's own holiday list (holidays.json) still names it as closed."""
+    from ingest.common import market_gate
+
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 4, 4))  # Sat
+    landing.meta_path("holidays.json", tmp_path).write_text(json.dumps(
+        [{"date": "2026-04-03", "exchange": "NYSE", "status": "closed"}]))
+    for d in (30, 31):
+        _land(tmp_path, date(2026, 3, d))
+    for d in (1, 2):
+        _land(tmp_path, date(2026, 4, d))
+    s3 = _S3(sessions=set())  # Good Friday, 04-03, is a 404
+    statuses, calendar = ha.audit_range(
+        _settings(tmp_path), date(2026, 3, 30), date(2026, 4, 3),
+        _logger(), s3_factory=lambda: s3,
+    )
+    assert statuses[-1].verdict == ha.HOLIDAY
+    assert calendar["2026-04-03"] is False

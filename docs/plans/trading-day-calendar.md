@@ -19,6 +19,15 @@ see "Second pass" under decision 5. `atm_term_structure` needs no second pass:
 it is a scalar Brent inversion with no BLAS underneath, so there is no thread
 count to record.
 
+**Update — the status above is out of date.** The `blas_threads` recut (the
+decision-5 second pass) ran on 2026-09-08: the archive was rebuilt at the
+pinned 8 threads and swapped in, so every production `vol_surface` partition
+carries the stamp. The one unpinned session, 2026-09-14, was refit under the
+pin on 2026-09-26 with every SVI parameter unchanged. The `.act365` and
+`.pre-blas-stamp` rollback trees were deleted on 2026-09-21 (see
+`docs/plans/outstanding-corrections.md`). What remains open is step 4 (the
+live path), gated on decision 2.
+
 Three things had already cleared before this cutover: the BLAS thread pin
 (finding 7) makes the archive reproducible enough to diff a rebuild against,
 decision 5 is made (staging rebuild, then swap), and the `expiry_instant` half

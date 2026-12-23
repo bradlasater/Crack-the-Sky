@@ -41,3 +41,9 @@
         src: massive-alert@.service.j2
         dest: "{{ out_dir }}/massive-alert@.service"
         mode: "0644"
+
+    - name: Boot catch-up unit rendered
+      ansible.builtin.template:
+        src: massive-ws-boot-catchup.service.j2
+        dest: "{{ out_dir }}/massive-ws-boot-catchup.service"
+        mode: "0644"

@@ -230,11 +230,11 @@ def _bump_greeks(
 
     # The higher-order greeks below re-bump parameters the first-order suite
     # already priced: color/charm/veta reprice theta's T-hT tree, speed
-    # reprices delta's S±hS pair, zomma reprices vanna's four corners, and
-    # so on. crr_price is a pure function of its scalar inputs and every call
-    # site computes bumped arguments with the same expressions, so caching by
-    # the exact argument tuple reuses those trees bit-for-bit: 43 → 28 tree
-    # evaluations per call, identical outputs.
+    # reprices gamma's spot ladder, zomma reprices vanna's bumped-sigma
+    # spot pairs, and so on. crr_price is a pure function of its scalar
+    # inputs and every call site computes bumped arguments with the same
+    # expressions, so caching by the exact argument tuple reuses those trees
+    # bit-for-bit, with identical outputs.
     # tests/pricing/test_bump_greeks_characterization.py pins that identity
     # by comparing this path against _use_cache=False in the same process;
     # the fixed golden constants there are only a tolerance-based sanity
@@ -264,18 +264,101 @@ def _bump_greeks(
             )
         return cache[key]
 
-    px = v()
-    hS = max(1e-4 * S, 1e-6)
-    hK = max(1e-4 * K, 1e-6)
+    # Spot and strike bumps must be as wide as the tree's grid. With a fixed
+    # number of steps the tree price is piecewise linear in S (and in K): it
+    # bends only where a terminal node crosses the strike, and those bends
+    # are 2*sigma*sqrt(T/n) apart in log terms. The old bump of 1e-4*S was
+    # about 70 times smaller than that, so it measured the slope of a single
+    # straight piece: call gamma came out as ~0 and dual_gamma, speed,
+    # zomma, color, vanna and charm were noise. A step of one bend spacing
+    # turns the second difference into a hat-shaped average over the bends
+    # that gives every position the same weight, so the result no longer
+    # depends on where S sits between two nodes.
+    #
+    # The spacing depends on the sigma and T of the tree being bumped, so it
+    # is worked out again for the bumped-sigma and bumped-T trees. With one
+    # fixed step those trees would be slightly out of line with their own
+    # grid, and vanna, zomma, charm and color would measure that drift
+    # instead of the greek. The step is always taken from the base S (or K),
+    # so speed's shifted gammas share it. The cap keeps S - 3h (the lowest point
+    # speed reaches) positive on very coarse trees.
+    #
+    # Limit: on a coarse tree (the chain's 51 steps) zomma and color for a
+    # contract far from the money can still be several times off, because
+    # only a few terminal nodes lie past the strike. Using the base step for
+    # the bumped trees does not help there and makes vanna and charm much
+    # worse near the money (measured against BSM on q=0 calls), so the
+    # per-tree step stays. Read those two greeks with care below ~200 steps.
+    def h_grid(level: float, sig: float, T_: float) -> float:
+        return max(level * min(2.0 * sig * math.sqrt(T_ / n_steps), 0.25), 1e-6)
+
+    # Sigma, rate, dividend and time bumps stay small. The tree price is
+    # smooth in each of them between the rare points where a node crosses
+    # the strike, so a small bump gives the tree's own local derivative.
+    # Volga, ultima and veta therefore carry the tree's discretization error
+    # in sigma; a wider sigma bump only swaps that error for another one, so
+    # it is not a fix (measured against BSM on q=0 calls).
     hs = max(1e-4 * sigma, 1e-6)
     hr = 1e-5
     hq = 1e-5
     hT = max(min(1e-4 * T, T * 0.05), 1e-8)
+    t_minus = T - hT
+    if t_minus <= 0:
+        t_minus = T * 0.5
+        hT = T - t_minus
 
-    vp, vm = v(S_=S + hS), v(S_=S - hS)
-    delta = (vp - vm) / (2.0 * hS)
-    gamma = (vp - 2.0 * px + vm) / (hS**2)
+    base = {"S_": S, "K_": K, "T_": T, "r_": r, "sig": sigma, "q_": q}
 
+    def spot_ladder(**kw: float) -> tuple[float, Any]:
+        # Every spot point is S + k*h for a whole k, written as one
+        # expression, so the points that delta, gamma and speed share are
+        # bit-identical and come from the cache. (S + h) + h is not always
+        # S + 2h in floating point.
+        args = {**base, **kw}
+        h = h_grid(S, args["sig"], args["T_"])
+
+        def at(k: int) -> float:
+            return v(**{**args, "S_": S + k * h})
+
+        return h, at
+
+    def delta_at(**kw: float) -> float:
+        # Five points, like gamma: with a step one tree node wide, the
+        # three-point difference is biased by about h^2/6 * speed, which
+        # is visible at the money on the chain's 51-step tree. The extra
+        # points at +-2h are the ones gamma prices anyway, so no new trees.
+        h, at = spot_ladder(**kw)
+        return (-at(2) + 8.0 * at(1) - 8.0 * at(-1) + at(-2)) / (12.0 * h)
+
+    def gamma_at(shift: int = 0, **kw: float) -> float:
+        # Five points: the hat averages at h and at 2h, combined so a smooth
+        # price is exact up to fourth order. With a step this wide, the
+        # three-point stencil's h^2 error would be visible. ``shift`` moves
+        # the centre by whole steps, for speed.
+        h, at = spot_ladder(**kw)
+        c = shift
+        return (
+            -at(c + 2) + 16.0 * at(c + 1) - 30.0 * at(c) + 16.0 * at(c - 1) - at(c - 2)
+        ) / (12.0 * h * h)
+
+    def vega_at(**kw: float) -> float:
+        args = {**base, **kw}
+        sig0 = args["sig"]
+        return (v(**{**args, "sig": sig0 + hs}) - v(**{**args, "sig": sig0 - hs})) / (2.0 * hs)
+
+    def rho_at(sig: float) -> float:
+        return (v(sig=sig, r_=r + hr) - v(sig=sig, r_=r - hr)) / (2.0 * hr)
+
+    px = v()
+    hS = h_grid(S, sigma, T)
+    delta = delta_at()
+    gamma = gamma_at()
+
+    hK = h_grid(K, sigma, T)
+    # dual_gamma uses the plain 3-point stencil (gamma uses 5 points), so on
+    # a 51-step tree it reads about 1.5-3% low. It is only used when
+    # conventions.gamma_kind is "dual" (not the default), and a wider stencil
+    # would cost two more trees per contract.
     kp, km = v(K_=K + hK), v(K_=K - hK)
     dual_delta = (kp - km) / (2.0 * hK)
     dual_gamma = (kp - 2.0 * px + km) / (hK**2)
@@ -283,51 +366,17 @@ def _bump_greeks(
     sp, sm = v(sig=sigma + hs), v(sig=sigma - hs)
     vega = (sp - sm) / (2.0 * hs)
     volga = (sp - 2.0 * px + sm) / (hs**2)
+    vanna = (delta_at(sig=sigma + hs) - delta_at(sig=sigma - hs)) / (2.0 * hs)
 
-    vanna = (
-        v(S_=S + hS, sig=sigma + hs)
-        - v(S_=S + hS, sig=sigma - hs)
-        - v(S_=S - hS, sig=sigma + hs)
-        + v(S_=S - hS, sig=sigma - hs)
-    ) / (4.0 * hS * hs)
-
-    t_minus = T - hT
-    if t_minus <= 0:
-        t_minus = T * 0.5
-        hT = T - t_minus
     theta = (v(T_=t_minus) - px) / hT
 
     rho = (v(r_=r + hr) - v(r_=r - hr)) / (2.0 * hr)
     rho_dividend = (v(q_=q + hq) - v(q_=q - hq)) / (2.0 * hq)
 
-    def delta_at(**kw: float) -> float:
-        args = {"S_": S, "K_": K, "T_": T, "r_": r, "sig": sigma, "q_": q}
-        args.update(kw)
-        return (v(**{**args, "S_": args["S_"] + hS}) - v(**{**args, "S_": args["S_"] - hS})) / (
-            2.0 * hS
-        )
-
-    def gamma_at(**kw: float) -> float:
-        args = {"S_": S, "K_": K, "T_": T, "r_": r, "sig": sigma, "q_": q}
-        args.update(kw)
-        s0 = args["S_"]
-        return (v(**{**args, "S_": s0 + hS}) - 2.0 * v(**args) + v(**{**args, "S_": s0 - hS})) / (
-            hS**2
-        )
-
-    def vega_at(**kw: float) -> float:
-        args = {"S_": S, "K_": K, "T_": T, "r_": r, "sig": sigma, "q_": q}
-        args.update(kw)
-        sig0 = args["sig"]
-        return (v(**{**args, "sig": sig0 + hs}) - v(**{**args, "sig": sig0 - hs})) / (2.0 * hs)
-
-    def rho_at(sig: float) -> float:
-        return (v(sig=sig, r_=r + hr) - v(sig=sig, r_=r - hr)) / (2.0 * hr)
-
     charm = (delta_at(T_=t_minus) - delta) / hT
     veta = (vega_at(T_=t_minus) - vega) / hT
     color = (gamma_at(T_=t_minus) - gamma) / hT
-    speed = (gamma_at(S_=S + hS) - gamma_at(S_=S - hS)) / (2.0 * hS)
+    speed = (gamma_at(1) - gamma_at(-1)) / (2.0 * hS)
     zomma = (gamma_at(sig=sigma + hs) - gamma_at(sig=sigma - hs)) / (2.0 * hs)
     vera = (rho_at(sigma + hs) - rho_at(sigma - hs)) / (2.0 * hs)
     ultima = (vega_at(sig=sigma + hs) - 2.0 * vega + vega_at(sig=sigma - hs)) / (hs**2)

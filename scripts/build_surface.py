@@ -11,8 +11,8 @@ Sessions come from ``_meta/trading_days.json``, the calendar
 to guess whether a date was a trading day. Run that job first if the file is
 absent.
 
-In-process on purpose: the rates curve and the Python interpreter are loaded
-once for the whole range instead of once per date, which is the difference
+In-process on purpose: the Python interpreter and its libraries load once
+for the whole range instead of once per date, which is the difference
 between minutes and an hour.
 
     venv/bin/python scripts/build_surface.py [--start D] [--end D]

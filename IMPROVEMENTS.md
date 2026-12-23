@@ -43,6 +43,15 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   it at 1 thread but does at 8 and at 32, so an ambient value in the operator's
   shell beat both writers' fallback assignment (`setdefault` / `:=`) and no
   column exists to say what it was.
+  **Done 2026-09-08** (the text above was not updated at the time): the
+  decision-5 second pass rebuilt the archive at the pinned 8 threads and
+  swapped it in, so every production `vol_surface` partition carries
+  `blas_threads`. The one unpinned session, 2026-09-14 (rewritten by hand on
+  2026-09-19), was refit under the pin on 2026-09-26 with every SVI parameter
+  unchanged. The owner's record of this is in
+  `docs/plans/trading-day-calendar.md` on branch `feat/vol-features-v0`. What
+  stays open is the next entry: the pin is a fallback that `.env` can
+  override.
 - `signals/har_rv.py` + `ingest/schemas/__init__.py` — **fixed**: `rv_forecast`
   was not drift-proof. The daily row was written by hand with no BLAS pin while
   `scripts/build_rv_forecast.py` pinned 8, and the schema had no column to show
@@ -60,8 +69,8 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   the source would still read 8. Deliberate as far as it goes — the override is
   a feature and `blas_threads` stamps whatever actually ran — but it is the
   same mechanism that left production's archive unpinned, and it is unstamped
-  for every dataset except `vol_surface`. `.env` carries no thread variable
-  today; this is a latent hole, not a live one.
+  for every dataset except `vol_surface` and `rv_forecast`. `.env` carries no
+  thread variable today; this is a latent hole, not a live one.
 - `pricing/from_market.py:200` — `expiry_instant` and `year_fraction` accept a
   session calendar that moves a PM-settled expiry to the 13:00 ET early close,
   but **no production caller passes one yet**, so the default is still the
@@ -71,7 +80,18 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   traded, and prices as live for three hours after it has settled. AM-settled
   roots are unaffected: an early close moves the close, not the open. Wiring
   the live path is step 4 of `docs/plans/trading-day-calendar.md`; the first
-  date it actually bites is 2026-11-27.
+  date it actually bites is 2026-11-27. **Partly fixed**: on the half day
+  itself, `drift_check` now reads the chain as of 13:40 and counts that day's
+  expiries as expired. Before the half day, those contracts still carry the
+  extra three hours.
+- `pricing/daycount.py` — **fixed in code 2026-12-10; archive rebuild owed.**
+  AM-settled roots (SPX standard monthlies, VIX, VIXW) no longer count the
+  expiry-day session, and the ACT/365 tail subtracts 6.5 hours. The landed
+  `atm_term_structure` (SPX, VIX, VIXW rows) and `vol_surface` (SPX rows)
+  still hold the old vol time. Rebuild both in full, never with `--root`
+  (each date's write replaces the whole file, so a `--root` run drops the
+  other roots), into a staging root and then swap, as in decision 5 of
+  `docs/plans/trading-day-calendar.md`.
 - `ingest/common/cli.py` — **fixed**: reserved keys (`event`, `rows`, `bytes`,
   `job`, `duration_s`) are dropped from the `**extras` merge so a successful
   job cannot crash `job_end` and get reported as `job_error`.
@@ -81,6 +101,12 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   1. Legitimate zero-row situations stay green: a holiday still exits 0 from
   the market gate, and an already-closed capture window returns 0 before any
   capture runs.
+  **Changed 2026-12-10** (`chore/quality-pass`): the closed-window run now
+  pings success only when the latest run for that date ended ok; otherwise it
+  logs `ws_window_closed_unsettled` and sends no ping, so the systemd restart
+  after a failed capture no longer clears the page. On a weekday holiday and
+  after an early close the job also pings `ws_minute_bars_alive` every 5
+  minutes until 15:57, so that check no longer pages on those days.
 - `ingest/jobs/eod_dayaggs_rest.py:91` — **fixed**: partial progress is
   persisted (endpoint strategy unchanged). The full-universe sweep
   checkpoints done tickers and counters to `_meta/dayaggs_checkpoint.json`
@@ -99,6 +125,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   command runs, so a wrapped process that exits 99 is no longer misreported
   as `job_skipped` and swallowed to 0. Contention is flock's `-E 99` on
   that fd; a missing `flock` or an unusable lock file stays nonzero.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): the locks moved out of
+  world-writable `/tmp` into a mode-700 directory,
+  `$XDG_RUNTIME_DIR/locks` (when this user owns it) or
+  `~/.cache/crack-the-sky/locks`, so another local user cannot hold a lock
+  and make a job skip.
 - `marketdata/opra.py:106` vs `ingest/jobs/__init__.py:85` — **fixed**: one
   shared decoder, `expiry_year()` in `marketdata/opra.py`, used by both
   `parse_opra` and `ingest.jobs.parse_option_ticker`. The convention chosen is
@@ -156,6 +187,10 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   across libm/Python builds — bit-exact goldens are not portable). The
   "roughly half" estimate was optimistic: 28 is the floor for the current
   finite-difference scheme; going lower would change the numerics.
+  **Superseded 2026-12-10** (`chore/quality-pass`): the spot and strike bumps
+  are now one tree node spacing wide, because the old `1e-4*S` bump made
+  gamma and the higher-order greeks noise. The cache still holds, and a call
+  now prices 36 trees; the golden values were regenerated.
 - `ingest/jobs/contracts_sync.py:55` — **fixed**: `_previous_tickers` now
   answers "not here" from the filenames before opening any parquet. Clean
   files are named `{job}-{underlying}-{epoch_ms}.parquet`, so a partition
@@ -182,8 +217,14 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   serial loop); a low-disk worker exits 255, which stops xargs from launching
   further dates (in-flight pulls finish their current date, then the run
   aborts with the usual resume message).
-  Day-to-day ingest stays serial: it is vendor-rate-bound (40 rps shared
-  bucket), not compute-bound — parallelism only pays for backfills.
+  Day-to-day ingest stays serial: it is vendor-rate-bound (one shared
+  bucket, 60 rps sustained and 40 burst by default), not compute-bound —
+  parallelism only pays for backfills.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): backfill.sh exits 1 and
+  lists the dates that failed, instead of printing "done" and exiting 0. It,
+  refilter.sh and repair.sh run jobs with an empty `HEALTHCHECKS_PING_KEY`
+  and `HEALTHCHECKS_PING_URL`, so an operator run never pings the production
+  checks.
 
 ## Robustness / consistency
 
@@ -220,6 +261,15 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   `run_job`'s `Settings.load()`, so a `DATA_ROOT` that lives only in .env was
   previously invisible and T-1 was picked against `/data/massive`'s holiday
   calendar — the same root `history_audit` already passes explicitly.
+  **Only these two jobs were fixed.** The 2026-12-10 audit found the same bug
+  in the other jobs whose `main()` adds a default T-1 date (term_structure,
+  surface, spy_spot, rv_forecast, grouped_daily, underlying_bars,
+  flatfile_pull, and history_audit's `main()`, although its audit loop does
+  pass the root). It affects hand runs only:
+  the systemd units load `.env` into the environment.
+  **Fixed 2026-12-10** on branch `chore/quality-pass`: every job listed above
+  now finds its T-1 default on the configured root, through
+  `cli.with_default_date` or `config.default_data_root()`.
 - `ingest/jobs/history_audit.py:280` — **fixed**: the hand-rolled loop now
   accepts `--start=X`/`--end=X` equals-forms alongside the space-separated
   ones. Done by extending the loop rather than the shared parser, matching
@@ -242,6 +292,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   UTF-8 encoding — 10,000 *bytes*, with any half-encoded tail character
   dropped — so a non-ASCII body can no longer exceed the Healthchecks 10 KB
   limit.
+  **Also fixed 2026-12-10** (`chore/quality-pass`): the client sends the API
+  key to a followed `next_url` only when it is https on the host and port of
+  `MASSIVE_API_BASE`; any other URL raises `UntrustedURLError` before a
+  request is made. The IBKR Flex statement URL must likewise be https on
+  the `IBKR_FLEX_BASE` host or a known IBKR Flex host.
 
 ## Docs / site
 
@@ -263,6 +318,11 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   `ingest/common/market_gate.py`) and `TRADES_CONCURRENCY` (default 8,
   concurrent contract fetches in `trades_watchlist`) entries added. Both were
   already documented in `docs/knobs.html`.
+- `.env.example` — **fixed** (2026-12-10): `DRIFT_CHECK_R=0.04` was set on a
+  live line, and `scripts/bootstrap.sh` copies the file to `.env`, so a new
+  box would have priced the canary at a flat 4% instead of the Treasury
+  curve. The line is now commented out, and the comment says that unset means
+  the curve.
 
 ## Environment / tooling
 

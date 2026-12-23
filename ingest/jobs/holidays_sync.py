@@ -3,14 +3,16 @@
 Fetches ``/v1/marketstatus/upcoming`` and rewrites
 ``{DATA_ROOT}/_meta/holidays.json`` in the record shape consumed by
 ``ingest.common.market_gate`` (JSON array of ``{"date", "exchange", "name",
-"status", "early_close"?}`` records). The raw response is also landed.
+"status", "early_close"?}`` records). The raw response is also landed. A
+response with no holidays fails the run and leaves the old file in place.
 
-This job is cron'd on Sundays, so it always runs with ``--force`` injected:
+This job's timer fires on Sundays, so it always runs with ``--force`` injected:
 the trading-day gate would otherwise skip every non-weekday run.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from typing import Any
@@ -34,7 +36,9 @@ def _holiday_record(result: dict[str, Any]) -> dict[str, Any]:
     return {k: result[k] for k in _KEPT_KEYS if k in result}
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, int]:
     run_date = run_date_from_args(args)
     client = MassiveClient(settings, priority=ratelimit.LOW)
     body = client.get(MARKETSTATUS_UPCOMING_PATH)
@@ -42,9 +46,24 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
     records = [
         _holiday_record(r) for r in raw_results if isinstance(r, dict) and r.get("date")
     ]
+    raw_path = None
     if not args.dry_run:
-        raw_path = landing.write_raw("holidays", run_date, raw_results, job=JOB)
-        meta = landing.meta_path("holidays.json")
+        # Land the answer before the check below. Raw is the archive, and
+        # after an empty or odd answer it is what tells a vendor fault from
+        # a parsing fault. With no results, land the whole body instead.
+        raw_path = landing.write_raw("holidays", run_date, raw_results or [body],
+                                     job=JOB, data_root=settings.data_root)
+    if not records:
+        # The exchanges always publish upcoming holidays, so an empty answer
+        # is a vendor or parsing fault. Writing it would wipe the calendar
+        # that every job's market gate reads, and all jobs would then run on
+        # the next holiday. Fail the run and keep the old file.
+        raise RuntimeError(
+            f"{MARKETSTATUS_UPCOMING_PATH} returned no holidays "
+            f"({len(raw_results)} raw results); keeping the old holidays.json"
+        )
+    if not args.dry_run:
+        meta = landing.meta_path("holidays.json", settings.data_root)
         # Atomic, like rates_sync's cursor: every job's market gate reads this
         # file, so a crash mid-write must not leave it truncated.
         tmp = meta.with_suffix(".tmp")

@@ -95,3 +95,50 @@ def test_keep_all_matches_everything(tmp_path, monkeypatch):
     body = {"results": [_bar("AAPL"), _bar("MSFT")]}
     summary = _run(tmp_path, monkeypatch, body, keep_all=True)
     assert summary == {"rows": 2}
+
+
+def test_rerun_for_the_same_session_replaces_the_clean_file(tmp_path, monkeypatch):
+    """After a Monday holiday, Tuesday's T-1 is Friday again.
+
+    The second run for that session used to add a second clean file of the
+    same bars, so a whole-partition read saw each bar twice. Raw is the
+    archive and keeps both payloads.
+    """
+    body = {"results": [_bar("AAPL"), _bar("SPY"), _bar("VIXY")]}
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+
+    clean = list((tmp_path / "clean" / gd.DATASET / "dt=2026-09-02").glob("*.parquet"))
+    assert len(clean) == 1
+    raw = list((tmp_path / "raw" / gd.DATASET / "dt=2026-09-02").glob("*.jsonl"))
+    lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in raw)
+    assert lines == 4
+
+
+@pytest.mark.parametrize("narrow", [
+    {"underlying": "QQQ"},
+    {"limit": 1},
+], ids=["underlying", "limit"])
+def test_a_narrower_hand_run_does_not_replace_the_full_file(
+    tmp_path, monkeypatch, narrow
+):
+    """--underlying replaces the ticker list and --limit cuts it, so such a
+    run covers less than the timer run. Replacing would drop SPY's bar."""
+    import pyarrow.parquet as pq
+
+    body = {"results": [_bar("SPY"), _bar("VIXY"), _bar("QQQ")]}
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+    _run(tmp_path, monkeypatch, body, dry_run=False, **narrow)
+
+    part = tmp_path / "clean" / gd.DATASET / "dt=2026-09-02"
+    tickers = [t for p in part.glob("*.parquet")
+               for t in pq.read_table(p).column("ticker").to_pylist()]
+    assert "SPY" in tickers
+    assert not (tmp_path / "_quarantine").exists()
+
+
+def test_an_all_run_does_not_replace_the_default_file(tmp_path, monkeypatch):
+    body = {"results": [_bar("SPY"), _bar("AAPL")]}
+    _run(tmp_path, monkeypatch, body, dry_run=False)
+    _run(tmp_path, monkeypatch, body, keep_all=True, dry_run=False)
+    assert not (tmp_path / "_quarantine").exists()

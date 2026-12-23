@@ -259,10 +259,12 @@ def test_surface_is_scheduled_after_the_atm_curve() -> None:
 
 def test_drift_check_r_is_override_not_the_curve(monkeypatch) -> None:
     """DRIFT_CHECK_R is optional; unset means the Treasury curve, not 0.04."""
-    from pricing.drift_check import DEFAULT_R, default_r
+    from pricing import drift_check
+    from pricing.drift_check import default_r
 
     monkeypatch.delenv("DRIFT_CHECK_R", raising=False)
-    assert DEFAULT_R == 0.04
+    # No hidden constant rate may come back as a fallback.
+    assert not hasattr(drift_check, "DEFAULT_R")
     assert default_r({}) is None
     knobs = (DOCS_DIR / "knobs.html").read_text()
     canary = (DOCS_DIR / "canary.html").read_text()
@@ -306,7 +308,12 @@ def test_latent_page_points_at_improvements() -> None:
     assert (REPO_ROOT / "IMPROVEMENTS.md").is_file()
     text = (DOCS_DIR / "latent.html").read_text()
     assert "IMPROVEMENTS.md" in text
-    assert "job_end" in text
+    # The open half-day pricing hole and the BLAS-pin hole must be listed.
+    assert "expiry_instant" in text
+    assert "blas_threads" in text
+    # The fixed cli.py reserved-key crash must not be listed as live again.
+    assert "crashes <code>job_end</code>" not in text
+    assert '<td class="job">ingest/common/cli.py</td>' not in text
     assert "massive-prune" in text
     assert "snapshot_sweep_all_chains" in text
     assert "fails the whole run" not in text

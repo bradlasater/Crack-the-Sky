@@ -34,8 +34,10 @@
 # doing; it is a thread count, not a core count, and does not become
 # machine-dependent on a smaller host. Element-wise numpy (the CRR trees in
 # drift_check) does not go through BLAS, so this costs the other jobs nothing.
-# `:=` leaves a deliberate override in place; the units never set it, so
-# scheduled runs always get 8.
+# `:=` only fills a variable that is not already set, so an override wins.
+# The units load .env through EnvironmentFile, so a count set there (or in the
+# caller's environment) beats this fallback: scheduled runs get 8 unless .env
+# sets a different value.
 : "${OMP_NUM_THREADS:=8}"
 : "${OPENBLAS_NUM_THREADS:=8}"
 : "${MKL_NUM_THREADS:=8}"
@@ -54,7 +56,28 @@ fi
 
 JOB="$1"
 shift
-LOCK="/tmp/massive-${JOB}.lock"
+# Locks live in a directory only this user can write. In world-writable /tmp,
+# under a predictable name, another local user could create or hold the file
+# first and make every run of the job skip. XDG_RUNTIME_DIR (/run/user/<uid>)
+# is set for systemd user services and for login sessions. It is used only
+# when this user owns it: a plain `su` keeps the previous user's value, and
+# locks there would fail or not be shared. If it is not usable, the script
+# tries /run/user/<uid> directly, then the cache path.
+# Changing this path moves the lock: during the deploy, a job run by hand and
+# a timer run could take different lock files and overlap. Deploy between
+# sessions, when no job is running. A shell without XDG_RUNTIME_DIR (cron,
+# `su`, some ssh commands) still finds /run/user/<uid> directly, so a job run
+# by hand there shares the timer's lock.
+# CTS_UID_RUN_DIR exists only so tests can point this step at a tmp dir.
+_uid_run="${CTS_UID_RUN_DIR:-/run/user/$(id -u)}"
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ]; then
+  LOCK_DIR="$XDG_RUNTIME_DIR/locks"
+elif [ -d "$_uid_run" ] && [ -O "$_uid_run" ]; then
+  LOCK_DIR="$_uid_run/locks"
+else
+  LOCK_DIR="$HOME/.cache/crack-the-sky/locks"
+fi
+LOCK="$LOCK_DIR/massive-${JOB}.lock"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Python jobs ping from ingest.common.cli.run_job. Bash jobs (prune) do not,
@@ -120,6 +143,13 @@ _hc_ping() {
     echo "warning: healthcheck ping failed" >&2
   return 0
 }
+
+# -m 700 applies only when mkdir creates the directory; the umask covers
+# the cache-path parents it may create on the way.
+if ! (umask 077 && mkdir -p -m 700 "$LOCK_DIR"); then
+  echo "error: cannot create lock directory $LOCK_DIR" >&2
+  exit 1
+fi
 
 # Hold the lock on this shell's fd 9, then run the command in this same
 # process. The command's exit status cannot be confused with "lock not taken".

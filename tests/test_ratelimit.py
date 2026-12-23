@@ -232,11 +232,6 @@ def test_in_process_bucket_honours_priority_too(monkeypatch) -> None:
 # its share. snapshot_sweep paginates ~173 requests per run, far more than the
 # ~14 tokens a reserve holds, so the guarantee has to survive the whole run.
 
-def _saturate(bucket, stop: threading.Event, priority: str) -> None:
-    while not stop.is_set():
-        bucket.acquire(priority=priority)
-
-
 def _bucket(kind: str, tmp_path, rate: float, burst: float):
     if kind == "in_process":
         return TokenBucket(rate=rate, burst=burst)

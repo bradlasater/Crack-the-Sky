@@ -7,9 +7,13 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from ingest.common import landing
+from ingest.schemas import SCHEMAS
+from marketdata.catalog import CatalogError, SchemaError
 from marketdata.opra import parse_opra
 from pricing.bsm import price as bsm_price
 from pricing.engine import crr_price
@@ -18,6 +22,8 @@ from pricing.from_market import (
     ChainCounts,
     ChainError,
     greeks_asof,
+    index_forwards,
+    latest_stamp_ns,
     main,
     year_fraction,
 )
@@ -533,7 +539,7 @@ def test_extra_schema_column_is_error(tmp_path: Path) -> None:
         "forwards",
         [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
     )
-    with pytest.raises(Exception, match="extra columns"):
+    with pytest.raises(SchemaError, match=r"option_snapshots: extra columns \['bonus'\], missing columns \[\]"):
         greeks_asof(DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPXW",))
 
 
@@ -649,6 +655,80 @@ def test_q_column_uses_the_resolved_rate_in_curve_mode(
     # American inverter uses; sigma accuracy is bounded by the tree, not the
     # solver, so the tolerance is looser than the European rows above.
     assert row["own_iv"] == pytest.approx(SIGMA, rel=1e-4)
+
+
+def test_curve_mode_reads_the_curve_under_data_root_not_the_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``greeks_asof(data_root=...)`` must price off THAT warehouse's curve.
+
+    ``resolve_r`` used to call ``rate_for(asof, T)`` without the data root,
+    so the curve always came from ``DATA_ROOT``. A staging run or a test
+    pointed at another root then read the wrong curve, or none at all.
+    """
+    root = tmp_path / "warehouse"
+    elsewhere = tmp_path / "env_root"
+    elsewhere.mkdir()
+    monkeypatch.setenv("DATA_ROOT", str(elsewhere))
+    landing.write_clean(
+        "treasury_yields",
+        DT,
+        [{"date": "2026-08-28", "yield_1_month": 5.00}],
+        job="rates_sync",
+        data_root=root,
+    )
+    last = _spy_last_american(n_steps=21)
+    _write(
+        root,
+        snap=[_spy_snap(last)],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    row = greeks_asof(
+        DT, ASOF_NS, r=None, data_root=root, roots=("SPY",), crr_steps=21
+    ).to_pylist()[0]
+    assert row["r"] == pytest.approx(0.05)
+
+
+def test_single_quote_helpers_take_data_root_for_the_curve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marketdata.types import Quote
+    from pricing.engine import EuropeanBSM
+    from pricing.from_market import (
+        greeks_quote,
+        implied_vol_quote,
+        price_quote,
+        resolve_r,
+    )
+
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "env_root"))
+    root = tmp_path / "warehouse"
+    landing.write_clean(
+        "treasury_yields",
+        DT,
+        [{"date": "2026-08-28", "yield_1_month": 5.00}],
+        job="rates_sync",
+        data_root=root,
+    )
+    contract = parse_opra(SPY)
+    quote = Quote(
+        contract=contract,
+        last=_spy_last(q=0.0),
+        day_close=None,
+        underlying_price=S_SPY,
+        asof_ns=ASOF_NS,
+        open_interest=None,
+    )
+    T = year_fraction(contract, ASOF_NS)
+    assert resolve_r(quote, None, T, data_root=root) == pytest.approx(0.05)
+    euro = EuropeanBSM()
+    px = price_quote(quote, sigma=SIGMA, q=0.0, engine=euro, data_root=root)
+    assert px == pytest.approx(_spy_last(q=0.0), rel=1e-12)
+    iv = implied_vol_quote(quote, q=0.0, data_root=root)
+    assert iv == pytest.approx(SIGMA, rel=1e-8)
+    cat = greeks_quote(quote, sigma=SIGMA, q=0.0, engine=euro, data_root=root)
+    assert cat.price == pytest.approx(px, rel=1e-12)
 
 
 def test_max_rows_does_not_starve_spy_after_spx_file(tmp_path: Path) -> None:
@@ -865,3 +945,225 @@ def test_below_intrinsic_rejects_are_counted_inside_uninvertible(tmp_path: Path)
     assert counts.n_uninvertible == 1
     assert counts.n_below_intrinsic == 1
     assert counts.n_stale == 0
+
+
+# ---------------------------------------------------------------------------
+# CLI with no --asof-ns: one as-of instant for the whole chain (B13)
+# ---------------------------------------------------------------------------
+
+
+def _cli_no_asof(tmp_path: Path, out: Path) -> int:
+    return main(
+        [
+            "--date", DT.isoformat(),
+            "--r", str(R),
+            "--roots", "SPXW",
+            "--data-root", str(tmp_path),
+            "--output", str(out),
+        ]
+    )
+
+
+def test_cli_without_asof_prices_at_the_latest_file_stamp(tmp_path: Path) -> None:
+    """With no --asof-ns, T and trade age are measured from one instant.
+
+    The quote's own stamp falls back to the trade time when there is no
+    underlying stamp (SPX has none on this tier), so pricing each row at its
+    own asof measured T from the trade and made every trade 0 minutes old.
+    The CLI now uses the newest snapshot/forwards file stamp it reads.
+    """
+    traded_ns = ASOF_NS - 30 * 60_000_000_000  # 30 min before the sweep
+    rec = _spxw_snap(_spxw_last(asof_ns=ASOF_NS))
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = traded_ns
+    _write(
+        tmp_path,
+        snap=[rec],
+        fwd=[forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    row = pq.read_table(out).to_pylist()[0]
+    assert row["asof_ns"] == ASOF_NS
+    assert row["T"] == pytest.approx(year_fraction(parse_opra(SPXW), ASOF_NS), rel=1e-12)
+    assert row["own_iv"] == pytest.approx(SIGMA, rel=1e-6)
+
+
+def test_cli_without_asof_ages_trades_against_the_file_stamp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A trade 3 h older than the sweep is stale, even with no --asof-ns."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 3 * HOUR_NS
+    _write(
+        tmp_path,
+        snap=[rec],
+        fwd=[forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    assert _cli_no_asof(tmp_path, tmp_path / "greeks.parquet") == 1
+    assert "stale=1" in capsys.readouterr().err
+
+
+def test_cli_default_asof_covers_a_forwards_file_written_after_the_snapshot(
+    tmp_path: Path,
+) -> None:
+    """The sweep writes forwards a few ms after the snapshot file. The
+    default as-of is the newest stamp across both, so the newest forwards
+    file is still read, exactly as before."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 60_000_000_000
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-SPX-{ASOF_MS}.parquet"),
+        "option_snapshots",
+        [rec],
+    )
+    write_records(
+        partition_path(tmp_path, "forwards", DT, f"snapshot_sweep-SPX-{ASOF_MS + 7}.parquet"),
+        "forwards",
+        [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    row = pq.read_table(out).to_pylist()[0]
+    assert row["asof_ns"] == (ASOF_MS + 7) * 1_000_000
+
+
+def test_cli_default_asof_ignores_files_of_roots_not_asked_for(tmp_path: Path) -> None:
+    """``--roots SPXW`` takes its as-of from SPX files only. A SPY sweep
+    that landed 20 minutes later must not age the SPX trades (the stale
+    filter would then drop the only row and exit 1). The real sweep labels
+    the index file ``I:SPX``, so that spelling must match SPXW too."""
+    rec = _spxw_snap(_spxw_last())
+    rec["underlying_last_updated_ns"] = None
+    rec["last_trade_sip_timestamp_ns"] = ASOF_NS - 60_000_000_000
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-I:SPX-{ASOF_MS}.parquet"),
+        "option_snapshots",
+        [rec],
+    )
+    later_ms = ASOF_MS + 20 * 60 * 1000
+    spy = dict(rec)
+    spy["ticker"] = "O:SPY260918C00500000"
+    spy["underlying_ticker"] = "SPY"
+    write_records(
+        partition_path(tmp_path, "option_snapshots", DT, f"snapshot_sweep-SPY-{later_ms}.parquet"),
+        "option_snapshots",
+        [spy],
+    )
+    write_records(
+        partition_path(tmp_path, "forwards", DT, f"snapshot_sweep-I:SPX-{ASOF_MS}.parquet"),
+        "forwards",
+        [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)],
+    )
+    assert latest_stamp_ns(DT, tmp_path) == later_ms * 1_000_000
+    assert latest_stamp_ns(DT, tmp_path, ("SPXW",)) == ASOF_NS
+    assert latest_stamp_ns(DT, tmp_path, ("SPY",)) == later_ms * 1_000_000
+    with pytest.raises(CatalogError, match=r"^no stamped snapshot or forwards file for 2026-.* \(roots VIX\)$"):
+        latest_stamp_ns(DT, tmp_path, ("VIX",))
+
+    out = tmp_path / "greeks.parquet"
+    assert _cli_no_asof(tmp_path, out) == 0
+    rows = pq.read_table(out).to_pylist()
+    assert [row["asof_ns"] for row in rows] == [ASOF_NS]
+
+
+# ---------------------------------------------------------------------------
+# index_forwards guards
+# ---------------------------------------------------------------------------
+
+
+def _forwards_table(*rows: dict) -> pa.Table:
+    schema = SCHEMAS["forwards"]
+    return pa.Table.from_pylist(
+        [{f.name: r.get(f.name) for f in schema} for r in rows], schema=schema
+    )
+
+
+def test_index_forwards_keys_on_canonical_underlying_and_expiry() -> None:
+    out = index_forwards(_forwards_table(
+        forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX),
+        forward_row(underlying="SPY", expiry=EXPIRY, forward=S_SPY),
+    ))
+    assert set(out) == {("SPX", date(2026, 9, 18)), ("SPY", date(2026, 9, 18))}
+    assert out[("SPX", date(2026, 9, 18))].forward == F_SPX
+
+
+def test_index_forwards_rejects_a_row_with_no_underlying() -> None:
+    with pytest.raises(ChainError, match="^forwards row missing underlying_ticker$"):
+        index_forwards(_forwards_table(forward_row(underlying="", expiry=EXPIRY)))
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_index_forwards_rejects_a_non_positive_or_non_finite_forward(bad: float) -> None:
+    with pytest.raises(ChainError, match=r"^invalid forward .* for SPX 2026-09-18$"):
+        index_forwards(_forwards_table(
+            forward_row(underlying="I:SPX", expiry=EXPIRY, forward=bad)
+        ))
+
+
+def test_index_forwards_rejects_duplicates_across_spellings() -> None:
+    """I:SPX and SPX are one underlier, so two rows for one expiry clash."""
+    with pytest.raises(ChainError, match="^duplicate forward for SPX 2026-09-18$"):
+        index_forwards(_forwards_table(
+            forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX),
+            forward_row(underlying="SPX", expiry=EXPIRY, forward=F_SPX + 1.0),
+        ))
+
+
+def test_index_forwards_rejects_an_empty_table() -> None:
+    with pytest.raises(ChainError, match="^no valid forwards rows$"):
+        index_forwards(_forwards_table())
+
+
+# ---------------------------------------------------------------------------
+# American price at intrinsic: the inverter returns 0.0, the chain refuses it
+# ---------------------------------------------------------------------------
+
+SPY_DEEP_PUT = "O:SPY260918P00650000"
+
+
+def _deep_itm_spy_put_at_intrinsic() -> dict:
+    """SPY 650 put with spot 500: exercised now on the tree, so its price is
+    K - S at every sigma and no vol reproduces it."""
+    rec = snapshot_row(
+        SPY_DEEP_PUT, strike=650.0, expiry=EXPIRY, underlying="SPY", cp="put"
+    )
+    rec["underlying_price"] = S_SPY
+    rec["last_trade_price"] = 650.0 - S_SPY
+    rec["day_close"] = 650.0 - S_SPY
+    return rec
+
+
+def test_american_put_at_intrinsic_raises_with_the_zero_iv_message(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        snap=[_deep_itm_spy_put_at_intrinsic()],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    with pytest.raises(ValueError) as exc:
+        greeks_asof(DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPY",), crr_steps=21)
+    assert str(exc.value) == (
+        f"{SPY_DEEP_PUT}: inverted IV is 0.0; engines require sigma > 0 "
+        "(price at the intrinsic bound)"
+    )
+
+
+def test_american_put_at_intrinsic_is_skipped_as_uninvertible_not_below(tmp_path: Path) -> None:
+    last = _spy_last_american(n_steps=21)
+    _write(
+        tmp_path,
+        snap=[_spy_snap(last), _deep_itm_spy_put_at_intrinsic()],
+        fwd=[forward_row(underlying="SPY", expiry=EXPIRY, forward=_spy_forward(), asof_ns=ASOF_NS)],
+        underlying="SPY",
+    )
+    counts = ChainCounts()
+    table = greeks_asof(
+        DT, ASOF_NS, r=R, data_root=tmp_path, roots=("SPY",), crr_steps=21,
+        uninvertible="skip", counts=counts,
+    )
+    assert [row["ticker"] for row in table.to_pylist()] == [SPY]
+    assert counts.n_uninvertible == 1
+    assert counts.n_below_intrinsic == 0

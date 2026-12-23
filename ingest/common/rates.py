@@ -118,7 +118,8 @@ def load_curve(
     already works around it by hoisting the curve out of its expiry loop, and
     its docstring records what that was worth: a full-history backfill went
     from ~63 minutes to a few. Caching here fixes the rest of the callers
-    without each having to know.
+    without each having to know. Under that, the parsed history is kept per
+    data root (see ``_HISTORY``), so a new date does not re-read the files.
 
     The cache is per process and every consumer is a short-lived job, so a
     curve landed by ``rates_sync`` mid-run is picked up by the next one.
@@ -135,10 +136,20 @@ def load_curve(
 def clear_curve_cache() -> None:
     """Drop the memoised curves. Call after landing a new ``treasury_yields``."""
     _load_curve_cached.cache_clear()
+    _HISTORY.clear()
 
 
-@lru_cache(maxsize=64)
-def _load_curve_cached(want: str, data_root: str) -> RateCurve:
+# Parsed treasury_yields history per data root: (file signature, sorted
+# dates, the row kept for each date). The per-date memo above only helps
+# when the same date is asked for again; an archive rebuild asks for a new
+# date every session, and each one re-read the whole history (~0.12 s a date
+# on the 1962+ file set). The signature is every file's path, mtime and
+# size, so a curve landed or rewritten mid-process is picked up the next
+# time a new date is looked up, exactly as the full re-read did.
+_HISTORY: dict[str, tuple[tuple[tuple[str, int, int], ...], list[str], list[dict[str, Any]]]] = {}
+
+
+def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]]]:
     import pyarrow.parquet as pq
 
     root = Path(data_root) / "clean" / DATASET
@@ -153,16 +164,37 @@ def _load_curve_cached(want: str, data_root: str) -> RateCurve:
     # hold 1962 rows while an older one holds last week's curve. Stopping at
     # the first partition with any match would then return a decades-stale
     # curve for a current quote.
-    best: dict[str, Any] | None = None
-    for part in sorted(root.glob("dt=*")):
-        for path in sorted(part.glob("*.parquet")):
-            for row in pq.read_table(path).to_pylist():
-                d = str(row.get("date") or "")
-                if d and d <= want and (best is None or d > str(best.get("date"))):
-                    best = row
-    if best is None:
+    files = [path for part in sorted(root.glob("dt=*")) for path in sorted(part.glob("*.parquet"))]
+    signature = tuple(
+        (str(path), st.st_mtime_ns, st.st_size) for path in files for st in (path.stat(),)
+    )
+    cached = _HISTORY.get(data_root)
+    if cached is not None and cached[0] == signature:
+        return cached[1], cached[2]
+
+    # Tie rule: when two rows carry the same date, the first one in
+    # partition, file and row order wins (the old scan replaced its best
+    # row only on a strictly later date).
+    by_date: dict[str, dict[str, Any]] = {}
+    for path in files:
+        for row in pq.read_table(path).to_pylist():
+            d = str(row.get("date") or "")
+            if d and d not in by_date:
+                by_date[d] = row
+    dates = sorted(by_date)
+    rows = [by_date[d] for d in dates]
+    _HISTORY[data_root] = (signature, dates, rows)
+    return dates, rows
+
+
+@lru_cache(maxsize=64)
+def _load_curve_cached(want: str, data_root: str) -> RateCurve:
+    dates, rows = _history(data_root)
+    # Newest date at or before ``want``; plain string order, as before.
+    i = bisect.bisect_right(dates, want)
+    if i == 0:
         raise RateCurveError(f"no {DATASET} row at or before {want}")
-    return RateCurve.from_row(best)
+    return RateCurve.from_row(rows[i - 1])
 
 
 def rate_for(

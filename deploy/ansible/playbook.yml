@@ -123,6 +123,20 @@
         - daemon-reload user units
       tags: [timers]
 
+    - name: Boot catch-up unit for the websocket capture
+      ansible.builtin.template:
+        src: massive-ws-boot-catchup.service.j2
+        dest: "{{ user_unit_dir }}/massive-ws-boot-catchup.service"
+        mode: "0644"
+      notify:
+        - daemon-reload user units
+      tags: [timers]
+
+    - name: Boot catch-up enabled (not started -- it is for the next boot)
+      ansible.builtin.command: systemctl --user enable massive-ws-boot-catchup.service
+      changed_when: false
+      tags: [timers]
+
     - name: Job timers enabled and started
       # Idempotent state assertion; the box.yml "Timer drift" step verifies the
       # rendered files and that every timer is loaded.

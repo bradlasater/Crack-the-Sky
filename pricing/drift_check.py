@@ -10,14 +10,30 @@ ATM names (``|K/F − 1| ≤ atm_pct``, default 5%):
   Sigma is inverted with that same engine, so the residual is solver
   tolerance, not a market-data check. The bands track ``CHAIN_CRR_STEPS``
   (issue #43).
-* European put–call pairs: ``Γ_call ≈ Γ_put``, ``vega_call ≈ vega_put``,
-  and put–call parity on day-close quotes vs ``S e^{-qT} − K e^{-rT}``
-  (PCP is skipped when either leg carries a last-trade price, which may
-  come from a different moment in the session than its pair)
+* European put–call pairs: put–call parity on day-close quotes vs
+  ``S e^{-qT} − K e^{-rT}`` (PCP is skipped when either leg carries a
+  last-trade price, which may come from a different moment in the session
+  than its pair), and a leg-input check (``gamma_pair`` / ``vega_pair``):
+  gamma and vega are recomputed at one shared sigma from each leg's own
+  S, T, r and q. That check fires only when the two legs carry different
+  inputs; it cannot see a pricing error, because the shared sigma makes
+  the two values equal by construction whenever the inputs agree.
+* Stored pair greeks (report-only, see :data:`PAIR_GREEKS_GATE`): the
+  stored ``own_gamma`` and ``own_vega`` of the call against the put. For
+  European options with the same S, K, T, r and q, put–call parity
+  ``C − P = S e^{-qT} − K e^{-rT}`` is linear in S and does not depend on
+  sigma, so ``Γ_call = Γ_put`` and ``vega_call = vega_put`` at the same
+  sigma, for any r and q. Both legs of a pair share one expiry, so they
+  share T, the curve rate r and the forward-implied q (Black-76 rows have
+  q = 0 on both). Each leg's stored greeks use that leg's own inverted
+  sigma, so a mismatch means the two prices imply different vols (prints
+  from different moments, a stale leg, a wrong forward) or the engine
+  treats calls and puts differently. The result is written to the report
+  as ``pair_greeks`` and logged, but does not yet count toward pass/fail.
 
 Far-OTM ticks are not the trigger. The job FAILs when the median reprice
 error exceeds its band, or when more than ``fail_frac`` of ATM names fail
-identities — the same median / fraction philosophy as before.
+identities: one bad print cannot fail the run, a broken engine does.
 
 Vendor diffs are **diagnostic**. When vendor IV/greeks are present they are
 unit-aligned (theta ``× 365``, vega ``× 100``) and written into the report.
@@ -30,6 +46,15 @@ as-of) are skipped before inversion and reported as ``stale`` in the report
 counts; below-intrinsic rejects are reported as ``below_intrinsic`` inside
 the ``uninvertible`` tally, so a jump in either is visible in the daily log
 line without digging (issue #44).
+
+The default as-of is 40 minutes after the close: 16:40 ET on a full session,
+13:40 ET on a half day. With a fixed 16:40, every print on a half day is
+hours old, so the stale filter drops the whole chain and the run FAILs with
+"no contracts priced". That happened on 2026-11-27. Contracts that expire on
+the half day settled at 13:00, so they are counted as ``expired``. Half days
+come from ``_meta/holidays.json``, which keeps only current and future dates.
+A later re-run of an old half day therefore needs ``--cutoff-et 13:40``, and
+it still prices that day's expiries as live.
 
 Off-ATM, the canary consumes the landed ``vol_surface`` SVI slice params
 instead of refitting: for a fixed log-moneyness grid on the OTM halves
@@ -49,15 +74,16 @@ the drift this consumer exists for.
 Still fail-loud for: no snapshots, schema errors, foreign roots, empty
 allowlisted root, too few ATM names to test identities.
 
-Cron bounds
------------
+Run-time bounds
+---------------
 SPY CRR is limited with ``--spy-atm-pct`` (default 5%) and ``--max-rows``
 (default 400, CRR rows only — not a global chain cap). Combined with
 ``--atm-pct``, only the ATM slice is inverted.
 ``--r`` defaults to ``DRIFT_CHECK_R``; with neither set, the rate comes from
 the landed Treasury curve (:mod:`ingest.common.rates`), interpolated to each
-contract's own maturity. ``DEFAULT_R`` remains only as the fallback for a box
-where ``rates_sync`` has never run.
+contract's own maturity. There is no fallback rate: on a box where
+``rates_sync`` has never run, every row fails to resolve a rate, is counted
+as ``uninvertible`` and skipped, and the canary FAILs (no contracts priced).
 
 Run: ``python -m pricing.drift_check [--date YYYY-MM-DD]``
 """
@@ -73,7 +99,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -85,7 +111,12 @@ from ingest.common import config as _config
 from ingest.common.cli import healthcheck_slug, ping
 from ingest.common.landing import meta_path
 from ingest.common.logging_utils import get_run_logger
-from ingest.common.market_gate import previous_trading_day, require_trading_day, today_et
+from ingest.common.market_gate import (
+    market_close_et,
+    previous_trading_day,
+    require_trading_day,
+    today_et,
+)
 from marketdata.catalog import CatalogError, SchemaError
 from marketdata.opra import ALLOWED_ROOTS
 from marketdata.validate import narrow_roots
@@ -115,7 +146,8 @@ ET = ZoneInfo("America/New_York")
 
 # Last snapshot at or before this clock time (EOD sweep is 16:35 ET).
 DEFAULT_CUTOFF_ET = "16:40"
-DEFAULT_R = 0.04
+# The same cutoff measured from the close, so that it moves with an early one.
+CUTOFF_AFTER_CLOSE = timedelta(minutes=40)
 DEFAULT_ATM_PCT = 0.05
 DEFAULT_SPY_ATM_PCT = 0.05
 DEFAULT_MAX_ROWS = 400
@@ -128,6 +160,20 @@ VENDOR_VEGA_TO_PER_1 = 100.0
 
 CORE_GREEKS: tuple[str, ...] = ("iv", "delta", "vega", "gamma", "theta")
 PASS, FAIL = "PASS", "FAIL"
+
+# The stored-greek pair check (call vs put own_gamma / own_vega) runs in
+# report-only mode first: it is stricter than anything the canary checked
+# before and could go red on real data, so the owner wants a week of reports
+# before it can fail the job. While False, its hits are written to the
+# report's ``pair_greeks`` block and the ``drift`` log line only. To make it
+# gate, set this to True (or pass ``Thresholds(pair_greeks_gate=True)``):
+# a pair that breaks either band then counts as an identity failure for both
+# legs, exactly like a PCP break, and feeds the ``fail_frac`` rule.
+PAIR_GREEKS_GATE = False
+
+# Cap on the pair labels listed in the report, so a bad day cannot write a
+# report the size of the chain.
+PAIR_GREEKS_LIST_MAX = 10
 
 # Off-ATM surface consumer: log-moneyness grid on the OTM halves the surface
 # fits (puts below, calls above), at the slices nearest these DTE targets.
@@ -162,6 +208,7 @@ class Thresholds:
     reprice_abs: float = 1e-3
     reprice_rel: float = 0.0
     reprice_median_abs: float = 1e-4
+    # Used by both the leg-input check and the stored-greek pair check.
     gamma_pair_abs: float = 0.002
     gamma_pair_rel: float = 0.35
     vega_pair_abs: float = 10.0
@@ -175,6 +222,7 @@ class Thresholds:
     fail_frac: float = DEFAULT_FAIL_FRAC
     min_compare: int = DEFAULT_MIN_COMPARE
     atm_pct: float = DEFAULT_ATM_PCT
+    pair_greeks_gate: bool = PAIR_GREEKS_GATE
 
 
 DEFAULT_THRESHOLDS = Thresholds()
@@ -199,6 +247,15 @@ class DriftReport:
     beyond_by_identity: dict[str, int] = field(default_factory=dict)
     vendor_compare_skipped: bool = False
     surface_check: dict[str, Any] | None = None
+    # Stored call-vs-put greek check; see PAIR_GREEKS_GATE. Keys: gating,
+    # compared, gamma_beyond, vega_beyond, beyond_pairs (first
+    # PAIR_GREEKS_LIST_MAX "root expiry strike" labels), and
+    # max_rel_gamma_gap / max_rel_vega_gap (largest |call - put| / larger
+    # value over the compared pairs, None when none were compared). The gaps
+    # are there to calibrate the bands during the report-only period: at SPX
+    # levels ATM gamma is ~1e-3, below gamma_pair_abs, so the gamma band
+    # cannot fire there until it is retuned.
+    pair_greeks: dict[str, Any] | None = None
     thresholds: dict[str, Any] = field(default_factory=dict)
     units: dict[str, Any] = field(default_factory=dict)
     spy_atm_pct: float | None = None
@@ -332,7 +389,10 @@ def _bsm_gamma_vega(
 
     Returns ``None`` when any required input is missing or non-positive.
     Gamma and vega are independent of the call/put flag, so the same value
-    is returned regardless of which side the row represents.
+    is returned regardless of which side the row represents. This is why
+    the leg-input check built on it can only see legs whose S, T, r or q
+    differ; the stored-greek check in :func:`evaluate_drift` is the one
+    that sees the prices.
     """
     spot = _opt(row.get("S"))
     strike = _opt(row.get("strike"))
@@ -351,6 +411,42 @@ def _bsm_gamma_vega(
         return float(g.gamma), float(g.vega)
     except (ValueError, KeyError):
         return None
+
+
+def _stored_pair_greeks_beyond(
+    call: Mapping[str, Any],
+    put: Mapping[str, Any],
+    thresholds: Thresholds,
+    tally: dict[str, Any],
+) -> bool:
+    """Compare the call's stored own_gamma/own_vega with the put's.
+
+    Updates ``tally`` (the report's ``pair_greeks`` block) and returns True
+    when either greek is outside its pair band. A pair with a missing value
+    on either leg is not compared.
+    """
+    gamma_c, gamma_p = _opt(call.get("own_gamma")), _opt(put.get("own_gamma"))
+    vega_c, vega_p = _opt(call.get("own_vega")), _opt(put.get("own_vega"))
+    if gamma_c is None or gamma_p is None or vega_c is None or vega_p is None:
+        return False
+    tally["compared"] += 1
+    gamma_hit = beyond_band(
+        gamma_c, gamma_p, thresholds.gamma_pair_abs, thresholds.gamma_pair_rel
+    )
+    vega_hit = beyond_band(
+        vega_c, vega_p, thresholds.vega_pair_abs, thresholds.vega_pair_rel
+    )
+    tally["gamma_beyond"] += int(gamma_hit)
+    tally["vega_beyond"] += int(vega_hit)
+    for name, a, b in (("max_rel_gamma_gap", gamma_c, gamma_p), ("max_rel_vega_gap", vega_c, vega_p)):
+        gap = abs(a - b) / max(abs(a), abs(b), 1e-12)
+        if tally[name] is None or gap > tally[name]:
+            tally[name] = gap
+    if (gamma_hit or vega_hit) and len(tally["beyond_pairs"]) < PAIR_GREEKS_LIST_MAX:
+        key = _pair_key(call)
+        if key is not None:
+            tally["beyond_pairs"].append(f"{key[0]} {key[1]} {key[2]:g}")
+    return gamma_hit or vega_hit
 
 
 def _pcp_rhs(row: Mapping[str, Any]) -> float | None:
@@ -536,11 +632,23 @@ def evaluate_drift(
     pairs = atm_pairs(atm)
     n_euro_pairs = 0
     pair_failed: set[int] = set()
+    pair_greeks: dict[str, Any] = {
+        "gating": bool(thresholds.pair_greeks_gate),
+        "compared": 0,
+        "gamma_beyond": 0,
+        "vega_beyond": 0,
+        "beyond_pairs": [],
+        "max_rel_gamma_gap": None,
+        "max_rel_vega_gap": None,
+    }
     for call, put in pairs:
         if not (_is_european_row(call) and _is_european_row(put)):
             continue
         n_euro_pairs += 1
         hit = False
+        if _stored_pair_greeks_beyond(call, put, thresholds, pair_greeks):
+            hit = bool(thresholds.pair_greeks_gate)
+        # Leg-input check: one sigma for both legs, each leg's own S, T, r, q.
         iv_c, iv_p = _own(call, "iv"), _own(put, "iv")
         if iv_c is not None and iv_p is not None:
             sigma_shared = (iv_c + iv_p) / 2.0
@@ -701,6 +809,7 @@ def evaluate_drift(
         beyond_by_greek=beyond_by_greek,
         beyond_by_identity=beyond_by_identity,
         vendor_compare_skipped=vendor_compare_skipped,
+        pair_greeks=pair_greeks,
         thresholds=asdict(thresholds),
         units={
             "own": {"vega": "per_1.00", "theta": "per_year"},
@@ -714,7 +823,10 @@ def evaluate_drift(
             },
             "identities": {
                 "reprice": "market_price vs own_price (CRR for American, BSM for European)",
-                "pairs": "european Γ_call≈Γ_put, vega_call≈vega_put, PCP",
+                "pairs": "european PCP; gamma_pair/vega_pair = one-sigma "
+                         "check of the legs' S, T, r, q",
+                "pair_greeks": "stored own_gamma/own_vega, call vs put "
+                               "(report-only unless thresholds.pair_greeks_gate)",
             },
         },
         spy_atm_pct=spy_atm_pct,
@@ -722,6 +834,13 @@ def evaluate_drift(
         max_trade_age_min=max_trade_age_min,
         generated_at=datetime.now(ET).isoformat(timespec="seconds"),
     )
+
+
+def default_cutoff_et(
+    dt: date, data_root: str | os.PathLike[str] | None = None
+) -> str:
+    """``HH:MM`` ET cutoff for ``dt``: 16:40, or 13:40 on an early close."""
+    return (market_close_et(dt, data_root) + CUTOFF_AFTER_CLOSE).strftime("%H:%M")
 
 
 def cutoff_asof_ns(dt: date, cutoff_et: str = DEFAULT_CUTOFF_ET) -> int:
@@ -773,6 +892,7 @@ def _render(report: DriftReport) -> str:
         f"stale={report.counts.get('stale')}  "
         f"otm={report.counts.get('otm')}",
         f"      beyond_by_identity={report.beyond_by_identity}",
+        f"      pair_greeks={report.pair_greeks}",
         f"      beyond_by_greek={report.beyond_by_greek}",
         f"      units: vendor theta * {VENDOR_THETA_TO_YEAR:g} (day→year), "
         f"vendor vega * {VENDOR_VEGA_TO_PER_1:g} (1%→1.00)",
@@ -805,11 +925,13 @@ def _get(name: str, default: str | None = None, file_vals: Mapping[str, str] | N
 def default_r(file_vals: Mapping[str, str] | None = None) -> float | None:
     """Explicit DRIFT_CHECK_R, else None so the Treasury curve is used.
 
-    Returning None rather than DEFAULT_R is the point: the curve is the whole
-    reason the rates warehouse exists, and a constant here would keep the
-    scheduled canary pricing at 4% no matter what the short end is doing.
-    DEFAULT_R survives only as the documented fallback when no curve has been
-    landed yet.
+    Returning None rather than a constant is the point: the curve is the
+    whole reason the rates warehouse exists, and a constant here would keep
+    the scheduled canary pricing at one rate no matter what the short end
+    is doing. There is no fallback rate when no curve has been landed: each row
+    then fails to resolve a rate and is skipped as uninvertible, and the run
+    FAILs with no contracts priced. That is deliberate, since a silently
+    substituted rate is invisible in every IV.
     """
     raw = _get("DRIFT_CHECK_R", None, file_vals)
     if raw is None or raw == "":
@@ -865,7 +987,7 @@ def run_drift(
     r: float | None,
     data_root: str | os.PathLike[str] | None,
     asof_ns: int | None = None,
-    cutoff_et: str = DEFAULT_CUTOFF_ET,
+    cutoff_et: str | None = None,
     roots: tuple[str, ...] = ALLOWED_ROOTS,
     crr_steps: int = CHAIN_CRR_STEPS,
     spy_atm_pct: float | None = DEFAULT_SPY_ATM_PCT,
@@ -879,6 +1001,8 @@ def run_drift(
 ) -> DriftReport:
     """Load as-of chain, run identity checks, attach vendor diagnostics.
 
+    ``cutoff_et=None`` means :func:`default_cutoff_et` for ``dt``.
+
     ``surface_date`` is the session whose landed ``vol_surface`` the off-ATM
     check reads. Default: the previous trading day -- the surface build runs
     12:15 for the prior session, so session ``dt``'s own partition does not
@@ -888,6 +1012,8 @@ def run_drift(
     thr = thresholds or DEFAULT_THRESHOLDS
     if thresholds is None or thresholds.atm_pct != atm_pct:
         thr = Thresholds(**{**asdict(thr), "atm_pct": atm_pct})
+    if cutoff_et is None:
+        cutoff_et = default_cutoff_et(dt, data_root)
     if asof_ns is None:
         asof_ns = cutoff_asof_ns(dt, cutoff_et)
     max_trade_age_ns = (
@@ -910,6 +1036,7 @@ def run_drift(
         max_trade_age_ns=max_trade_age_ns,
         counts=counts,
         european_iv=european_iv,
+        session_close_ns=int(market_close_et(dt, data_root).timestamp() * 1e9),
     )
     report = evaluate_drift(
         table,
@@ -953,8 +1080,8 @@ def _alert_fail(
 
 
 def _iso_date(value: str) -> date:
-    """argparse ``type=`` for --date: exit 2 (cron mail), not a bare traceback
-    after the /start ping that never happened."""
+    """argparse ``type=`` for --date: exit 2 with a usage message, not a bare
+    traceback after the /start ping that never happened."""
     try:
         return date.fromisoformat(value)
     except ValueError as exc:
@@ -983,8 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--cutoff-et",
-        default=DEFAULT_CUTOFF_ET,
-        help=f"HH:MM America/New_York; last file at or before this clock (default {DEFAULT_CUTOFF_ET})",
+        default=None,
+        help=(
+            "HH:MM America/New_York; last file at or before this clock "
+            f"(default: 40 minutes after the close, so {DEFAULT_CUTOFF_ET}, "
+            "or 13:40 on an early close)"
+        ),
     )
     parser.add_argument(
         "--r",
@@ -1075,7 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
     ping(ping_url, "/start", autocreate)
     # ``cli.run_job`` guarantees exactly one terminal event and one terminal
     # ping per run. This job does not go through it, and the exception
-    # taxonomy caught below is narrow: on 2026-09-01 the 17:00 cron run logged
+    # taxonomy caught below is narrow: on 2026-09-01 the 17:00 scheduled run logged
     # ``job_start`` and then nothing at all -- no job_end, no job_error, no
     # ping -- because whatever ended it was outside that taxonomy. A canary
     # that can die without saying so is not a canary, so every exit path from
@@ -1100,13 +1231,16 @@ def main(argv: list[str] | None = None) -> int:
                     ping(ping_url, "", autocreate, body=f"{JOB} skipped (not a trading day)")
                     return 0
                 raise
+        cutoff_et = args.cutoff_et
+        if cutoff_et is None:
+            cutoff_et = default_cutoff_et(dt, data_root)
 
         logger.log(
             "job_start",
             job=JOB,
             date=dt.isoformat(),
             r=r,
-            cutoff_et=args.cutoff_et,
+            cutoff_et=cutoff_et,
             spy_atm_pct=args.spy_atm_pct,
             atm_pct=args.atm_pct,
             max_rows=args.max_rows,
@@ -1117,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
             r=r,
             data_root=data_root,
             asof_ns=args.asof_ns,
-            cutoff_et=args.cutoff_et,
+            cutoff_et=cutoff_et,
             roots=roots,
             crr_steps=args.crr_steps,
             spy_atm_pct=args.spy_atm_pct,

@@ -132,10 +132,12 @@ backtest reproducible only while both are recorded.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import math
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -144,8 +146,8 @@ from typing import Any
 import numpy as np
 from scipy.optimize import Bounds, NonlinearConstraint, least_squares, minimize, minimize_scalar
 
-from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
+from ingest.common import landing
+from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import load_curve, rate_for
@@ -156,6 +158,7 @@ from pricing.daycount import (
     DayCountStampError,
     discount_year_fraction,
     hybrid_for,
+    is_am_settled,
     require_daycount_stamps,
 )
 from pricing.term_structure import (
@@ -613,7 +616,7 @@ class SliceFit:
 
 def fit_slice(
     ks: Any, ws: Any,
-    floor: Any = None, cal_grid: np.ndarray | None = None,
+    floor: Slice | SliceFit | None = None, cal_grid: np.ndarray | None = None,
     w_floor: np.ndarray | None = None,
 ) -> SliceFit:
     """Raw-SVI fit of one expiry's total variances; loud on thin input.
@@ -997,7 +1000,7 @@ def build_surfaces(
     d: date,
     roots: tuple[str, ...] = SURFACE_ROOTS,
     data_root: Path | str | None = None,
-    rate_fn: Any = None,
+    rate_fn: Callable[[date, float], float] | None = None,
     daycount: DayCount = DEFAULT_DAYCOUNT,
 ) -> dict[str, Surface]:
     """One Surface per root for a session; pure, so it is testable.
@@ -1007,7 +1010,10 @@ def build_surfaces(
     SURFACE_ROOTS are refused rather than fit under the wrong model.
     ``daycount`` decides vol time only -- the rate tenor is money time and
     stays ACT/365 whatever is passed. It also sets the T the calendar-arbitrage
-    guard chains on, so every slice in one fit must share it.
+    guard chains on, so every slice in one fit must share it. Vol time runs to
+    the root's settlement: an SPX slice stops at the opening settlement and
+    gets one session less than the SPXW slice on the same date. One surface
+    holds one root, so its slices never mix the two.
     """
     bad = [r for r in roots if r not in SURFACE_ROOTS]
     if bad:
@@ -1015,7 +1021,7 @@ def build_surfaces(
             f"surface fits the European index roots {SURFACE_ROOTS}, got {bad}"
         )
     if rate_fn is None:
-        def rate_fn(as_of: date, T: float) -> float:  # noqa: ANN001
+        def rate_fn(as_of: date, T: float) -> float:
             return rate_for(as_of, T, data_root)
 
     # One pin for the whole session: every slice in the fit runs under the
@@ -1033,6 +1039,9 @@ def build_surfaces(
 
         forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
         legs = _legs_by_expiry(chain)
+        # SPX monthlies settle at the open and SPXW weeklies at the close, so
+        # the two roots get different vol time for the same expiry date.
+        am = is_am_settled(root)
 
         # Two passes. The first computes each expiry's filtered OTM points,
         # which decides eligibility (>= MIN_STRIKES; thin expiries are skipped
@@ -1049,7 +1058,7 @@ def build_surfaces(
             # curve's, for the same reason.
             if dte <= 0:
                 continue
-            T = daycount.year_fraction(d, expiry)
+            T = daycount.year_fraction(d, expiry, am_settled=am)
             # dte > 0 stops implying T > 0 once vol time is a session count:
             # a span every day of which is a closure counts zero sessions.
             # 2025-01-09, the day of mourning for President Carter, does it
@@ -1060,7 +1069,7 @@ def build_surfaces(
             # than a floor, which would invent vol time the calendar denies.
             if T <= 0:
                 continue
-            stamp = daycount.name_for(d, expiry)
+            stamp = daycount.name_for(d, expiry, am_settled=am)
             F = float(fwd["forward"])
             r = _rate_for_expiry(expiry)
             ks, ws = _expiry_points(F, T, r, legs.get(fwd["expiration_date"], {}))
@@ -1200,16 +1209,11 @@ def build_session(
 def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     """Write one session's rows, replacing this job's previous output.
 
-    Same replace-not-append contract as term_structure.write_rows: write_clean
-    is append-only, so snapshot the prior files, write, then quarantine only
-    the snapshot -- a retry must not leave a partition double-counting every
-    (date, root, expiry) key.
+    Same replace-not-append contract as term_structure.write_rows: a retry
+    must not leave a partition that counts every (date, root, expiry) key
+    twice.
     """
-    prior = landing.clean_files(DATASET, d, JOB, settings.data_root)
-    path = landing.write_clean(DATASET, d, rows, job=JOB, data_root=settings.data_root)
-    if prior:
-        landing.quarantine_prior(DATASET, d, JOB, settings.data_root, only=prior)
-    return path
+    return landing.replace_clean(DATASET, d, rows, JOB, settings.data_root)
 
 
 def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
@@ -1251,7 +1255,9 @@ def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
     return Surface.from_rows(filtered)
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     roots = tuple(parse_underlyings(args.underlying, list(SURFACE_ROOTS)))
 
@@ -1305,18 +1311,17 @@ def main(argv: list[str] | None = None) -> int:
 
     Uses ``cli.run_job`` for the same reason term_structure does: the JSONL
     run log, the trading-day gate and the Healthchecks wiring come with it.
-    ``--date`` defaults to the previous trading day so the Tue-Sat cron line
-    needs no arguments and so a Saturday run gates on Friday's session, the
-    same convention ``term_structure`` and ``coverage_audit`` follow.
+    ``--date`` is chosen exactly as in ``term_structure``: the previous
+    trading day on the configured DATA_ROOT's calendar (``.env`` included),
+    unless ``--date D`` or ``--date=D`` is given.
 
     Bulk history does *not* come through here -- ``scripts/build_surface.py``
     calls :func:`build_for_date` directly, so backfilling a thousand closed
     days neither pings a monitor nor trips the gate.
     """
-    argv = list(argv) if argv is not None else sys.argv[1:]
-    if "--date" not in argv:
-        prev = market_gate.previous_trading_day(market_gate.today_et())
-        argv += ["--date", prev.isoformat()]
+    # with_default_date adds T-1 unless the caller passed a date, in either
+    # argparse form, and finds T-1 on the configured root's calendar.
+    argv = with_default_date(list(argv) if argv is not None else sys.argv[1:])
     return run_job(JOB, _main_fn, argv)  # run_job exits; return is for tests
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -25,11 +26,12 @@ from pricing.drift_check import (
     Thresholds,
     align_vendor,
     cutoff_asof_ns,
+    default_cutoff_et,
     evaluate_drift,
     main,
     run_drift,
 )
-from pricing.from_market import CHAIN_CRR_STEPS, ChainCounts, greeks_asof
+from pricing.from_market import CHAIN_CRR_STEPS, ChainCounts, ChainError, greeks_asof
 from tests.marketdata.conftest import forward_row
 from tests.pricing.test_from_market_chain import (
     ASOF_NS,
@@ -221,6 +223,70 @@ def test_poisoned_vendor_divergence_fails(tmp_path: Path) -> None:
     assert any("ΔIV" in f or "beyond band" in f for f in report.failures)
 
 
+def test_cli_reports_stored_pair_greeks_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3 report-only: a call and put whose prints imply different vols.
+
+    Both legs reprice exactly on their own sigma, so every gating identity
+    holds and the job exits 0, but the stored gammas disagree. The report
+    JSON and the run log must both carry the ``pair_greeks`` block.
+    """
+    from marketdata.opra import parse_opra
+    from pricing.from_market import year_fraction
+    from tests.marketdata.conftest import snapshot_row
+
+    monkeypatch.setenv("LOG_ROOT", str(tmp_path / "logs"))
+    T = year_fraction(parse_opra(SPXW_PUT), ASOF_NS)
+    S = F_SPX * math.exp(-R * T)
+    call = _null_vendor(_spxw_snap(_spxw_last(), vendor_iv=None, vendor_delta=None))
+    put = _null_vendor(
+        snapshot_row(SPXW_PUT, strike=7700.0, expiry=EXPIRY, underlying="SPX", cp="put")
+    )
+    put["underlying_price"] = None
+    put["underlying_ticker"] = "I:SPX"
+    put_px = float(bsm_price(S, 7700.0, T, R, 0.05, "put", q=0.0))
+    put["last_trade_price"] = put_px
+    put["day_close"] = put_px
+    fwd = [forward_row(underlying="I:SPX", expiry=EXPIRY, forward=F_SPX, asof_ns=ASOF_NS)]
+    _write(tmp_path, snap=[call, put], fwd=fwd)
+
+    assert main([*_CLI, "--data-root", str(tmp_path)]) == 0
+    payload = json.loads(
+        landing.meta_path("drift_check.json", data_root=tmp_path).read_text(encoding="utf-8")
+    )
+    assert payload["status"] == "PASS"
+    assert payload["pair_greeks"]["gating"] is False
+    assert payload["pair_greeks"]["compared"] == 1
+    assert payload["pair_greeks"]["gamma_beyond"] == 1
+    assert payload["pair_greeks"]["beyond_pairs"] == ["SPXW 2026-09-18 7700"]
+    assert payload["thresholds"]["pair_greeks_gate"] is False
+    logged = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "logs").rglob("*") if p.is_file())
+    assert '"pair_greeks"' in logged
+
+
+def test_no_landed_curve_fails_the_canary_with_no_fallback_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no --r, no DRIFT_CHECK_R and no treasury_yields, nothing falls
+    back to a constant rate: every row is skipped as uninvertible and the run
+    FAILs because no contracts were priced."""
+    monkeypatch.delenv("DRIFT_CHECK_R", raising=False)
+    monkeypatch.setattr(drift_mod, "_dotenv", lambda: {})
+    _null_vendor_warehouse(tmp_path)
+    argv = list(_CLI)
+    i = argv.index("--r")
+    del argv[i : i + 2]
+    assert main([*argv, "--data-root", str(tmp_path)]) == 1
+    payload = json.loads(
+        landing.meta_path("drift_check.json", data_root=tmp_path).read_text(encoding="utf-8")
+    )
+    assert payload["status"] == "FAIL"
+    assert payload["failures"] == [
+        "no contracts priced (expired=0 no_price=0 uninvertible=1 stale=0 otm=0)"
+    ]
+
+
 def test_null_vendor_iv_identities_hold_exit_0(tmp_path: Path) -> None:
     _null_vendor_warehouse(tmp_path)
     rc = main([*_CLI, "--data-root", str(tmp_path)])
@@ -358,6 +424,101 @@ def test_cutoff_is_1640_et_on_the_partition_date() -> None:
     assert got.hour == 16 and got.minute == 40
 
 
+def _mark_early_close(root: Path, d: date) -> None:
+    meta = root / "_meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "holidays.json").write_text(
+        json.dumps([{"date": d.isoformat(), "status": "early-close"}]),
+        encoding="utf-8",
+    )
+
+
+def _half_day_warehouse(tmp_path: Path) -> None:
+    """One live SPXW call and one that expires on ``DT``, both last traded 12:55."""
+    traded = int(datetime(DT.year, DT.month, DT.day, 12, 55, tzinfo=ET).timestamp() * 1e9)
+    live = _null_vendor(_spxw_snap(_spxw_last(), vendor_iv=None, vendor_delta=None))
+    expiring = dict(live, ticker="O:SPXW260828C07700000",
+                    details_expiration_date=DT.isoformat())
+    for rec in (live, expiring):
+        rec["last_trade_sip_timestamp_ns"] = traded
+    fwd = [
+        forward_row(underlying="I:SPX", expiry=e, forward=F_SPX, asof_ns=traded)
+        for e in (EXPIRY, DT.isoformat())
+    ]
+    _write(tmp_path, snap=[live, expiring], fwd=fwd, ms=traded // 1_000_000)
+
+
+def _run_half_day(tmp_path: Path, **kwargs) -> DriftReport:
+    return run_drift(
+        DT, r=R, data_root=tmp_path, roots=("SPXW",), crr_steps=21,
+        thresholds=LOOSE, **kwargs,
+    )
+
+
+def test_default_cutoff_follows_the_close(tmp_path: Path) -> None:
+    assert default_cutoff_et(DT, tmp_path) == drift_mod.DEFAULT_CUTOFF_ET
+    _mark_early_close(tmp_path, DT)
+    assert default_cutoff_et(DT, tmp_path) == "13:40"
+
+
+def test_half_day_prices_the_chain_and_expires_that_days_contracts(
+    tmp_path: Path,
+) -> None:
+    """2026-11-27: a 16:40 as-of made every print stale and the canary FAILed."""
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    report = _run_half_day(tmp_path)
+    assert report.status == "PASS"
+    assert report.cutoff_et == "13:40"
+    assert report.counts["priced"] == 1
+    assert report.counts["stale"] == 0
+    # It settled at 13:00, so at 13:40 it must not be priced as live.
+    assert report.counts["expired"] == 1
+
+
+def test_half_day_explicit_cutoff_still_wins(tmp_path: Path) -> None:
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    with pytest.raises(ChainError, match="stale=1"):
+        _run_half_day(tmp_path, cutoff_et="16:40")
+
+
+def test_same_day_expiry_is_live_until_the_early_close(tmp_path: Path) -> None:
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    before = _run_half_day(tmp_path, cutoff_et="12:59")
+    assert before.counts["expired"] == 0
+    at_close = _run_half_day(tmp_path, cutoff_et="13:00")
+    assert at_close.counts["expired"] == 1
+
+
+def test_full_session_same_day_expiry_is_live_at_1340(tmp_path: Path) -> None:
+    """The early expiry must come from the calendar, not from the clock."""
+    _half_day_warehouse(tmp_path)
+    report = _run_half_day(tmp_path, cutoff_et="13:40")
+    assert report.counts["expired"] == 0
+
+
+def test_cli_logs_and_reports_the_half_day_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drift_mod, "_dotenv", lambda: {})
+    monkeypatch.setattr(drift_mod, "ping", lambda *a, **k: None)
+    monkeypatch.setenv("LOG_ROOT", str(tmp_path / "logs"))
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    code = main([
+        "--date", DT.isoformat(), "--r", str(R), "--roots", "SPXW",
+        "--min-compare", "1", "--crr-steps", "21", "--data-root", str(tmp_path),
+    ])
+    assert code == 0
+    report = json.loads((tmp_path / "_meta" / "drift_check.json").read_text())
+    assert report["cutoff_et"] == "13:40"
+    logs = "".join(p.read_text() for p in (tmp_path / "logs").rglob("*.log"))
+    start = next(json.loads(x) for x in logs.splitlines() if '"job_start"' in x)
+    assert start["cutoff_et"] == "13:40"
+
+
 def test_cent_reprice_residual_fails_the_solver_band() -> None:
     """A $0.01 invert/reprice break sat inside the old $0.05 nickel (issue #43)."""
     row = _consistent_euro_row(ticker=SPXW, cp="call")
@@ -451,7 +612,8 @@ def test_default_thresholds_are_the_documented_canary() -> None:
     assert drift_mod.DEFAULT_SPY_ATM_PCT == 0.05
     assert drift_mod.DEFAULT_MAX_ROWS == 400
     assert drift_mod.DEFAULT_CUTOFF_ET == "16:40"
-    assert drift_mod.DEFAULT_R == 0.04
+    # The unused 4% constant was removed; no fallback rate exists.
+    assert not hasattr(drift_mod, "DEFAULT_R")
 
 
 def test_oserror_writes_fail_stub_and_exits_1(

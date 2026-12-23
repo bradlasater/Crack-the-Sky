@@ -1,6 +1,6 @@
 """PyArrow schemas for every landed dataset.
 
-Conventions (per SPEC):
+Conventions (shared by every dataset below):
   * ticker / contract fields      -> ``pa.string()``
   * epoch timestamps              -> ``pa.int64()``, name suffix ``_ns``/``_ms``
     (timestamps are stored exactly as delivered; never converted)
@@ -90,7 +90,8 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("underlying_price", pa.float64()),
         pa.field("underlying_timeframe", pa.string()),
         pa.field("underlying_last_updated_ns", pa.int64()),
-        # greeks are delivered as {} on this tier; keep columns nullable
+        # nullable: null where the vendor cannot price the contract (see the
+        # module docstring), populated everywhere else
         pa.field("greeks_delta", pa.float64()),
         pa.field("greeks_gamma", pa.float64()),
         pa.field("greeks_theta", pa.float64()),
@@ -244,7 +245,10 @@ def _build_schemas() -> dict[str, Any]:
     # Per-expiry forward recovered from put-call parity on the option chain.
     # The index level (I:SPX) is NOT entitled on this tier at any endpoint, so
     # parity on the chain we already sweep is the only way to obtain an SPX
-    # reference price. F = K + C - P at the strike minimising |C - P|.
+    # reference price. At the strike minimising |C - P|,
+    # F = K + e^{rT}(C - P) with T = calendar days / 365 (method 'parity'),
+    # or F = K + C - P when no rate curve is available (method 'parity-r0').
+    # See ingest.jobs.forward_from_parity.
     forward_fields = [
         pa.field("underlying_ticker", pa.string()),
         pa.field("expiration_date", pa.string()),
@@ -254,7 +258,7 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("put_price", pa.float64()),
         pa.field("pairs", pa.int64()),        # call/put pairs available
         pa.field("asof_ns", pa.int64()),
-        pa.field("method", pa.string()),      # 'parity' | 'spot' | 'proxy'
+        pa.field("method", pa.string()),      # 'parity' | 'parity-r0'
     ]
 
     # One row per (date, root, expiry): the ATM point of the vol surface.
@@ -278,7 +282,7 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("rate", pa.float64()),            # r used, from the curve
         pa.field("pairs", pa.int64()),             # strikes quoting both legs
         pa.field("method", pa.string()),           # forward extraction method
-        pa.field("src", pa.string()),              # 'day_bars' | 'snapshots'
+        pa.field("src", pa.string()),              # 'day_bars' (the only writer)
     ]
 
     # One row per (date, root, expiry): a raw-SVI fit of that expiry's smile

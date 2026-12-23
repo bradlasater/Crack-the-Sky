@@ -102,6 +102,31 @@ def test_missing_column_is_error(tmp_path) -> None:
         read_asof("option_snapshots", DT, data_root=tmp_path)
 
 
+def test_column_type_mismatch_is_error(tmp_path) -> None:
+    """Right names, wrong type: a strike landed as text must not be read."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ingest.schemas import SCHEMAS
+
+    schema = SCHEMAS["option_snapshots"]
+    rec = snapshot_row("O:SPY260831C00420000")
+    fields = [
+        pa.field(f.name, pa.string()) if f.name == "details_strike_price" else f
+        for f in schema
+    ]
+    rec["details_strike_price"] = "420"
+    table = pa.Table.from_pylist([{f.name: rec.get(f.name) for f in schema}], schema=pa.schema(fields))
+    path = partition_path(tmp_path, "option_snapshots", DT, "snapshot_sweep-SPY-1000.parquet")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, path)
+    with pytest.raises(SchemaError) as exc:
+        read_asof("option_snapshots", DT, data_root=tmp_path)
+    assert str(exc.value) == (
+        "option_snapshots: column 'details_strike_price' has type string, expected double"
+    )
+
+
 def test_read_partition_bars(tmp_path) -> None:
     from ingest.schemas import SCHEMAS
 

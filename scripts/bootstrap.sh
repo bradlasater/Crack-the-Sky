@@ -28,13 +28,21 @@ fi
 
 echo "==> [3/5] Checking .env"
 if [ ! -f "$REPO/.env" ]; then
-    cp "$REPO/.env.example" "$REPO/.env"
+    # .env will hold the API and S3 keys, so only the owner may read it. The
+    # umask closes the gap between the copy and the chmod.
+    (umask 077 && cp "$REPO/.env.example" "$REPO/.env")
+    chmod 600 "$REPO/.env"
     echo "WARNING: .env created from .env.example — EDIT IT NOW:"
     echo "         - set MASSIVE_API_KEY"
     echo "         - set MASSIVE_S3_ACCESS_KEY_ID / MASSIVE_S3_SECRET_ACCESS_KEY"
     echo "           (Massive dashboard -> S3 Access Keys; placeholders will fail)"
 else
     echo "     .env already present (left untouched)"
+    # An older bootstrap created .env with the default umask. Say so rather
+    # than change a file this script promises to leave alone.
+    if [ -n "$(find "$REPO/.env" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+        echo "WARNING: other users can access .env. Fix with: chmod 600 $REPO/.env" >&2
+    fi
 fi
 
 echo "==> [4/5] Checking clock sync (trading timestamps need accurate NTP)"

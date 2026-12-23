@@ -38,14 +38,16 @@ Run: ``python -m pricing.term_structure [--date YYYY-MM-DD] [--underlying SPXW,V
 
 from __future__ import annotations
 
+import argparse
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
+from ingest.common import landing
+from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import load_curve, rate_for
@@ -55,7 +57,13 @@ from ingest.jobs import (
     parse_option_ticker,
     parse_underlyings,
 )
-from pricing.daycount import DEFAULT_DAYCOUNT, DayCount, discount_year_fraction, hybrid_for
+from pricing.daycount import (
+    DEFAULT_DAYCOUNT,
+    DayCount,
+    discount_year_fraction,
+    hybrid_for,
+    is_am_settled,
+)
 from pricing.iv import implied_vol
 
 JOB = "term_structure"
@@ -124,6 +132,9 @@ def _invert(price: float | None, F: float, K: float, T: float, r: float,
       and would drag any downstream average toward zero. Zero is the boundary
       the solver returns when the price says nothing, so it is treated as
       nothing -- no threshold required.
+
+    ``T`` is vol time, and the Black-76 price discounts with it too, not
+    with money time. See ``pricing/daycount.py`` for why that is accepted.
     """
     if price is None or price <= 0:
         return None
@@ -139,7 +150,7 @@ def build_rows(
     d: date,
     roots: tuple[str, ...] = OPTION_ROOTS,
     data_root: Path | str | None = None,
-    rate_fn: Any = None,
+    rate_fn: Callable[[date, float], float] | None = None,
     daycount: DayCount = DEFAULT_DAYCOUNT,
 ) -> list[dict[str, Any]]:
     """ATM term-structure records for one session; pure, so it is testable.
@@ -147,10 +158,11 @@ def build_rows(
     ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
     warehouse; it defaults to the landed Treasury curve. ``daycount`` decides
     vol time only -- the rate tenor is money time and stays ACT/365 whatever
-    is passed.
+    is passed. Vol time runs to each root's settlement, so an AM-settled root
+    (SPX, VIX, VIXW) gets less of it than a PM one on the same expiry date.
     """
     if rate_fn is None:
-        def rate_fn(as_of: date, T: float) -> float:  # noqa: ANN001
+        def rate_fn(as_of: date, T: float) -> float:
             return rate_for(as_of, T, data_root)
 
     rows: list[dict[str, Any]] = []
@@ -164,6 +176,9 @@ def build_rows(
 
         forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
         legs = _legs_by_expiry(chain)
+        # SPX monthlies and both VIX series settle at the open, so their
+        # expiry session adds no variance (see pricing/daycount.py).
+        am = is_am_settled(root)
 
         for fwd in forwards:
             expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
@@ -173,7 +188,7 @@ def build_rows(
             # term-structure row without an IV is not, so it is skipped.
             if dte <= 0:
                 continue
-            T = daycount.year_fraction(d, expiry)
+            T = daycount.year_fraction(d, expiry, am_settled=am)
             # dte > 0 stops implying T > 0 once vol time is a session count:
             # a span every day of which is a closure counts zero sessions.
             # 2025-01-09, the day of mourning for President Carter, does it
@@ -182,9 +197,11 @@ def build_rows(
             # there is no remaining variance -- and it is the same reason the
             # dte guard above exists, so it gets the same treatment rather
             # than a floor, which would invent vol time the calendar denies.
+            # The last day before an AM expiry is the same case: no session
+            # is left before the opening settlement.
             if T <= 0:
                 continue
-            stamp = daycount.name_for(d, expiry)
+            stamp = daycount.name_for(d, expiry, am_settled=am)
             F = float(fwd["forward"])
             r = _rate_for_expiry(expiry)
 
@@ -254,15 +271,10 @@ def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     ``(date, root, expiry)`` key twice. That silent doubling is exactly what
     ``--replace`` exists to prevent on the flat-file path.
 
-    Snapshot what is there, write, then quarantine only the snapshot. The
-    ordering matters: quarantining first and writing second would leave the
-    partition with nothing at all if the write failed.
+    ``landing.replace_clean`` does the work in the safe order: it writes the
+    new file first and only then moves the old ones aside.
     """
-    prior = landing.clean_files(DATASET, d, JOB, settings.data_root)
-    path = landing.write_clean(DATASET, d, rows, job=JOB, data_root=settings.data_root)
-    if prior:
-        landing.quarantine_prior(DATASET, d, JOB, settings.data_root, only=prior)
-    return path
+    return landing.replace_clean(DATASET, d, rows, JOB, settings.data_root)
 
 
 def build_for_date(
@@ -297,7 +309,9 @@ class TermStructureError(RuntimeError):
     """Raised when a session yields nothing, so run_job exits 1 and pings /fail."""
 
 
-def _main_fn(args, settings: Settings, logger: JsonlLogger):
+def _main_fn(
+    args: argparse.Namespace, settings: Settings, logger: JsonlLogger
+) -> dict[str, Any]:
     d = date.fromisoformat(args.date)
     roots = tuple(parse_underlyings(args.underlying, list(OPTION_ROOTS)))
 
@@ -331,18 +345,18 @@ def main(argv: list[str] | None = None) -> int:
     as a capture that stops, and run_job is what wires up the Healthchecks
     ping, the per-run JSONL log and the trading-day gate.
 
-    ``--date`` defaults to the previous trading day so the Tue-Sat cron line
-    needs no arguments and so a Saturday run gates on Friday's session, the
-    same convention flatfile_pull and coverage_audit follow.
+    ``--date`` defaults to the previous trading day, found on the holiday
+    calendar of the configured DATA_ROOT (``.env`` included). The scheduled
+    Tue-Sat run therefore needs no arguments, and a Saturday run builds
+    Friday's session. An explicit ``--date D`` or ``--date=D`` always wins.
 
     Bulk history does *not* come through here -- ``scripts/build_term_structure.py``
     calls :func:`build_for_date` directly, so backfilling a thousand closed
     days neither pings a monitor nor trips the gate.
     """
-    argv = list(argv) if argv is not None else sys.argv[1:]
-    if "--date" not in argv:
-        prev = market_gate.previous_trading_day(market_gate.today_et())
-        argv += ["--date", prev.isoformat()]
+    # with_default_date adds T-1 unless the caller passed a date, in either
+    # argparse form, and finds T-1 on the configured root's calendar.
+    argv = with_default_date(list(argv) if argv is not None else sys.argv[1:])
     return run_job(JOB, _main_fn, argv)  # run_job exits; return is for tests
 
 

@@ -1,6 +1,7 @@
 """HTTP client for the Massive.com (ex-Polygon.io) REST API.
 
-Behaviour verified against the live API (see SPEC.md):
+Behaviour verified against the live API (the vendor constraints are listed
+in docs/ingest.html, "Massive / Polygon constraints that affect design"):
   * Auth is an ``apiKey`` query parameter; ``next_url`` values do NOT include
     it, so pagination must re-append the key.
   * 403 responses carry ``{"status": "NOT_AUTHORIZED", ...}`` and mean the
@@ -62,6 +63,14 @@ class NotEntitledError(PermissionError):
     """
 
 
+class UntrustedURLError(ValueError):
+    """An absolute URL (``next_url``) points off the configured API host.
+
+    A ValueError, so ``cli.run_job`` fails the run at once instead of
+    retrying: a host change does not fix itself between attempts.
+    """
+
+
 class MassiveHTTPError(requests.HTTPError):
     """HTTP failure with the status preserved and the apiKey stripped.
 
@@ -96,10 +105,43 @@ class MassiveClient:
 
     # ------------------------------------------------------------------ utils
     def _url(self, path: str) -> str:
-        """Return an absolute URL for ``path`` (already-absolute URLs pass through)."""
+        """Return an absolute URL for ``path``.
+
+        An absolute URL passes through only when it points at the configured
+        API host over https; see :meth:`_check_trusted`.
+        """
         if path.startswith("http://") or path.startswith("https://"):
+            self._check_trusted(path)
             return path
         return f"{self.base}/{path.lstrip('/')}"
+
+    def _check_trusted(self, url: str) -> None:
+        """Refuse an absolute URL that is not https on the configured API host.
+
+        ``next_url`` comes from the vendor's response body, and the apiKey is
+        added to whatever URL is followed. Without this check a changed or
+        tampered response could send the key to any host, or over plain http.
+        The allowed host is taken from ``MASSIVE_API_BASE``, so a vendor host
+        change stops pagination loudly instead of leaking the key.
+        """
+        parts = urlsplit(url)
+        base = urlsplit(self.base)
+        try:
+            port = parts.port or 443
+        except ValueError:  # a port that is not a number
+            port = -1
+        trusted = (
+            parts.scheme == "https"
+            and parts.username is None
+            and parts.hostname is not None
+            and parts.hostname == base.hostname
+            and port == (base.port or 443)
+        )
+        if not trusted:
+            raise UntrustedURLError(
+                f"refusing to send the apiKey to {redact(url)}: only https on "
+                f"{base.hostname} (from MASSIVE_API_BASE) is allowed"
+            )
 
     def _with_api_key(self, url: str, params: dict[str, Any] | None) -> str:
         """Return ``url`` with the apiKey query param (re-)appended.
@@ -196,7 +238,8 @@ class MassiveClient:
         not include it). ``limit`` is merged into the first request's params.
         A ``next_url`` that repeats one already followed is a server-side
         cursor bug; following it would page forever, so the loop stops with a
-        warning instead.
+        warning instead. A ``next_url`` that is not https on the configured
+        API host raises :class:`UntrustedURLError` before it is requested.
         """
         merged: dict[str, Any] | None = dict(params or {})
         merged.setdefault("limit", limit)

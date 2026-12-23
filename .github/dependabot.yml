@@ -1,0 +1,21 @@
+# Keeps the pinned versions current. The workflows pin actions to commit
+# SHAs and the Python files pin exact versions, so nothing moves until one of
+# these pull requests is reviewed and merged.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  # requirements.txt and requirements-dev.txt.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+
+  # ansible-core for the box workflow's timer-drift step.
+  - package-ecosystem: pip
+    directory: /deploy/runner
+    schedule:
+      interval: weekly

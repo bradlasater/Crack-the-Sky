@@ -92,8 +92,9 @@ def main(argv: list[str] | None = None) -> int:
             bad.append(iso)
             print(f"[ts] {iso} EMPTY", file=sys.stderr, flush=True)
             continue
-        # write_rows replaces this job's prior output, so --force cannot leave
-        # two files in the partition.
+        # write_rows replaces this job's prior output for the date, so a
+        # --force rebuild cannot leave two files in the partition and have a
+        # whole-partition read return every (date, root, expiry) key twice.
         write_rows(settings, d, rows)
         ok += 1
         if ok % 100 == 0:

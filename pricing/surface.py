@@ -6,11 +6,12 @@ raw-SVI (Gatheral) fit of total implied variance ``w(k) = iv^2 * T`` against
 log-moneyness ``k = ln(K / F)`` for every expiry with enough quoting strikes,
 and a :class:`Surface` that evaluates the fitted slices at any ``(K, T)``.
 
-**Same data, same forward, same inversion.** The chain comes from
-``option_day_bars`` through the same helpers the ATM curve uses
-(:func:`pricing.term_structure.bars_to_chain`, ``forward_from_parity`` and the
-Black-76 inversion of ``term_structure._invert``), so a slice and its ATM row
-are built from identical closes and an identical F. ``vol(K_atm, T)`` and
+**Same data, same forward, same inversion.** The chain is each contract's last
+trade in the hour before the close (``pricing/closing_marks.py``), read through
+the same helpers the ATM curve uses (``closing_forwards``,
+:func:`pricing.term_structure.bars_to_chain` and the Black-76 inversion of
+``term_structure._invert``), so a slice and its ATM row are built from
+identical prices and an identical F. ``vol(K_atm, T)`` and
 ``atm_term_structure.atm_iv`` agreeing is then a cross-check between two
 datasets, not a calibration target. The surface sits *alongside* the ATM
 curve; nothing here replaces it.
@@ -24,16 +25,13 @@ modelling question.
 
 **OTM strikes only.** Calls above F, puts below. OTM options are the liquid
 half of the chain and their price is nearly all time value, which is what an
-IV inversion needs; a deep-ITM day-bar close is a stale print on what is
-mostly a bond.
+IV inversion needs; a deep-ITM price is mostly a bond.
 
 **Near-worthless closes are dropped before fitting.** An OTM close *is* time
-value, and a day bar carries no trade-age signal (the staleness gap of issue
-#44), so the staleness proxy is a price floor: an OTM close at or below
-``MIN_TIME_VALUE_FRAC`` of the forward -- a few ticks at index scale -- inverts
-to an IV dominated by the tick size rather than by the market. On real
-sessions those prints are exactly the stale wing closes that drag an
-unconstrained fit onto its parameter bounds. The floor scales with F, so it
+value, and one at or below ``MIN_TIME_VALUE_FRAC`` of the forward -- a few
+ticks at index scale -- inverts to an IV dominated by the tick size rather
+than by the market. On real sessions those wing prints drag an unconstrained
+fit onto its parameter bounds. The floor scales with F, so it
 is deterministic, data-derived, and unit-free; an expiry left with fewer than
 MIN_STRIKES strikes after filtering is skipped, same as a thin chain.
 
@@ -122,7 +120,7 @@ Run: ``python -m pricing.surface [--date YYYY-MM-DD] [--underlying SPX,SPXW]``
 ``massive-surface`` (after ``term_structure`` at 12:00, before
 ``coverage_audit`` at 12:30). For the archive, use ``scripts/build_surface.py``.
 :func:`load_surface` / :meth:`Surface.from_rows` read the landed
-``vol_surface`` parameters back; consumers must not refit from day bars.
+``vol_surface`` parameters back; consumers must not refit.
 Every landed row stamps two provenance facts beside the parameters:
 ``daycount``, the vol-time convention that produced its ``t_years``, and
 ``blas_threads``, the BLAS thread pin the fit ran under (null when unpinned)
@@ -150,8 +148,9 @@ from ingest.common import landing
 from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
-from ingest.common.rates import load_curve, rate_for
-from ingest.jobs import forward_from_parity, parse_underlyings
+from ingest.common.rates import load_session_curve
+from ingest.jobs import parse_underlyings
+from pricing.closing_marks import SRC, closing_forwards, read_closing_marks
 from pricing.daycount import (
     DEFAULT_DAYCOUNT,
     DayCount,
@@ -165,12 +164,10 @@ from pricing.term_structure import (
     _invert,
     _legs_by_expiry,
     bars_to_chain,
-    read_day_bars,
 )
 
 JOB = "surface"
 DATASET = "vol_surface"
-SRC = "day_bars"
 
 # SPY is American and VIX smiles live on the VX future; only the European
 # index roots have strikes comparable under one BSM inversion.
@@ -715,7 +712,7 @@ def fit_slice(
     if violates(x):
         # The unconstrained optimum is arbitrageable -- on real chains this is
         # wing noise (the violation sits past the last quoted strike, where no
-        # data constrains the curve) or a small calendar crossing the day bars
+        # data constrains the curve) or a small calendar crossing the prices
         # themselves carry. Refit under the guards as hard constraints rather
         # than failing the slice outright, and keep the repair only while it
         # still explains the slice (REPAIR_MAX_REL_RMS): past that, the
@@ -1006,7 +1003,7 @@ def build_surfaces(
     """One Surface per root for a session; pure, so it is testable.
 
     ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
-    warehouse; it defaults to the landed Treasury curve. Roots outside
+    warehouse; it defaults to the curve the daily job saw. Roots outside
     SURFACE_ROOTS are refused rather than fit under the wrong model.
     ``daycount`` decides vol time only -- the rate tenor is money time and
     stays ACT/365 whatever is passed. It also sets the T the calendar-arbitrage
@@ -1022,7 +1019,7 @@ def build_surfaces(
         )
     if rate_fn is None:
         def rate_fn(as_of: date, T: float) -> float:
-            return rate_for(as_of, T, data_root)
+            return load_session_curve(as_of, data_root).at(T)
 
     # One pin for the whole session: every slice in the fit runs under the
     # same process, and therefore the same BLAS thread count.
@@ -1037,7 +1034,7 @@ def build_surfaces(
         def _rate_for_expiry(expiry: date) -> float:
             return rate_fn(d, discount_year_fraction(d, expiry))
 
-        forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
+        forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
         # SPX monthlies settle at the open and SPXW weeklies at the close, so
         # the two roots get different vol time for the same expiry date.
@@ -1045,7 +1042,7 @@ def build_surfaces(
 
         # Two passes. The first computes each expiry's filtered OTM points,
         # which decides eligibility (>= MIN_STRIKES; thin expiries are skipped
-        # -- day bars hold only contracts that traded). The second fits in
+        # -- the chain holds only contracts that traded in the last hour). The second fits in
         # expiry order, each slice floored by every slice already fitted
         # wherever their strikes overlap (_calendar_floor) -- the same
         # comparison the Surface guard makes afterwards, so it has no
@@ -1145,7 +1142,7 @@ def build_for_date(
     """Read the partition and fit one surface per root.
 
     The curve is loaded once here rather than per expiry, for the same reason
-    as in term_structure: ``load_curve`` scans every rates partition and a
+    as in term_structure: loading it scans every rates partition and a
     chain has ~100 expiries.
 
     ``daycount`` defaults to the hybrid bound to this warehouse's calendar,
@@ -1154,9 +1151,9 @@ def build_for_date(
     """
     if daycount is None:
         daycount = hybrid_for(settings.data_root)
-    curve = load_curve(d, settings.data_root)
+    curve = load_session_curve(d, settings.data_root)
     return build_surfaces(
-        read_day_bars(settings, d), d, roots, settings.data_root,
+        read_closing_marks(settings, d), d, roots, settings.data_root,
         rate_fn=lambda _as_of, T: curve.at(T),
         daycount=daycount,
     )
@@ -1181,7 +1178,7 @@ def build_session(
     did not -- 184 of the 347 sessions missing from the archive on 2026-09-26
     (``docs/plans/surface-coverage.md``). Here a root that raises
     :class:`SurfaceError` (arbitrage guards included) is recorded in
-    ``failures`` and the others still land. Day bars and the curve are read
+    ``failures`` and the others still land. The prices and the curve are read
     once for the session. A root with no chain is in neither map, as before.
 
     The scheduled job and the archive rebuild go through this.
@@ -1190,8 +1187,8 @@ def build_session(
     """
     if daycount is None:
         daycount = hybrid_for(settings.data_root)
-    curve = load_curve(d, settings.data_root)
-    bars = read_day_bars(settings, d)
+    curve = load_session_curve(d, settings.data_root)
+    bars = read_closing_marks(settings, d)
     surfaces: dict[str, Surface] = {}
     failures: dict[str, str] = {}
     for root in roots:
@@ -1220,7 +1217,7 @@ def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
     """Read one (date, root) smile back from the ``vol_surface`` partition.
 
     The package writes SVI parameters and must be able to read them; without
-    this every consumer would refit from day bars. Missing partition, empty
+    this every consumer would have to refit. Missing partition, empty
     root, or a parquet that fails the calendar guard raises
     :class:`SurfaceError` / :class:`SurfaceArbitrageError` -- no silent
     fallback to a refit.
@@ -1270,7 +1267,7 @@ def _main_fn(
         failed = "; ".join(f"{r}: {w}" for r, w in sorted(build.failures.items()))
         raise SurfaceError(
             f"no surface for {d}: "
-            + (failed or f"no option_day_bars, or no expiry quoting at least "
+            + (failed or f"no option_minute_bars, or no expiry with at least "
                          f"{MIN_STRIKES} OTM strikes for roots {list(roots)}")
         )
 

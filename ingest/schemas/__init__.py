@@ -263,7 +263,7 @@ def _build_schemas() -> dict[str, Any]:
 
     # One row per (date, root, expiry): the ATM point of the vol surface.
     # Derived rather than captured -- it can always be rebuilt from
-    # option_day_bars, which is why it stores the inputs (forward, strike,
+    # option_minute_bars, which is why it stores the inputs (forward, strike,
     # both leg prices, the rate) beside the output instead of the IV alone.
     atm_term_structure_fields = [
         pa.field("date", pa.string()),             # session the prices are from
@@ -280,13 +280,13 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("put_iv", pa.float64()),
         pa.field("atm_iv", pa.float64()),          # mean of the legs that inverted
         pa.field("rate", pa.float64()),            # r used, from the curve
-        pa.field("pairs", pa.int64()),             # strikes quoting both legs
-        pa.field("method", pa.string()),           # forward extraction method
-        pa.field("src", pa.string()),              # 'day_bars' (the only writer)
+        pa.field("pairs", pa.int64()),             # strikes with both legs traded
+        pa.field("method", pa.string()),           # 'parity' | 'interp' (from neighbours)
+        pa.field("src", pa.string()),              # 'close_60m' (pricing.closing_marks)
     ]
 
     # One row per (date, root, expiry): a raw-SVI fit of that expiry's smile
-    # over own-IV OTM strikes. Derived from option_day_bars like
+    # over own-IV OTM strikes. Derived from option_minute_bars like
     # atm_term_structure, so it stores the fit inputs (forward, rate, fitted
     # k range) and diagnostics (RMS total-variance residual, the butterfly
     # margin min g(k)) beside the five parameters.
@@ -309,7 +309,7 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("rms_error", pa.float64()),       # RMS total-variance residual
         pa.field("min_g", pa.float64()),           # min of Gatheral's g(k)
         pa.field("rate", pa.float64()),            # r used, from the curve
-        pa.field("src", pa.string()),              # 'day_bars'
+        pa.field("src", pa.string()),              # 'close_60m'
         # BLAS thread pin the SVI fit ran under (OPENBLAS_NUM_THREADS); null
         # when the writer ran unpinned. Without it the fit is not
         # reproducible across a hardware change -- the optimiser lands

@@ -622,7 +622,7 @@ def test_build_surfaces_chains_the_calendar_repair() -> None:
     # fit on the same points does cross the near slice...
     chain = sf.bars_to_chain(bars, "SPXW")
     legs = ts._legs_by_expiry(chain)
-    fwd = next(f for f in sf.forward_from_parity(chain, lambda e: R, asof_date=DAY)
+    fwd = next(f for f in sf.closing_forwards(chain, "SPXW", DAY, lambda e: R)
                if f["expiration_date"].startswith(FAR.isoformat()))
     ks, ws = sf._expiry_points(float(fwd["forward"]), T_FAR, R,
                                legs[fwd["expiration_date"]])
@@ -819,8 +819,8 @@ class _FlatCurve:
 def _session_inputs(monkeypatch, fail: tuple[str, ...]) -> None:  # noqa: ANN001
     """Two clean chains, with the named roots forced to raise in the fit."""
     bars = _svi_bars() + _chain_bars(NEAR, T_NEAR, lambda k: _true_vol(k, T_NEAR), root="SPX")
-    monkeypatch.setattr(sf, "read_day_bars", lambda _s, _d: bars)
-    monkeypatch.setattr(sf, "load_curve", lambda _d, _root=None: _FlatCurve())
+    monkeypatch.setattr(sf, "read_closing_marks", lambda _s, _d: bars)
+    monkeypatch.setattr(sf, "load_session_curve", lambda _d, _root=None: _FlatCurve())
     real = sf.build_surfaces
 
     def build(bars, d, roots, *args, **kwargs):  # noqa: ANN001, ANN202
@@ -894,8 +894,8 @@ def test_job_logs_each_dropped_slice(tmp_path, monkeypatch) -> None:
     from ingest.common.logging_utils import JsonlLogger
 
     bars = _clean(NEAR, T_NEAR) + _notched(MID, T_MID)
-    monkeypatch.setattr(sf, "read_day_bars", lambda _s, _d: bars)
-    monkeypatch.setattr(sf, "load_curve", lambda _d, _root=None: _FlatCurve())
+    monkeypatch.setattr(sf, "read_closing_marks", lambda _s, _d: bars)
+    monkeypatch.setattr(sf, "load_session_curve", lambda _d, _root=None: _FlatCurve())
     monkeypatch.setattr(sf, "hybrid_for", lambda _root=None: ACT_365)
     logger = JsonlLogger(path=None, echo=False)
     events: list[tuple[str, dict]] = []

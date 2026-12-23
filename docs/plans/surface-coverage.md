@@ -6,9 +6,9 @@ coverage"), which cannot run over history until this is fixed. Scope:
 `pricing/surface.py`, its tests, `coverage_audit`'s `vol_surface` check,
 a rebuild of `clean/vol_surface`, and the docs that describe the surface.
 
-Status: **decisions 1–6 resolved 2026-09-26, 8 on 2026-09-27; decision 7
-reopened pending H's measurement. Steps 1–3c done, 3c measured;
-finding 7 corrected and finding 8 added 2026-09-27. Step 4 (C) built and measured; finding 9 added; decision 9 open.**
+Status (2026-12-23): **all ten decisions are made. Steps 1–5b are built,
+with tests. Next is step 6, the check over every session. The rebuild (step
+7) needs its own approval, and this branch must not merge before it.**
 
 ---
 
@@ -196,22 +196,6 @@ Minimising g between the neighbours of each grid-local minimum finds all
 3,722 at the 0.0025 lattice, at 1.6 local minima per slice on average and
 3 at most.
 
----|---|---|---|---|---|---|
-| B alone | the repair's refit | 0.0004 | 0.021 | −0.999 | 0.059 | 4.4e-5 |
-| B + F | the first fit | −0.750 | 0.392 | −0.162 | 1.942 | 1.04e-4 |
-
-`least_squares` from the one data-derived seed stopped in a basin more than
-twice as bad: a wide parabola with a large negative `a`. Under the flat
-1.0 pad that fit failed the butterfly check, so it went to the repair, which
-restarts from a projected seed and found the better basin. F's narrower
-check accepts the poor fit as it is. Its right edge then sits too high for
-the next expiry to clear inside the data, and the calendar guard rejects the
-session. The wide pad was a lucky rescue, not a design. Lee's bound would
-not catch this one (its wing slope is 0.46). This is also the likeliest
-source of the odd shapes F lets through (34 of its 81 recovered slices
-break Lee's bound).
-
-
 **9. Book holes are half the quotes and half the fitter.** *Found
 2026-09-27, measuring step 4.* For the 377 measured sessions, each SPXW
 book expiry's filtered OTM points were tested model-free, with prices
@@ -348,7 +332,8 @@ close, and 10% are over five hours stale.
 
 The stalest band, 16–45 DTE, is where 97 of the 121 calendar drops sit.
 The cost is thinner chains, most of all past two weeks, and every fitted
-number changes. **Decision 10.**
+number changes. **Decision 10: yes, with a 60-minute window.** Step 5a has the
+measurement and what was built.
 
 What is *not* proposed: loosening the butterfly tolerance (`G_TOL`),
 raising the arbitrage repair budget, or holding a failed slice's parameters
@@ -506,14 +491,107 @@ then interpolate across the hole or report the tenor missing
 or needs a further fix before the rebuild, is decision 9. Refits took about
 16 s per session.
 
+**Step 5a — I: closing prices, measured then built (2026-12-23).**
+
+*How it was measured.* SPXW was refit in 376 sessions, three times each: from
+day-bar closes, from the last 30 minutes, and from the last 60. The sessions
+are 346 of the 347 missing ones, plus the 30 landed ones sampled in step 3. The
+one left out is 2024-08-05: the vendor's minute bars and trades both stop at
+13:15 on a full trading day, so there is nothing to price it from. Expiries
+past 120 days were not fit, which changes nothing below that. An expiry counts
+as lost if the day closes had enough strikes to fit it and no slice landed.
+
+| SPXW, ≤ 45 DTE | day closes | 30 min | 60 min |
+|---|---|---|---|
+| sessions that lose an expiry exactly on a feature tenor | 1.9% | 7.4% | **1.1%** |
+| tenor rows missing | 0.1% | 0.1% | **0%** |
+| expiries lost | 1.1% | 6.5% | 2.4% |
+| expiries lost, calmest / most volatile quartile | 0.1% / 1.7% | 8.1% / 7.5% | 3.2% / 3.1% |
+| sessions where the fitter drops a slice | 19 | 9 | **3** |
+| error against last-15-minute prices, vol points, median / p90 | 0.58 / 1.38 | 0.41 / 1.00 | 0.44 / 1.01 |
+
+The last row uses 76 of the sessions. The tenor row for 60 minutes rests on
+only 4 sessions, 3 of them volatile, so step 6 must check that split again on
+the full history.
+
+What decided it:
+
+- **Day closes fail in groups.** In 7 sessions they lose 5 to 22 near expiries
+  at once (2024-04-22 and 2025-04-09 are two). Both windows lose none there.
+- **30 minutes is too thin.** It is no more accurate than 60, and it loses
+  almost three times as many expiries.
+- **The 60-minute losses are thin chains, not bad fits:** 236 of the 237 are at
+  16–45 DTE. ATM vol moves by a median 0.2 points from the day closes.
+
+These counts are far below the 37% in step 4. Most of that difference is the
+last fitter fix (`95ba49a`), which came after step 4 was measured: on the same
+16 sessions, the older code dropped a near expiry in 5 and the current code in 1.
+
+*The forward rule.* The first proposal was to skip an expiry with too few
+call/put pairs. In 10 sessions that lost 15% of book expiries at 60 minutes.
+Reading the forward off the neighbouring expiries keeps 98% of them. To test
+it, known forwards were hidden and filled back in, on 121 sessions:
+
+| error, basis points, ≤ 45 DTE | median | p90 |
+|---|---|---|
+| SPY | 2 | 9 |
+| SPX | 5 | 13 |
+| SPXW | 3 | 13 |
+| VIX | 180 | 387 |
+| VIXW | 75 | 246 |
+
+VIX and VIXW therefore keep plain parity: each of their forwards is its own VX
+future, not a point on one smooth curve.
+
+*What it costs `atm_term_structure`.* A row needs one strike with both a call
+and a put. Fewer strikes have both inside an hour, so rows are lost. Same 121
+sessions, compared with the day closes:
+
+| rows kept | 1–45 DTE | > 45 DTE |
+|---|---|---|
+| SPY | 100% | 87% |
+| SPX | 100% | 66% |
+| SPXW | 87% | 60% |
+| VIX | 100% | 63% |
+| VIXW | 77% | — |
+
+The rows that stay are better: for SPXW up to 45 DTE, the p90 gap between the
+call's and the put's vol falls from 1.85 points to 0.43. `spy_spot` is the only
+job that reads this dataset. It uses the nearest SPY expiry, where nothing is
+lost.
+
+*What was built.* `pricing/closing_marks.py` gives both builders their prices
+and forwards. It refuses a partition that holds only the live capture, a tape
+that ends early (2024-08-05), and a tape that does not match the expected
+close. Past half days are recorded nowhere on disk, so they come from the NYSE
+rule, which matches all ten on the tape. On 11 of the measured sessions the
+shipped code gives exactly the fits measured above. Rows now carry
+`src = close_60m`.
+
+*What changes for the daily jobs.* Day bars also arrive over REST the same
+evening, so until now both jobs could run without the flat file. Now they
+cannot: they fail and retry every 30 minutes until it lands, like
+`coverage_audit`.
+
 **Step 5b — E:** the curve cut-off in `ingest/common/rates.py`,
 passed by `pricing.surface`, `pricing.term_structure` and `rate_for`'s
 derived callers. Tests: a curve landed after `d+1` is invisible to `d`; the
 daily path picks the same curve it picks today. `atm_term_structure` and
 `spy_spot` then need the same staged rebuild as the surface.
+**Built 2026-12-23** as `load_session_curve(d)`: the newest curve that had
+landed by the calendar day after `d`. The plan's rule needed one addition. All
+curves up to 2026-08-28 landed together on 2026-09-01, so for those the
+partition date says nothing. They get an estimated landing date, the second
+curve date after their own. That is what the live curves do, including around
+bond-market holidays, where a count of weekdays is wrong. Checked against the
+rates stamped on the landed rows since 2026-08-24: 127 partitions match. The 37
+that do not were all written later than the usual noon run, by a rebuild or by
+the rerun after a holiday, and so saw a newer curve.
 
 **Step 6 — measure again.** Rerun the step 1 diagnostic over **all 1,020
-sessions** under the new code. Acceptance: SPXW lands in at least 99% of
+sessions** under the new code. *(Now 1,082 sessions. Decision 9 replaced the
+bar below, because the 99% now passes by construction and every fitted number
+changes under I. The three limits in decision 9 are the bar.)* Acceptance: SPXW lands in at least 99% of
 sessions; no book-tenor (≤ 45 DTE) slice changes for a session that already
 landed, beyond what B changes by design (reported, not assumed); and the
 volatility-quartile skew in the missing sessions is gone. If SPXW falls
@@ -532,7 +610,7 @@ gap as a found-and-fixed entry), and `features-v0.md`'s blocked section.
 
 ---
 
-## Decisions — resolved 2026-09-26 and 2026-09-27
+## Decisions — resolved 2026-09-26, 2026-09-27 and 2026-12-23
 
 1. **Per-root landing.** Land whichever roots fit; FAIL on missing SPXW,
    WARN on missing SPX? **Yes.**
@@ -553,30 +631,27 @@ gap as a found-and-fixed entry), and `features-v0.md`'s blocked section.
    `k`? **Yes, as F** (resolved 2026-09-26). It recovers about 81 of the 95
    SPXW butterfly failures, most of them inside the book, which C would
    otherwise drop and leave as holes in the features' grid.
-7. **Best-of-candidates fit (reopened).** Keep the lowest-RMS feasible fit across
-   both starting points, rather than the first fit that passes (G)?
-   *(Recommended: yes. Without it, F trades one kind of failure for another
-   and keeps poor fits, and the alternative is reverting F and letting C drop
-   the 95 SPXW slices, most of them inside the book.)*
-   *(2026-09-27: resolved yes, then reopened. Tracing the case it was for
-   showed the better fit prices a negative density (finding 7, corrected),
-   so G does not recover it. Revisit on step 6's numbers after H.)*
+7. **Best-of-candidates fit.** Keep the lowest-RMS feasible fit across both
+   starting points, rather than the first fit that passes (G)? **No**
+   (resolved 2026-12-23). The case it was for turned out to be a fit with a
+   negative density (finding 7), so G does not recover it. With H and I in
+   place the fitter drops a book slice in only 3 of 376 sessions, which does
+   not justify a second solve on every slice.
 8. **Exact butterfly check.** Check g between grid points, not only at them
    (H), accepting that fits which only passed by aliasing will now fail and
    fall to C? **Yes, as H** (resolved 2026-09-27).
-9. **Book holes (open).** C lands SPXW in every measured session, but 37% of
-   the recovered sessions and 27% of the landed sample drop a book slice,
-   and 14% of the recovered sessions drop one exactly on a feature tenor.
-   Accept that and let the features interpolate or report the tenor
-   missing, or look for a further fix first? Step 6's acceptance bar needs
-   a book-hole limit either way, since the 99% landing bar now passes by
-   construction.
-10. **Synchronous marks (open).** Adopt I before the rebuild? If so: the
-    window (15, 30 or 60 minutes, early closes on their own close); the mark
-    in it (last minute close, VWAP, or median); strikes with no trade in it
-    (drop, or fall back to the day close); the forward rule for an expiry
-    with too few pairs; and whether `atm_term_structure` moves with it.
-    *(Recommended: yes, before the rebuild; 30 minutes; last minute close;
-    drop, not fall back; skip an expiry without enough pairs; move
-    `atm_term_structure` too. Decided on a measurement over the same 377
-    sessions before the rebuild commits to it.)*
+9. **Book holes.** Accept the holes that are left and let the features
+   interpolate or report the tenor missing? **Yes, at the 60-minute rate**
+   (resolved 2026-12-23), with three limits that step 6 must meet over the
+   full history before the rebuild:
+   - at most 5% of sessions lose an expiry exactly on a feature tenor
+     (3, 5, 10, 21 or 32 sessions);
+   - at most 1% of tenor rows are missing;
+   - holes are no more common in volatile markets than in calm ones.
+10. **Closing prices from the same hour.** Adopt I before the rebuild?
+    **Yes** (resolved 2026-12-23): the last 60 minutes before the close, with
+    half days on their own close; the last minute-bar close in it; no price for
+    a strike with no trade in it, and no fallback to the day close; a forward
+    read off the neighbouring expiries when an expiry has fewer than 3
+    call/put pairs (not for VIX and VIXW); and `atm_term_structure` moves to the
+    same prices.

@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
             # written and counted, and the failed root is named above.
             partial += 1
         if not surfaces:
-            # No day bars, or no expiry with enough OTM strikes -- reported,
+            # No minute bars, or no expiry with enough OTM strikes -- reported,
             # not silently counted as success.
             empty += 1
             bad.append(iso)

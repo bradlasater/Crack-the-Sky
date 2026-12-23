@@ -47,6 +47,15 @@ counts; below-intrinsic rejects are reported as ``below_intrinsic`` inside
 the ``uninvertible`` tally, so a jump in either is visible in the daily log
 line without digging (issue #44).
 
+The default as-of is 40 minutes after the close: 16:40 ET on a full session,
+13:40 ET on a half day. With a fixed 16:40, every print on a half day is
+hours old, so the stale filter drops the whole chain and the run FAILs with
+"no contracts priced". That happened on 2026-11-27. Contracts that expire on
+the half day settled at 13:00, so they are counted as ``expired``. Half days
+come from ``_meta/holidays.json``, which keeps only current and future dates.
+A later re-run of an old half day therefore needs ``--cutoff-et 13:40``, and
+it still prices that day's expiries as live.
+
 Off-ATM, the canary consumes the landed ``vol_surface`` SVI slice params
 instead of refitting: for a fixed log-moneyness grid on the OTM halves
 (``SURFACE_K_GRID``) at the slices nearest ``SURFACE_TARGET_DTE``, each point
@@ -90,7 +99,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -102,7 +111,12 @@ from ingest.common import config as _config
 from ingest.common.cli import healthcheck_slug, ping
 from ingest.common.landing import meta_path
 from ingest.common.logging_utils import get_run_logger
-from ingest.common.market_gate import previous_trading_day, require_trading_day, today_et
+from ingest.common.market_gate import (
+    market_close_et,
+    previous_trading_day,
+    require_trading_day,
+    today_et,
+)
 from marketdata.catalog import CatalogError, SchemaError
 from marketdata.opra import ALLOWED_ROOTS
 from marketdata.validate import narrow_roots
@@ -132,6 +146,8 @@ ET = ZoneInfo("America/New_York")
 
 # Last snapshot at or before this clock time (EOD sweep is 16:35 ET).
 DEFAULT_CUTOFF_ET = "16:40"
+# The same cutoff measured from the close, so that it moves with an early one.
+CUTOFF_AFTER_CLOSE = timedelta(minutes=40)
 DEFAULT_ATM_PCT = 0.05
 DEFAULT_SPY_ATM_PCT = 0.05
 DEFAULT_MAX_ROWS = 400
@@ -820,6 +836,13 @@ def evaluate_drift(
     )
 
 
+def default_cutoff_et(
+    dt: date, data_root: str | os.PathLike[str] | None = None
+) -> str:
+    """``HH:MM`` ET cutoff for ``dt``: 16:40, or 13:40 on an early close."""
+    return (market_close_et(dt, data_root) + CUTOFF_AFTER_CLOSE).strftime("%H:%M")
+
+
 def cutoff_asof_ns(dt: date, cutoff_et: str = DEFAULT_CUTOFF_ET) -> int:
     """Epoch-ns of ``cutoff_et`` (HH:MM) on ``dt`` in America/New_York."""
     parts = cutoff_et.split(":")
@@ -964,7 +987,7 @@ def run_drift(
     r: float | None,
     data_root: str | os.PathLike[str] | None,
     asof_ns: int | None = None,
-    cutoff_et: str = DEFAULT_CUTOFF_ET,
+    cutoff_et: str | None = None,
     roots: tuple[str, ...] = ALLOWED_ROOTS,
     crr_steps: int = CHAIN_CRR_STEPS,
     spy_atm_pct: float | None = DEFAULT_SPY_ATM_PCT,
@@ -978,6 +1001,8 @@ def run_drift(
 ) -> DriftReport:
     """Load as-of chain, run identity checks, attach vendor diagnostics.
 
+    ``cutoff_et=None`` means :func:`default_cutoff_et` for ``dt``.
+
     ``surface_date`` is the session whose landed ``vol_surface`` the off-ATM
     check reads. Default: the previous trading day -- the surface build runs
     12:15 for the prior session, so session ``dt``'s own partition does not
@@ -987,6 +1012,8 @@ def run_drift(
     thr = thresholds or DEFAULT_THRESHOLDS
     if thresholds is None or thresholds.atm_pct != atm_pct:
         thr = Thresholds(**{**asdict(thr), "atm_pct": atm_pct})
+    if cutoff_et is None:
+        cutoff_et = default_cutoff_et(dt, data_root)
     if asof_ns is None:
         asof_ns = cutoff_asof_ns(dt, cutoff_et)
     max_trade_age_ns = (
@@ -1009,6 +1036,7 @@ def run_drift(
         max_trade_age_ns=max_trade_age_ns,
         counts=counts,
         european_iv=european_iv,
+        session_close_ns=int(market_close_et(dt, data_root).timestamp() * 1e9),
     )
     report = evaluate_drift(
         table,
@@ -1082,8 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--cutoff-et",
-        default=DEFAULT_CUTOFF_ET,
-        help=f"HH:MM America/New_York; last file at or before this clock (default {DEFAULT_CUTOFF_ET})",
+        default=None,
+        help=(
+            "HH:MM America/New_York; last file at or before this clock "
+            f"(default: 40 minutes after the close, so {DEFAULT_CUTOFF_ET}, "
+            "or 13:40 on an early close)"
+        ),
     )
     parser.add_argument(
         "--r",
@@ -1199,13 +1231,16 @@ def main(argv: list[str] | None = None) -> int:
                     ping(ping_url, "", autocreate, body=f"{JOB} skipped (not a trading day)")
                     return 0
                 raise
+        cutoff_et = args.cutoff_et
+        if cutoff_et is None:
+            cutoff_et = default_cutoff_et(dt, data_root)
 
         logger.log(
             "job_start",
             job=JOB,
             date=dt.isoformat(),
             r=r,
-            cutoff_et=args.cutoff_et,
+            cutoff_et=cutoff_et,
             spy_atm_pct=args.spy_atm_pct,
             atm_pct=args.atm_pct,
             max_rows=args.max_rows,
@@ -1216,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
             r=r,
             data_root=data_root,
             asof_ns=args.asof_ns,
-            cutoff_et=args.cutoff_et,
+            cutoff_et=cutoff_et,
             roots=roots,
             crr_steps=args.crr_steps,
             spy_atm_pct=args.spy_atm_pct,

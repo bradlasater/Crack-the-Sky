@@ -84,7 +84,7 @@
         <tbody>
           <tr>
             <td class="job">pricing/from_market.py</td>
-            <td><code>expiry_instant</code> and <code>year_fraction</code> can take a session calendar that moves a PM-settled expiry to the 13:00 ET early close, but no production caller passes one yet. So on a half day (2026-11-27, 2026-12-24) every SPY/SPXW contract that expires that day gets three hours of vol time that never traded, and it prices as live for three hours after it has settled. Nothing fails; the numbers are wrong. AM-settled roots are not affected. The fix is step 4 of <code>docs/plans/trading-day-calendar.md</code>.</td>
+            <td><code>expiry_instant</code> and <code>year_fraction</code> can take a session calendar that moves a PM-settled expiry to the 13:00 ET early close, but no production caller passes one yet. So on a half day (2026-11-27, 2026-12-24) every SPY/SPXW contract that expires that day gets three hours of vol time that never traded, and it prices as live for three hours after it has settled. Nothing fails; the numbers are wrong. AM-settled roots are not affected. <code>drift_check</code> handles one part of this: on the half day itself, it counts that day's expiries as expired after 13:00. The full fix is step 4 of <code>docs/plans/trading-day-calendar.md</code>.</td>
           </tr>
           <tr>
             <td class="job">pricing/daycount.py</td>

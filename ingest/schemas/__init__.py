@@ -319,7 +319,8 @@ def _build_schemas() -> dict[str, Any]:
 
     # One row per session: SPY cash level. Prefers underlying_day_bars.close
     # (src='bars'); otherwise inverts the shortest-DTE SPY parity forward
-    # (src='parity'). resid is proxy-minus-actual on overlap, null elsewhere.
+    # (src='parity'), or a close entered by hand (src='published', see
+    # signals.spot). resid is proxy-minus-actual on overlap, null elsewhere.
     spy_spot_fields = [
         pa.field("date", pa.string()),
         pa.field("spot", pa.float64()),
@@ -327,7 +328,7 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("dte", pa.int64()),
         pa.field("rate", pa.float64()),            # r used in the proxy
         pa.field("q", pa.float64()),               # resolve_q of (S_proxy, F)
-        pa.field("src", pa.string()),              # 'bars' | 'parity'
+        pa.field("src", pa.string()),              # 'bars' | 'parity' | 'published'
         pa.field("resid", pa.float64()),           # proxy - actual; null off overlap
     ]
 

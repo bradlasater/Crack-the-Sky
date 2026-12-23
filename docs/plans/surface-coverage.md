@@ -650,8 +650,11 @@ rebuilt in this order: `atm_term_structure`, then `spy_spot` (838 of its 1,082
 rows are derived from the SPY term structure), then `rv_forecast` (fit on
 `spy_spot`); and `vol_surface`. All four are swapped together.
 `_meta/spy_spot_calibration.json` belongs to `spy_spot` and moves with it.
-2024-08-05 will have no surface and no ATM rows. Before the swap, check what
-that does to its `spy_spot` row, which is derived today.
+2024-08-05 will have no surface and no ATM rows, so `spy_spot` cannot derive
+that day either, and the gap would also remove 23 days of `rv_forecast`.
+**Decided 2026-12-23:** use the published SPY close, 517.38, with its own source
+label (`PUBLISHED_CLOSES` in `signals/spot.py`). Today's row says 519.85,
+because it was derived from the cut-off file.
 
 **Step 8 — docs.** `docs/pricing.html` (the guard's grid, the drop rule, the
 per-root rule), `docs/ingest.html` (the audit check), IMPROVEMENTS.md (the

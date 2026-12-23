@@ -228,8 +228,15 @@ def _env(tree: Path, root: Path) -> dict[str, str]:
 def freeze_root(source: Path, dest: Path) -> Path:
     """A data root with links to landed partitions and its own ``_meta``."""
     shutil.copytree(source / "_meta", dest / "_meta")
-    shutil.copytree(source / "raw" / "holidays", dest / "raw" / "holidays")
-    (dest / "raw" / "flatfiles").symlink_to(source / "raw" / "flatfiles")
+    (dest / "raw").mkdir()
+    for dataset in (source / "raw").iterdir():
+        (dest / "raw" / dataset.name).symlink_to(dataset)
+    # holidays.json lists only the days ahead, so a past half day would replay
+    # as a full session. Every sync kept its raw answer; use all of them.
+    synced = sorted((source / "raw" / "holidays").glob("dt=*/*.jsonl"))
+    lines = {line for path in synced for line in path.read_text(encoding="utf-8").splitlines()}
+    (dest / "_meta" / "holidays.json").write_text(
+        json.dumps([json.loads(line) for line in sorted(lines)]), encoding="utf-8")
     for dataset in (source / "clean").iterdir():
         target = dest / "clean" / dataset.name
         target.mkdir(parents=True)

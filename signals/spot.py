@@ -21,10 +21,9 @@ stored spot is the actual close). Elsewhere ``resid`` is null.
 A session with neither source can have its official close written by hand in
 ``PUBLISHED_CLOSES`` (``src="published"``). There is one, 2024-08-05.
 
-Measured 2022-08-31..2026-09-04 (1007 sessions, 169 overlap — the SPY
-day-bar backfill is still filling the ~2-year entitlement window):
-median |resid| $0.35, p90 $1.01, max $5.91, lag-1 autocorr −0.09.
-That is 11% of the median |daily SPY move|, below
+Measured 2022-08-31..2026-12-22 (1082 sessions, 578 overlap), with the
+forward taken from the hour before the close: median |resid| $0.10, p90 $0.30,
+max $5.63, lag-1 autocorr −0.22. That is 3% of the median |daily SPY move|, below
 ``ROLL_DEBIAS_FRAC`` (0.25), so Stage 1.1 should **not** Roll-debias.
 Re-run ``scripts/build_spy_spot.py --force`` after the day-bar backfill
 catches up (without ``--force`` already-written parity rows are skipped);

@@ -84,14 +84,28 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   itself, `drift_check` now reads the chain as of 13:40 and counts that day's
   expiries as expired. Before the half day, those contracts still carry the
   extra three hours.
-- `pricing/daycount.py` — **fixed in code 2026-12-10; archive rebuild owed.**
-  AM-settled roots (SPX standard monthlies, VIX, VIXW) no longer count the
-  expiry-day session, and the ACT/365 tail subtracts 6.5 hours. The landed
-  `atm_term_structure` (SPX, VIX, VIXW rows) and `vol_surface` (SPX rows)
-  still hold the old vol time. Rebuild both in full, never with `--root`
-  (each date's write replaces the whole file, so a `--root` run drops the
-  other roots), into a staging root and then swap, as in decision 5 of
-  `docs/plans/trading-day-calendar.md`.
+- `pricing/surface.py` — **fixed**: a third of the surface history was missing.
+  347 of 1,020 sessions had no `vol_surface`, more of them in volatile markets,
+  and nothing reported it. One bad expiry lost the whole session, the arbitrage
+  checks ran far outside the prices, and the day-bar closes they were fit to
+  could be hours old. Now a bad expiry is dropped alone, each root is fit alone,
+  and both derived datasets use each contract's last trade in the hour before the
+  close. 1,081 of 1,082 sessions have a surface. The other is 2024-08-05, where
+  the vendor's files stop at 13:15. The causes, measurements and limits are in
+  `docs/plans/surface-coverage.md`.
+- `ingest/common/rates.py` — **fixed**: a rebuild priced each session with a
+  Treasury curve that came out after it. `load_session_curve` hides every curve
+  that had not landed by the day after the session.
+- `signals/spot.py` — **fixed**: 334 `spy_spot` rows still held an estimate
+  although the real SPY close had landed since, because the rebuild after the
+  day-bar backfill was never run. The estimate itself is also better: its median
+  error against real closes fell from $0.35 to $0.10 with the closing-hour prices.
+- `pricing/daycount.py` — **fixed**: AM-settled roots (SPX standard monthlies,
+  VIX, VIXW) no longer count the expiry-day session, and the ACT/365 tail
+  subtracts 6.5 hours. The code changed on 2026-12-10. The landed rows were
+  rebuilt with the surface coverage work, in full and through a staging root.
+  Never rebuild one root alone with `--root`: each date's write replaces the
+  whole file, so the other roots would be lost.
 - `ingest/common/cli.py` — **fixed**: reserved keys (`event`, `rows`, `bytes`,
   `job`, `duration_s`) are dropped from the `**extras` merge so a successful
   job cannot crash `job_end` and get reported as `job_error`.

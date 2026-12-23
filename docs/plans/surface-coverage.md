@@ -8,8 +8,9 @@ a rebuild of `clean/vol_surface`, and the docs that describe the surface.
 
 Status (2026-12-23): **all ten decisions are made. Steps 1–5b are built,
 with tests, and step 6 has run over every session. Limits 1 and 2 are met.
-Limit 3 is not met as written; step 6 says why. The rebuild (step 7) needs its
-own approval, and this branch must not merge before it.**
+Limit 3 is not met as written; step 6 says why. Limit 3 was accepted as it stands
+on 2026-12-23, and the staged rebuild (step 7) was approved the same day. The swap
+and the merge still need approval, and they must happen together.**
 
 ---
 
@@ -659,6 +660,7 @@ because it was derived from the cut-off file.
 **Step 8 — docs.** `docs/pricing.html` (the guard's grid, the drop rule, the
 per-root rule), `docs/ingest.html` (the audit check), IMPROVEMENTS.md (the
 gap as a found-and-fixed entry), and `features-v0.md`'s blocked section.
+**Done 2026-12-23**, except `features-v0.md`, which is on the branch of #87.
 
 ---
 

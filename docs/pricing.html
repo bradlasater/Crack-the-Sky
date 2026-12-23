@@ -180,9 +180,7 @@
           the 16:00 close. The stamp still has only those two values: the
           row's <code>underlying</code> fixes the settlement side, so
           <code>daycount</code> and <code>underlying</code> together say how
-          <code>t_years</code> was counted. Rows landed before this change
-          did not stop at the open for those roots, so they must be rebuilt
-          (see <code>IMPROVEMENTS.md</code>). Money time (the rate
+          <code>t_years</code> was counted. Money time (the rate
           tenor) stays ACT/365. Scheduled Tue–Sat 12:00 ET;
           archive rebuild via <code>scripts/build_term_structure.py</code>.
           A stale or crossed ATM print is written null, never as zero vol.
@@ -234,8 +232,7 @@
           <code>vol_surface</code>. Read it back with <code>load_surface</code> /
           <code>Surface.from_rows</code>; do not refit.
           Vol time follows the ATM curve: an SPX slice stops at the 09:30
-          opening settlement, an SPXW slice at the 16:00 close. Landed SPX
-          rows from before that change are owed the same rebuild.
+          opening settlement, an SPXW slice at the 16:00 close.
         </dd>
         <dt>SVI surface: thread pin</dt>
         <dd>

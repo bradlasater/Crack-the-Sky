@@ -60,6 +60,7 @@ import argparse
 import math
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -437,7 +438,7 @@ def _finite(value: Any, name: str) -> float:
     return out
 
 
-def _opt_finite(value: Any) -> float | None:
+def opt_finite(value: Any) -> float | None:
     if value is None:
         return None
     try:
@@ -445,6 +446,24 @@ def _opt_finite(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return out if math.isfinite(out) else None
+
+
+def align_vendor(row: Mapping[str, Any]) -> dict[str, float | None]:
+    """Vendor snapshot greeks in **our** catalog units.
+
+    theta: per calendar day → per year (``* 365``).
+    vega:  per 1% vol → per 1.00 vol (``* 100``).
+    IV / delta / gamma are already in the same units as ours.
+    """
+    theta = opt_finite(row.get("vendor_theta"))
+    vega = opt_finite(row.get("vendor_vega"))
+    return {
+        "iv": opt_finite(row.get("vendor_iv")),
+        "delta": opt_finite(row.get("vendor_delta")),
+        "gamma": opt_finite(row.get("vendor_gamma")),
+        "theta": None if theta is None else theta * VENDOR_THETA_TO_YEAR,
+        "vega": None if vega is None else vega * VENDOR_VEGA_TO_PER_1,
+    }
 
 
 def _signed_diff(own: float, vendor: float | None) -> float | None:
@@ -532,11 +551,11 @@ def _chain_engine(
 def _vendor_diagnostics(quote: Quote) -> dict[str, float | None]:
     """Copy vendor IV/greeks for diffs. Not consumed by invert or Engine."""
     return {
-        "vendor_iv": _opt_finite(quote.vendor_implied_volatility),
-        "vendor_delta": _opt_finite(quote.vendor_delta),
-        "vendor_gamma": _opt_finite(quote.vendor_gamma),
-        "vendor_theta": _opt_finite(quote.vendor_theta),
-        "vendor_vega": _opt_finite(quote.vendor_vega),
+        "vendor_iv": opt_finite(quote.vendor_implied_volatility),
+        "vendor_delta": opt_finite(quote.vendor_delta),
+        "vendor_gamma": opt_finite(quote.vendor_gamma),
+        "vendor_theta": opt_finite(quote.vendor_theta),
+        "vendor_vega": opt_finite(quote.vendor_vega),
     }
 
 
@@ -555,10 +574,8 @@ def _price_row(
     ``iv_eng`` picks the inverter (None is the European one) and ``eng`` prices
     the Greeks. Raises ``ValueError`` for a price that has no usable IV.
     """
-    # Resolve the rate once, so q_out below uses the same rate as the IV.
-    rate = resolve_r(
-        qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
-    )
+    # Resolve the inputs once, so q_out below uses the same rate as the IV.
+    S, T, rate, _cp, F_passed = _quote_inputs(qte, r, fwd, data_root)
     own_iv = implied_vol_quote(qte, r=rate, forward=fwd, engine=iv_eng)
     if not math.isfinite(own_iv):
         raise ValueError(f"{qte.contract.ticker}: inverted IV is not finite")
@@ -571,7 +588,6 @@ def _price_row(
         qte, r=rate, sigma=own_iv, forward=fwd, engine=eng,
         conventions=conventions,
     )
-    S, T, _cp, F_passed = _spot_t_cp(qte, fwd, rate)
     q_out = (
         float(resolve_q(S, T, rate, F=F_passed))
         if F_passed is not None
@@ -584,18 +600,9 @@ def _price_row(
     own_vega = _finite(catalog.vega, "own_vega")
 
     vendor = _vendor_diagnostics(qte)
-    # diff_theta/diff_vega are against the unit-aligned vendor values;
-    # the raw vendor columns are carried unchanged.
-    vendor_theta_year = (
-        None
-        if vendor["vendor_theta"] is None
-        else vendor["vendor_theta"] * VENDOR_THETA_TO_YEAR
-    )
-    vendor_vega_per_1 = (
-        None
-        if vendor["vendor_vega"] is None
-        else vendor["vendor_vega"] * VENDOR_VEGA_TO_PER_1
-    )
+    # The diffs use the unit-aligned vendor values; the raw columns are carried
+    # unchanged.
+    aligned = align_vendor(vendor)
     return {
         "ticker": qte.contract.ticker,
         "root": qte.contract.root,
@@ -623,11 +630,11 @@ def _price_row(
         "own_theta": own_theta,
         "own_vega": own_vega,
         **vendor,
-        "diff_iv": _signed_diff(float(own_iv), vendor["vendor_iv"]),
-        "diff_delta": _signed_diff(own_delta, vendor["vendor_delta"]),
-        "diff_gamma": _signed_diff(own_gamma, vendor["vendor_gamma"]),
-        "diff_theta": _signed_diff(own_theta, vendor_theta_year),
-        "diff_vega": _signed_diff(own_vega, vendor_vega_per_1),
+        "diff_iv": _signed_diff(float(own_iv), aligned["iv"]),
+        "diff_delta": _signed_diff(own_delta, aligned["delta"]),
+        "diff_gamma": _signed_diff(own_gamma, aligned["gamma"]),
+        "diff_theta": _signed_diff(own_theta, aligned["theta"]),
+        "diff_vega": _signed_diff(own_vega, aligned["vega"]),
     }
 
 

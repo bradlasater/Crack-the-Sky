@@ -71,6 +71,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from statistics import median as _median
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -99,9 +100,10 @@ from pricing.from_market import (
     VENDOR_VEGA_TO_PER_1,
     ChainCounts,
     ChainError,
+    align_vendor,
     greeks_asof,
 )
-from pricing.from_market import _opt_finite as _opt
+from pricing.from_market import opt_finite as _opt
 from pricing.iv import implied_vol
 from pricing.surface import (
     DATASET as SURFACE_DATASET,
@@ -226,33 +228,6 @@ class DriftReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def _median(values: list[float]) -> float:
-    ordered = sorted(values)
-    n = len(ordered)
-    mid = n // 2
-    if n % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
-
-
-def align_vendor(row: Mapping[str, Any]) -> dict[str, float | None]:
-    """Vendor snapshot greeks in **our** catalog units.
-
-    theta: per calendar day → per year (``* 365``).
-    vega:  per 1% vol → per 1.00 vol (``* 100``).
-    IV / delta / gamma are already in the same units as ours.
-    """
-    theta = _opt(row.get("vendor_theta"))
-    vega = _opt(row.get("vendor_vega"))
-    return {
-        "iv": _opt(row.get("vendor_iv")),
-        "delta": _opt(row.get("vendor_delta")),
-        "gamma": _opt(row.get("vendor_gamma")),
-        "theta": None if theta is None else theta * VENDOR_THETA_TO_YEAR,
-        "vega": None if vega is None else vega * VENDOR_VEGA_TO_PER_1,
-    }
 
 
 def _own(row: Mapping[str, Any], greek: str) -> float | None:

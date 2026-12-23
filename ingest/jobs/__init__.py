@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import pyarrow.parquet as pq
@@ -27,7 +28,7 @@ from ingest.common import market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from marketdata import catalog
-from marketdata.opra import expiry_year
+from marketdata.opra import expiry_year, ticker_root  # noqa: F401  (re-exported)
 
 # Watchlist parameters: expiration 7-45 days out, strike within +/-15% of that
 # underlying's own reference price, and some sign of life (traded today or a
@@ -53,12 +54,6 @@ def keep_ticker(ticker: str) -> bool:
     That is SPY, SPX, SPXW (SPX weeklies), VIX and VIXW (VIX weeklies).
     """
     return bool(OPTION_TICKER_RE.match(ticker or ""))
-
-
-def ticker_root(ticker: str) -> str | None:
-    """OPRA root of an option ticker (``O:SPXW26...`` -> ``SPXW``), else None."""
-    m = re.match(r"^O:([A-Z]+)\d{6}[CP]\d+$", str(ticker or ""))
-    return m.group(1) if m else None
 
 
 _OPRA_RE = re.compile(r"^O:([A-Z]+)(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
@@ -343,13 +338,7 @@ def forward_from_parity(
 
 
 def _median(values: list[float]) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2
+    return median(values) if values else None
 
 
 def reference_price(
@@ -422,7 +411,9 @@ def _liquidity_index(
     return out
 
 
-def _in_band(rec: dict[str, Any], run_date: date, ref: float) -> bool:
+def _in_band(
+    rec: dict[str, Any], lo_d: date, hi_d: date, lo_k: float, hi_k: float
+) -> bool:
     """True when the contract is inside the watchlist's expiry and strike band."""
     exp_raw, strike = rec.get("expiration_date"), rec.get("strike_price")
     if not exp_raw or strike is None:
@@ -431,10 +422,7 @@ def _in_band(rec: dict[str, Any], run_date: date, ref: float) -> bool:
         exp = date.fromisoformat(str(exp_raw)[:10])
     except ValueError:
         return False
-    return (
-        run_date + timedelta(days=DTE_MIN) <= exp <= run_date + timedelta(days=DTE_MAX)
-        and ref * (1 - MONEYNESS_PCT) <= float(strike) <= ref * (1 + MONEYNESS_PCT)
-    )
+    return lo_d <= exp <= hi_d and lo_k <= float(strike) <= hi_k
 
 
 def compute_watchlist(
@@ -475,6 +463,9 @@ def compute_watchlist(
             continue
         groups.setdefault(underlying_root(rec.get("underlying_ticker") or ""), []).append(rec)
 
+    lo_d = run_date + timedelta(days=DTE_MIN)
+    hi_d = run_date + timedelta(days=DTE_MAX)
+
     watchlist: list[dict[str, Any]] = []
     summary: dict[str, Any] = {}
     for root, recs in sorted(groups.items()):
@@ -483,10 +474,11 @@ def compute_watchlist(
             summary[root] = {"reference": None, "method": method, "selected": 0,
                              "universe": len(recs), "skipped": "no reference price"}
             continue
+        lo_k, hi_k = ref * (1 - MONEYNESS_PCT), ref * (1 + MONEYNESS_PCT)
         in_band = 0
         selected = 0
         for rec in recs:
-            if not _in_band(rec, run_date, ref):
+            if not _in_band(rec, lo_d, hi_d, lo_k, hi_k):
                 continue
             in_band += 1
             if require_liquidity:
@@ -499,8 +491,7 @@ def compute_watchlist(
             "reference": round(ref, 4),
             "method": method,
             "universe": len(recs),
-            "strike_range": [round(ref * (1 - MONEYNESS_PCT), 2),
-                             round(ref * (1 + MONEYNESS_PCT), 2)],
+            "strike_range": [round(lo_k, 2), round(hi_k, 2)],
             "in_band": in_band,
             "selected": selected,
         }

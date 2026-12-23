@@ -81,8 +81,8 @@ def with_default_date(argv: list[str]) -> list[str]:
     """Return a copy of ``argv`` that ends in ``--date <previous trading day>``.
 
     The jobs that read yesterday's session call this before ``run_job``. An
-    explicit date always wins (:func:`has_date`). T-1 uses the calendar under ``config.default_data_root()``,
-    because ``Settings.load()`` has not run yet.
+    explicit date always wins (:func:`has_date`). T-1 uses the calendar under
+    ``config.default_data_root()``, because ``Settings.load()`` has not run yet.
     See docs/decisions/default-target-date.md.
     """
     if has_date(argv):

@@ -580,12 +580,13 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     # Write first, then move the old files aside. Never reorder: a failed write
     # must not leave the partition empty.
     # See docs/decisions/write-then-quarantine.md.
-    prior = (landing.clean_files(clean, d, JOB, settings.data_root)
-             if args.replace else [])
-    if args.replace and clean == RECONCILED_DATASET:
-        # reconcile rewrites these same rows under its own name, so replace its
-        # file too. Otherwise every row is counted twice.
-        prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
+    prior: list[Path] = []
+    if args.replace:
+        prior = landing.clean_files(clean, d, JOB, settings.data_root)
+        if clean == RECONCILED_DATASET:
+            # reconcile rewrites these same rows under its own name, so replace
+            # its file too. Otherwise every row is counted twice.
+            prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
     clean_path = landing.write_clean_table(
         clean, d, table, job=JOB, data_root=settings.data_root
     )

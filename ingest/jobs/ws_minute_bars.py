@@ -1,38 +1,28 @@
 """Supervised websocket capture of delayed option minute bars (AM events).
 
-Connects to ``wss://delayed.massive.com/options`` (one connection only — the
+Connects to ``wss://delayed.massive.com/options`` (one connection only: the
 plan allows a single slot per asset class), authenticates, subscribes to
 **explicit** AM channels for every active option contract on the chosen
 underlyings (default SPY and SPX, which brings in the SPXW weeklies) and lands
 every message as JSONL under ``raw/option_minute_bars_ws/dt=YYYY-MM-DD/``
-(rotated + gzipped hourly).
+(rotated + gzipped hourly). Wildcard channels subscribe but deliver nothing on
+this tier, so the universe comes from the latest ``clean/contracts`` partition
+(run ``contracts_sync`` first).
 
-Why explicit subscriptions: live probes proved the wildcard
-``AM.O:SPY*,AM.O:SPX*`` subscribes successfully but delivers ZERO events on
-this tier, while an explicit ``AM.O:<TICKER>`` subscription delivers bars.
-The contract universe therefore comes from the latest ``clean/contracts``
-partition (run ``contracts_sync`` first); tickers are subscribed in chunks of
-``SUBSCRIBE_CHUNK_SIZE`` per ``subscribe`` message (well under the 1MB frame
-limit) over the single connection, and fully re-subscribed on reconnect.
-
-Design notes (facts verified against the live feed; the vendor constraints
-are listed in docs/ingest.html):
+Facts checked against the live feed (vendor constraints: docs/ingest.html;
+the reasons: docs/decisions/websocket-capture-window.md):
   * Messages arrive as JSON *arrays* of events keyed by ``ev``; AM events
     carry ``sym,v,av,op,vw,o,c,h,l,a,z,s,e`` (s/e = window start/end ns).
   * The server disconnects slow consumers, so the reader loop never blocks:
     raw payloads go onto a ``queue.Queue`` drained by a writer thread.
   * Reconnects use exponential backoff (1s -> 60s) with jitter, then
     re-authenticate and re-subscribe; each outage is logged as ``ws_gap``.
-  * Heartbeat: if no message arrives for 90s *before the subscription is
-    ACKed* the connection is recycled. Once the subscription is ACKed, a
-    quiet feed is NOT an error — silence is surfaced via the periodic
-    ``ws_stats`` log event (events / distinct_symbols / queue_depth every
-    5 minutes) instead of a reconnect loop.
+  * 90s of silence recycles the connection only *before the subscription is
+    ACKed*. After that a quiet feed is not an error; ``ws_stats`` shows it.
   * Capture window: 09:25 ET -> ``market_gate.option_capture_end_et``
     (~16:35 ET). Outside the window the job exits 0 unless ``--force``.
-  * On a weekday holiday, and after an early-close capture, the job stays
-    up and pings ``ws_minute_bars_alive`` every 5 minutes until just after
-    15:55 ET, that check's last tick (see ``LIVENESS_LAST_TICK``).
+  * On a weekday holiday, and after an early-close capture, the job stays up
+    and pings ``ws_minute_bars_alive`` until that check's last tick.
   * ``--duration-minutes N`` overrides the window end (testing);
     ``--contracts-limit N`` caps the universe for tests (hot contracts
     first when a SPY reference price is available).
@@ -78,29 +68,14 @@ WINDOW_START = dtime(9, 25)  # ET
 HEARTBEAT_TIMEOUT_S = 90
 AUTH_TIMEOUT_S = 30  # longest wait for auth_success after connecting
 STATS_INTERVAL_S = 300  # periodic ws_stats log cadence
-# Slug suffix for the liveness check pinged on every stats tick.
-#
-# This job pings /start at 09:25 and its terminal ping at ~16:20, and nothing
-# in between -- so its Healthchecks check needs a many-hour grace, and a
-# capture that dies at 09:26 stays green until the evening. Every other job in
-# the repo is short enough that "did it finish" is the same question as "is it
-# alive"; this one is not. A second check pinged from the stats tick brings
-# detection to ~10 minutes across the bulk of the session.
-#
-# It does not cover the whole window, and does not pretend to: one cron
-# expression cannot say "every 5 minutes from 09:30 to 16:20", and expecting
-# pings when the job is not running would alarm nightly. See
-# scripts/setup_healthchecks.py for exactly which minutes are covered, which
-# are not, and why the tails are left to the run check.
+# Liveness check, pinged on every stats tick. The job's own check hears nothing
+# between 09:25 and ~16:35, so a capture that dies early would stay green all
+# day. scripts/setup_healthchecks.py says which minutes this one covers.
 LIVENESS_JOB = "ws_minute_bars_alive"
-# The liveness check's schedule is "*/5 10-15 * * 1-5" (deploy/schedule.json),
-# so it expects a ping every 5 minutes until its last tick at 15:55, on every
-# weekday. On a weekday holiday there is no capture, and on an early close the
-# capture ends at 13:35. In both cases the job stays up and keeps pinging the
-# check until just past that last tick; otherwise the check pages on every
-# holiday and every early close. One ping is not enough: Healthchecks goes
-# down at (next expected tick after the last ping) + grace, so a single 09:25
-# ping covers only until about 10:10.
+# Last tick of that check's schedule, "*/5 10-15 * * 1-5" in
+# deploy/schedule.json. It expects pings on every weekday, so the job keeps
+# pinging until then on a holiday and after an early close.
+# See docs/decisions/websocket-capture-window.md.
 LIVENESS_LAST_TICK = dtime(15, 55)
 # A ping after the last tick moves the next expected tick to the next morning.
 LIVENESS_HOLD_MARGIN = timedelta(minutes=2)
@@ -253,16 +228,10 @@ def parse_events(payload: str | bytes) -> list[dict[str, Any]]:
 def parse_persisted_line(line: str | bytes) -> list[dict[str, Any]]:
     """Parse one line of the persisted JSONL capture back into AM records.
 
-    This is the inverse of what :class:`HourlyJsonlWriter` writes, and it is
-    deliberately *not* ``parse_events``. The writer persists records that have
-    already been projected onto :data:`AM_FIELDS` -- the ``ev`` discriminator
-    is gone by then -- so feeding a persisted line to ``parse_events`` silently
-    yields nothing. ``reconcile`` did exactly that, which is why its websocket
-    side reported zero rows on days the capture worked perfectly.
-
-    A raw frame (a JSON array, or an object still carrying ``ev``) is still
-    accepted and delegated to ``parse_events``, so any archive written before
-    the projection existed keeps reading.
+    The inverse of :class:`HourlyJsonlWriter`, and *not* ``parse_events``: the
+    writer has already projected records onto :data:`AM_FIELDS`, so ``ev`` is
+    gone and ``parse_events`` would silently yield nothing. A raw frame (a JSON
+    array, or an object still carrying ``ev``) is delegated to ``parse_events``.
     """
     try:
         data = json.loads(line)
@@ -372,19 +341,16 @@ class HourlyJsonlWriter(threading.Thread):
                 if self.rows_written % 1000 == 0:
                     self._fh.flush()
             except Exception as exc:  # noqa: BLE001 - the writer must not die
-                # An escaping exception kills this daemon thread: every later
-                # record would be silently dropped, and stop() would hang on
-                # queue.join() waiting for items nobody drains. Log, count the
-                # lost record, and keep draining instead; main() turns a
-                # nonzero count into a failed run.
+                # An exception that escapes kills this thread: later records
+                # are lost and stop() hangs on queue.join(). Count the lost
+                # record and go on; main() turns a nonzero count into a failure.
                 self.errors += 1
                 try:
                     self.logger.log("ws_writer_error",
                                     error=f"{type(exc).__name__}: {exc}")
                 except Exception:  # noqa: BLE001 - the writer must not die
-                    # The recovery log writes+flushes too; the same disk-full
-                    # that triggered this handler can raise here. The record
-                    # is already counted -- never let logging kill the thread.
+                    # A full disk can break this log write too. The record is
+                    # already counted, so never let logging kill the thread.
                     pass
             finally:
                 self.queue.task_done()
@@ -669,13 +635,10 @@ _TERMINAL_EVENTS = ("job_end", "job_error", "job_interrupted")
 def _ended_ok_today(logger: JsonlLogger) -> bool:
     """True when the latest run that ended for this date ended with success.
 
-    systemd restarts this job 10 s after a failed exit. At the end of the
-    window that restart finds the window closed, and it used to ping success,
-    which turned the failed capture green 10 s after it paged. The run logs
-    for this date sit next to this run's own log, so read them: only when the
-    latest terminal event is a ``job_end`` with ``ok`` true may the run be
-    reported again as a success. A log written before ``job_end`` carried
-    ``ok`` counts as not successful, which only means no extra green ping.
+    Reads this date's run logs, next to this run's own. Only a latest terminal
+    event of ``job_end`` with ``ok`` true counts, so the systemd restart after
+    a failed capture cannot turn the check green. A log written before
+    ``job_end`` carried ``ok`` counts as not successful.
     """
     if logger.path is None:
         return False
@@ -714,14 +677,10 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.load()
     logger = get_run_logger(JOB, run_date, log_root=settings.log_root)
     started = time.monotonic()
-    # This job does not go through cli.run_job, so it wires its own pings --
-    # without them the one job that has historically produced nothing would
-    # also be the one job that never reported.
+    # This job does not go through cli.run_job, so it wires its own pings.
     ping_url, autocreate = healthcheck_url(settings, JOB)
-    # A run that starts after the window closed, with no good capture logged
-    # for this date, has nothing to report (see the closed-window path
-    # below). It must not send /start either: a start with no terminal ping
-    # leaves the check "started", and Healthchecks pages a hung run hours later.
+    # Window closed and no good capture logged: nothing to report. Do not send
+    # /start either, because a start with no terminal ping pages as a hung run.
     nothing_to_report = (
         _window_closed(run_date, settings, args.force, args.duration_minutes)
         and not _ended_ok_today(logger)
@@ -729,10 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     if not nothing_to_report:
         ping(ping_url, "/start", autocreate)
     # Every exit path below must send a terminal ping (except the one above
-    # that sent no /start). Several used not to -- the market gate's
-    # SystemExit(0), a closed capture window, a missing contract universe,
-    # Ctrl-C, an unexpected exception -- and each of those left the check
-    # "started" until Healthchecks called it a hung run.
+    # that sent no /start), or Healthchecks reports a hung run.
     settled = False
 
     def settle(ok: bool, message: str) -> None:
@@ -758,9 +714,8 @@ def main(argv: list[str] | None = None) -> int:
         deadline = _window(run_date, settings, args.force, args.duration_minutes, logger)
         if deadline is None:
             # Exit 0 either way, so systemd stops restarting the unit. Ping
-            # success only when today's capture really ended well: this is
-            # also the path of the restart 10 s after a failed capture, and a
-            # green ping there would clear the page that capture just sent.
+            # success only when today's capture ended well: this is also the
+            # restart 10 s after a failed one, and must not clear its page.
             if _ended_ok_today(logger):
                 settle(True, "capture window already closed; today's capture ended ok")
             else:
@@ -797,15 +752,9 @@ def main(argv: list[str] | None = None) -> int:
         ok = writer.rows_written > 0 and not writer.errors
         logger.log("job_end", job=JOB, rows=writer.rows_written, duration_s=duration_s,
                    ok=ok, **stats)
-        # A capture window that ends with zero rows is a failure, not a
-        # success: the subscription ACKed and nothing arrived. So is any
-        # record lost to a writer error: with later records landing, a green
-        # ping would make a partially lost capture indistinguishable from a
-        # clean run. Healthchecks is the alert channel, and the exit code
-        # agrees with it: both failure paths ping /fail AND return nonzero.
-        # Legitimate zero-row situations stay green above: a holiday exits 0
-        # from the market gate, and an already-closed window returns 0 before
-        # any capture runs.
+        # Zero rows, or any record lost by the writer, is a failure: ping /fail
+        # AND return nonzero. The legitimate zero-row cases returned earlier
+        # (the holiday gate and the closed window).
         if writer.rows_written == 0:
             settle(False, f"captured 0 rows in {duration_s}s; stats={stats}")
             rc = 1
@@ -817,10 +766,8 @@ def main(argv: list[str] | None = None) -> int:
             settle(True, f"ok: rows={writer.rows_written} in {duration_s}s; stats={stats}")
             rc = 0
         if args.duration_minutes is None and not args.force:
-            # After an early close the capture ends at 13:35, but the
-            # liveness check expects pings until 15:55. The outcome is
-            # already settled above, so a /fail is not delayed by the hold.
-            # On a regular day the hold returns at once (16:35 is past 15:57).
+            # The outcome is already settled above, so this hold cannot delay a
+            # /fail. On a regular day it returns at once.
             _hold_liveness(settings, run_date, logger, "capture ended at the early close")
         return rc
     except _FatalAuth as exc:

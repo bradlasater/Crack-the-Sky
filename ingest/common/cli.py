@@ -14,15 +14,9 @@ TypeError after success.
 Healthchecks
 ------------
 Monitoring is **per job**. With ``HEALTHCHECKS_PING_KEY`` set, each job pings
-``{base}/{key}/massive-{job}`` -- a distinct check per job, auto-created on
-first ping via ``?create=1``. That is the point: a single shared check goes
-green as soon as *any* job succeeds, so nine dead jobs hide behind one healthy
-one, and "this job stopped running" -- the failure mode that actually happens
-here -- cannot be detected at all.
-
-Each run sends ``/start`` first, so Healthchecks measures duration and can
-alert on a run that hangs rather than only one that crashes. Exceptions send
-``/fail`` with the error text as the body.
+``{base}/{key}/massive-{job}``, auto-created on first ping via ``?create=1``.
+Each run sends ``/start`` first; exceptions send ``/fail`` with the error text
+as the body. See docs/decisions/healthchecks-per-job.md.
 
 ``HEALTHCHECKS_BASE`` is the **ping root**, not the site root. Hosted is
 ``https://hc-ping.com`` (the default); a self-hosted instance serves pings
@@ -78,13 +72,10 @@ def with_default_date(argv: list[str]) -> list[str]:
     """Return a copy of ``argv`` that ends in ``--date <previous trading day>``.
 
     The jobs that read yesterday's session call this before ``run_job``. An
-    explicit date always wins, in either argparse form: ``--date=X`` is one
-    token, so a test for a bare ``--date`` misses it, and argparse keeps the
-    last value, so the appended default would replace the caller's date.
-
-    T-1 uses the calendar under ``config.default_data_root()``. This runs
-    before ``Settings.load()`` copies .env into the environment, so a bare
-    ``previous_trading_day(today)`` would miss a DATA_ROOT set only in .env.
+    explicit date always wins, in either argparse form (``--date X`` or
+    ``--date=X``). T-1 uses the calendar under ``config.default_data_root()``,
+    because ``Settings.load()`` has not run yet.
+    See docs/decisions/default-target-date.md.
     """
     if any(a == "--date" or a.startswith("--date=") for a in argv):
         return list(argv)
@@ -114,9 +105,7 @@ def _is_retryable(exc: Exception) -> bool:
 
     The HTTP client already retries 429/5xx per request; a job-level retry only
     pays when the *run* died on exhausted retries or on infra outside the
-    client's scope (S3, the websocket feed). Deterministic failures -- a 403
-    PermissionError, a non-retryable 4xx, schema/argument ValueErrors -- would
-    just rerun the whole job for nothing, so they fail on first sight.
+    client's scope (S3, the websocket feed). See docs/decisions/retry-layers.md.
     """
     if isinstance(exc, MassiveHTTPError):
         return exc.status_code in RETRYABLE_STATUS
@@ -184,10 +173,8 @@ def _extra_checks_by_owner() -> dict[str, tuple[str, ...]]:
 def owned_extra_checks(job_name: str) -> tuple[str, ...]:
     """Extra checks this job must settle on a holiday skip.
 
-    The timers fire on weekdays regardless of the market calendar. Job-owned extra
-    checks still have weekday schedules, so a SystemExit(0) from
-    ``require_trading_day`` that only settles the primary check would page
-    them on every weekday holiday.
+    Timers and these checks run on every weekday, so settling only the primary
+    check would page the others on every weekday holiday.
     """
     return _extra_checks_by_owner().get(job_name, ())
 
@@ -238,14 +225,10 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
     ``--force``) -> time ``main_fn`` -> log ``job_end`` -> healthcheck ping
     (``/fail`` suffix on exception).
 
-    Transient exceptions are retried inside the run (see ``_retry_policy``).
-    The systemd units also restart a failed job, but a restart is a new run:
-    the failed run has already sent ``/fail``, so a one-off network blip
-    would still page. Some units also have no restart at all (``restart:
-    null`` in deploy/schedule.json). Retries inside the run share one
-    Healthchecks run: a single ``/start`` up front and exactly one terminal
-    ping at the end. SystemExit (market gate, explicit exits) and
-    KeyboardInterrupt are never retried.
+    Transient exceptions are retried inside the run (see ``_retry_policy``):
+    one ``/start`` up front and exactly one terminal ping at the end. A systemd
+    restart is a new run, and the failed one has already paged. SystemExit
+    (market gate, explicit exits) and KeyboardInterrupt are never retried.
     """
     args = build_parser(job_name).parse_args(argv)
     run_date: date = date.fromisoformat(args.date) if args.date else market_gate.today_et()
@@ -290,21 +273,17 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
                  body=f"{job_name} ok: rows={summary.get('rows', 0)} in {duration_s}s")
             break
         except SystemExit as exc:
-            # market_gate.require_trading_day() exits 0 on holidays, and timers fire
-            # on weekdays regardless of the market calendar. Without a terminal
-            # ping here the check stays in "started" and Healthchecks reports a
-            # hung run on every market holiday -- a false page roughly ten times a
-            # year, which is exactly how alerting gets muted and stops working.
+            # The market gate exits 0 on a holiday, and timers fire on every
+            # weekday. Send a terminal ping here too, or Healthchecks reports a
+            # hung run on every market holiday.
             code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
             duration_s = round(time.monotonic() - start, 3)
             if code == 0:
                 ping(ping_url, "", autocreate,
                      body=f"{job_name} exited early (not a trading day, or nothing to do)")
-                # Extra checks are pinged from main_fn, which never runs on
-                # this path. Settle them here so a weekday holiday does not
-                # breach their grace. Do not ping them on a successful run:
-                # snapshot_sweep withholds the all-chains ping when any chain
-                # failed, and that decision lives in main_fn.
+                # main_fn owns the extra checks but never runs on this path.
+                # Do not ping them after a successful run: snapshot_sweep
+                # withholds its ping when any chain failed.
                 for extra in owned_extra_checks(job_name):
                     extra_url, extra_create = healthcheck_url(settings, extra)
                     ping(
@@ -317,9 +296,8 @@ def run_job(job_name: str, main_fn: MainFn, argv: list[str] | None = None) -> No
             logger.close()
             raise
         except BaseException as exc:  # noqa: BLE001 - must not leave the check hung
-            # BaseException, not Exception: KeyboardInterrupt and other
-            # BaseExceptions would otherwise skip every handler here and leave the
-            # check in "started" until Healthchecks called it a hung run.
+            # BaseException, not Exception: KeyboardInterrupt must also send a
+            # terminal ping.
             interrupted = isinstance(exc, KeyboardInterrupt)
             duration_s = round(time.monotonic() - start, 3)
             if (

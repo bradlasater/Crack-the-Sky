@@ -46,17 +46,10 @@ def _epoch_ms() -> int:
 def _unique_clean_path(out_dir: Path, job: str) -> Path:
     """A parquet path in ``out_dir`` that no file already occupies.
 
-    Names carry a millisecond stamp, so two writes to one partition inside the
-    same millisecond produce the same name and the second silently overwrites
-    the first -- measured at roughly even odds for back-to-back writes, which
-    is what made ``test_quarantine_prior_moves_not_deletes`` flaky.
-
-    Nudging the stamp forward is the fix that keeps the name's *shape*.
-    Readers parse the final ``-``-separated token as an integer stamp
-    (``coverage_audit._sweep_stamps``, ``catalog.files_by_underlying``), so a
-    ``-2`` style suffix would be misread as an underlying, and moving to
-    microseconds would break sweep-gap arithmetic against the millisecond-named
-    files already on disk.
+    Two writes in the same millisecond produce the same name, so the stamp is
+    nudged forward. Do not add a ``-2`` suffix or use microseconds: readers
+    parse the final ``-``-separated token as an epoch-ms integer
+    (``coverage_audit._sweep_stamps``, ``catalog.files_by_underlying``).
     """
     stamp = _epoch_ms()
     while (path := out_dir / f"{job}-{stamp}.parquet").exists():
@@ -67,18 +60,11 @@ def _unique_clean_path(out_dir: Path, job: str) -> Path:
 def _write_parquet_atomic(table: Any, out_dir: Path, job: str) -> Path:
     """Write ``table`` as a new ``{job}-{epoch_ms}.parquet``; returns the path.
 
-    Readers load every ``*.parquet`` in a partition, so a crash in the middle
-    of a write used to leave a broken file that made every later read of that
-    day raise. The table goes to a hidden temporary name that does not end in
-    ``.parquet``, so no reader picks it up, and then appears under its final
-    name in one step.
-
-    That step is a hard link, not ``os.replace``. The name is picked before
-    the write (so the stamp is the start time, as before), and a write can
-    take a while. If another writer lands the same name meanwhile,
-    ``os.replace`` would overwrite its file without an error; ``os.link``
-    fails instead, and the stamp moves on. quarantine_prior already relies on
-    hard links under DATA_ROOT.
+    Readers load every ``*.parquet``, so the table goes to a hidden temporary
+    name first and then appears under its final name in one step. That step is
+    a hard link, not ``os.replace``: a link fails when another writer took the
+    name, and the stamp moves on, where a replace would overwrite its file.
+    See docs/decisions/write-then-quarantine.md.
     """
     import pyarrow.parquet as pq
 
@@ -127,19 +113,16 @@ def write_raw_text(
 ) -> Path:
     """Land a vendor payload verbatim; returns the path.
 
-    ``write_raw`` JSON-encodes an iterable of records, which silently turns a
-    string into one JSON line per character. Payloads that are already a
-    document -- Flex XML, for instance -- need to land byte-for-byte, because
-    the raw zone is the record of truth and is never rewritten.
+    For payloads that are already a document, such as Flex XML: ``write_raw``
+    would turn a string into one JSON line per character.
     """
     day = dt.isoformat() if isinstance(dt, date) else str(dt)
     out_dir = _data_root(data_root) / "raw" / dataset / f"dt={day}"
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = ext.lstrip(".")
-    # Nudge the stamp on a same-millisecond collision rather than overwrite:
-    # the raw zone is the record of truth and is never rewritten. Each
-    # candidate is claimed with exclusive create ('xb') -- an exists-check
-    # followed by 'wb' would let a concurrent writer's payload be truncated.
+    # The raw zone is never rewritten, so nudge the stamp on a collision. Claim
+    # each candidate with exclusive create ('xb'): an exists-check followed by
+    # 'wb' could truncate a concurrent writer's payload.
     payload = text if isinstance(text, bytes) else text.encode("utf-8")
     stamp = _epoch_ms()
     while True:
@@ -223,17 +206,12 @@ def clean_files(
 def _quarantine_candidates(dest: Path, name: str) -> Iterator[Path]:
     """Destination paths under ``dest`` for ``name``, first-free-first.
 
-    Quarantining the same partition twice (a second refilter, or a reconcile
-    rerun) produces same-named sources, and ``Path.replace`` would silently
-    overwrite the earlier quarantined file -- the very data the move exists
-    to keep recoverable. The stamp token is nudged forward rather than given
-    a ``-2`` suffix, for the same reason ``_unique_clean_path`` does: readers
-    parse the final ``-``-separated token as an integer stamp.
+    Quarantining one partition twice produces same-named sources, so the stamp
+    token is nudged forward (see ``_unique_clean_path``).
 
     Callers must claim each candidate atomically (``quarantine_prior`` uses
-    ``os.link``): an exists-check followed by a rename is a TOCTOU pair, and
-    two processes can pick the same free candidate -- different jobs flock on
-    different files but can touch the same partition.
+    ``os.link``): with an exists-check and a rename, two processes can pick the
+    same free name and one file is lost.
     """
     yield dest / name
     stem, dot, suffix = name.partition(".")
@@ -255,18 +233,13 @@ def quarantine_prior(
 ) -> list[Path]:
     """Move this job's earlier output for a partition aside; returns the paths.
 
-    Re-filtering a partition writes a NEW timestamped file, so the previous
-    one would remain and be double-counted by a whole-partition read. Moving
-    rather than deleting keeps the old output recoverable under
-    ``_quarantine/`` -- the raw payload is still on disk either way, but a
-    rename is free and a delete is not reversible.
+    Every write adds a file, so the previous one would be double-counted by a
+    whole-partition read. Files move to ``_quarantine/`` and are never deleted.
 
-    ``only`` restricts the move to an explicit list of paths. That is how a
-    caller quarantines what existed *before* a write it has already confirmed
-    succeeded, without sweeping away the file it just wrote. Quarantining
-    first and writing second would leave the partition with no data at all if
-    the write failed -- during a long refilter, disk exhaustion does exactly
-    that, and the loop would move on to the next date none the wiser.
+    ``only`` restricts the move to an explicit list of paths: the files that
+    existed *before* a write the caller has confirmed. Never quarantine first,
+    because a failed write would leave the partition empty.
+    See docs/decisions/write-then-quarantine.md.
 
     Append-only datasets (``decision_log``) refuse this path: moving the prior
     file would overwrite the decision history the warehouse is required to keep.
@@ -284,12 +257,9 @@ def quarantine_prior(
         if not path.is_file():
             continue
         dest.mkdir(parents=True, exist_ok=True)
-        # Claim the target with an atomic hard link, retrying the next
-        # candidate on FileExistsError, and unlink the source only once the
-        # link has landed -- a check-then-rename pair would let a concurrent
-        # quarantine overwrite the file this one just placed. Source and
-        # destination both live under DATA_ROOT, so they share a filesystem
-        # and hard links are always available.
+        # Claim the target with an atomic hard link and unlink the source only
+        # once the link has landed. Both live under DATA_ROOT, so they share a
+        # filesystem.
         for target in _quarantine_candidates(dest, path.name):
             try:
                 os.link(path, target)
@@ -322,11 +292,9 @@ def replace_clean(
 ) -> Path:
     """Write this job's output for one partition, replacing its earlier output.
 
-    ``write_clean`` adds a new file on every run, so a retry or a second run
-    for the same day leaves two files, and a whole-partition read returns
-    every row twice. This snapshots the job's files, writes the new one, and
-    only then quarantines the snapshot. The order matters: quarantining first
-    would leave the partition empty if the write failed.
+    Snapshots the job's files, writes the new one, and only then quarantines
+    the snapshot. The order matters: quarantining first would leave the
+    partition empty if the write failed.
     """
     if dataset in schemas.APPEND_ONLY_DATASETS:
         # Check before the write: quarantine_prior would refuse after it, and

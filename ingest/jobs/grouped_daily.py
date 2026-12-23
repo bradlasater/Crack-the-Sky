@@ -30,9 +30,8 @@ JOB = "grouped_daily"
 DATASET = "underlying_day_bars"
 GROUPED_PATH = "/v2/aggs/grouped/locale/us/market/stocks"
 # One REST call returns the whole market, so widening this list is free.
-# VIXY/UVXY/VXX are an independent sanity check on the VIX parity curve in
-# clean/forwards -- they are ETF/ETN proxies, not the index, and will drift
-# from it by roll cost; that drift is the signal, not an error.
+# VIXY/UVXY/VXX are a sanity check on the VIX parity curve in clean/forwards.
+# They are proxies and drift from it by roll cost; that is not an error.
 TICKERS = ["SPY", "VIXY", "UVXY", "VXX"]
 
 
@@ -76,10 +75,8 @@ def _main_fn(
         tickers=sorted(wanted) if not keep_all else "all",
     )
     if not matched and results:
-        # The market traded (the response has rows) but none of the wanted
-        # tickers are in it: the date, the ticker list, or the feed itself is
-        # wrong. Fail loudly -- a green empty run is indistinguishable from a
-        # holiday and hides the breakage.
+        # The market traded but none of the wanted tickers are in the answer:
+        # fail loudly, because a green empty run looks like a holiday.
         raise RuntimeError(
             f"grouped feed returned {len(results)} market rows for {run_date} "
             f"but none of the wanted tickers {sorted(wanted)} were among them"
@@ -96,10 +93,9 @@ def _main_fn(
             DATASET, run_date, records, job=JOB, data_root=settings.data_root
         )
         # Replace, do not add: after a Monday holiday Tuesday's T-1 is Friday
-        # again, and a second file would double every bar. Raw keeps both.
-        # Only a run with the timer's scope may replace. --underlying and
-        # --limit cover less, so replacing would drop SPY's bar, and --all
-        # is a hand backfill; those runs add a file as before.
+        # again, and a second file would double every bar. Only a run with the
+        # timer's scope may replace: --underlying and --limit cover less, and
+        # --all is a hand backfill.
         full_scope = not keep_all and args.underlying is None and args.limit is None
         write = landing.replace_clean if full_scope else landing.write_clean
         clean_path = write(

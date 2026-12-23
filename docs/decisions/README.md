@@ -17,7 +17,33 @@ options we rejected.
 
 ## Index
 
-The records are added area by area.
+### Capture
+
+- [Option snapshots come first, because they cannot be pulled again](snapshots-irreplaceable.md)
+- [The websocket capture: explicit tickers, a late end, and a liveness check](websocket-capture-window.md)
+- [Poll quiet contracts less often](trades-adaptive-polling.md)
+- [One rate limit for the whole box, with priority for the sweep](shared-rate-limit.md)
+- [Each underlying gets its own reference price, from put-call parity](parity-reference-price.md)
+
+### Flat files and storage
+
+- [Late flat files: fail the run, then repair the last ten sessions](flatfile-late-publish.md)
+- [Three layers of retry, each for a different kind of failure](retry-layers.md)
+- [Write the new file first, then move the old one aside](write-then-quarantine.md)
+- [Option trades have two sources, and a reader must choose one](trades-two-sources.md)
+- [The vendor's own files say which past days were sessions](session-oracle.md)
+- [Nanosecond timestamps never pass through a float](exact-integer-timestamps.md)
+
+### Reference data
+
+- [Match the whole OPRA root, and read every year as 20xx](opra-roots-and-years.md)
+- [Compare each underlying's contracts with its own last list](contracts-diff-baseline.md)
+- [Discount with the Treasury curve, and fail when there is none](treasury-curve-no-default-rate.md)
+- [Jobs that read yesterday find it on the configured data root](default-target-date.md)
+
+### Operations
+
+- [One Healthchecks check for each job, and an end for every start](healthchecks-per-job.md)
 
 ## How to add one
 

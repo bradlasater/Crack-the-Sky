@@ -6,37 +6,29 @@ HEADs ``us_options_opra/{ds}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz`` on bucket
 the file is not yet published (404) and it is before 12:00 ET, the job sleeps
 300s and retries. The object is downloaded to
 ``raw/flatfiles/{ds}/dt={date}/``, gzip-validated, then filtered to tickers
-whose OPRA *root* is one of ``OPTION_ROOTS`` (SPY, SPX, SPXW, VIX, VIXW). It
-matches the whole root because a plain prefix match also kept unrelated
-underlyings: SPXL/SPXS/SPYG and VIXY are ETFs, not SPY, SPX or VIX. The kept
-rows are written as
-clean parquet (``option_trades`` / ``option_minute_bars`` / ``option_day_bars``
-with ``src='flatfile'``). A manifest entry is appended to
-``_meta/flatfile_manifest.json``.
+whose whole OPRA *root* is one of ``OPTION_ROOTS`` (SPY, SPX, SPXW, VIX, VIXW;
+a prefix match would also keep ETFs such as SPXL and VIXY). The kept rows are
+written as clean parquet (``option_trades`` / ``option_minute_bars`` /
+``option_day_bars`` with ``src='flatfile'``), and a manifest entry is appended
+to ``_meta/flatfile_manifest.json``.
 
 S3 auth failures (InvalidSignature / AccessDenied / 403) print a clear
 "fix S3 creds in .env" message and exit 3.
 
-A local copy whose md5 matches the manifest is reused instead of downloaded,
-so re-filtering history after a roots change costs no bandwidth;
+A local copy whose md5 matches the manifest is reused instead of downloaded;
 ``--force-download`` overrides.
 
-Default ``--date`` is the previous trading day (so the Tue-Sat 11:05 cron
-always targets yesterday); pass ``--date`` explicitly to backfill.
+Default ``--date`` is the previous trading day; pass ``--date`` to backfill.
 
 A dataset the vendor has not published by ``RETRY_UNTIL_ET`` raises
-``FlatfilePullError``, so the run exits 1, pings Healthchecks ``/fail`` and
-lets the unit's ``Restart=on-failure`` try again over the afternoon. The three
-other ways a dataset can be missing -- out of entitlement, genuinely absent
-for a historical date, or ``--dry-run`` -- are not failures and exit 0.
+``FlatfilePullError``: exit 1, a ``/fail`` ping, and systemd tries again. The
+other ways a dataset can be missing (out of entitlement, absent for a
+historical date, ``--dry-run``) exit 0.
 
-On the unattended run (no explicit ``--date``) the job first sweeps the last
-``BACKFILL_LOOKBACK`` session days and re-pulls anything the manifest shows
-missing, so a day left partial by a late publish heals the next morning
-instead of waiting for a human. ``--no-backfill`` skips it. If one pull in
-that sweep raises (a corrupt object, say), the sweep logs it and goes on, the
-T-1 pull still runs, and then the run fails: with ``FlatfilePullError``, or
-with the error itself when it is an S3 blip that run_job retries.
+Without an explicit ``--date`` the job first sweeps the last
+``BACKFILL_LOOKBACK`` session days and re-pulls what the manifest shows is
+missing; ``--no-backfill`` skips it. An error in that sweep fails the run only
+after the T-1 pull. See docs/decisions/flatfile-late-publish.md.
 """
 
 from __future__ import annotations
@@ -83,8 +75,7 @@ RETRY_UNTIL_ET = dtime(12, 0)  # T-1 file is normally published ~11:00 ET
 CHUNK = 1024 * 1024
 
 # How far back the self-heal sweep looks, in session days the manifest knows
-# about. Ten covers a two-week vendor hiccup without turning a cold archive
-# into a re-pull of everything.
+# about. Ten covers a two-week vendor hiccup.
 BACKFILL_LOOKBACK = 10
 
 # How many backfill errors the FlatfilePullError message names.
@@ -99,12 +90,7 @@ LATE, ABSENT, NOT_ENTITLED, DRY_RUN = "late", "absent", "not_entitled", "dry_run
 
 @dataclass
 class PullResult:
-    """One dataset's outcome for one date: the manifest entry, or why not.
-
-    ``_main`` needs the *reason* a dataset is missing, not just the count --
-    a bare None made ``--dry-run`` (three misses, by design) indistinguishable
-    from a vendor running late (the 2026-09-14 hole).
-    """
+    """One dataset's outcome for one date: the manifest entry, or why not."""
 
     entry: dict[str, Any] | None = None
     miss: str | None = None
@@ -114,10 +100,9 @@ class FlatfilePullError(RuntimeError):
     """A dataset the vendor should have published is still missing, or a
     backfill pull raised.
 
-    Raised so run_job exits 1 and pings /fail, which in turn lets the unit's
-    Restart=on-failure have a turn. Deliberately absent from cli._is_retryable:
-    that layer backs off 30s, which is nothing against a vendor hours late, and
-    it would triple the job's wall time before systemd ever got a look in.
+    Raised so run_job exits 1, pings /fail and lets systemd restart the unit.
+    Deliberately absent from cli._is_retryable: a 30s wait is nothing against a
+    vendor hours late. See docs/decisions/retry-layers.md.
     """
 
 _AUTH_ERROR_CODES = {
@@ -151,9 +136,7 @@ def _creds_fail(detail: str) -> None:
     """Print how to fix the S3 keys, then exit 3.
 
     Exit 3, not 1, so that "a human must fix the keys in .env" stands apart
-    from an ordinary failure: run_job puts the exit code in the /fail ping,
-    and it never retries a SystemExit, which is right because new keys will
-    not appear on their own.
+    from an ordinary failure. run_job never retries a SystemExit.
     """
     print(
         "ERROR: Massive flat-file S3 authentication failed "
@@ -175,10 +158,7 @@ def _credentials_work(s3: Any, bucket: str) -> bool:
     """True when the current credentials can still talk to the bucket.
 
     A 403 on ``head_object`` is ambiguous: bad credentials, a dataset above
-    the plan tier (``quotes_v1``), or a date outside the entitled history
-    window -- the vendor returns 403 rather than 404 for 2013 dates even
-    though ``trades_v1`` listings start at 2014. Treating all three as "your
-    keys are broken" made a backfill exit 3 on its first too-old date. A
+    the plan tier (``quotes_v1``), or a date outside the entitled history. A
     successful list proves the keys are fine and the 403 was about the object.
     """
     try:
@@ -197,16 +177,11 @@ def _head_with_retry(
 ) -> str | None:
     """HEAD the object; ``None`` when it exists, else why it does not.
 
-    The reason travels back to ``_main`` because the three misses are not
-    alike: only ``LATE`` is worth failing the run over. Auth errors exit 3.
+    Only ``LATE`` is worth failing the run over. Auth errors exit 3.
 
-    When ``wait_for_publish`` (the T-1 cron case) a 404 is retried every 300s
-    until 12:00 ET, because the vendor publishes yesterday's file around
-    11:00. For any older date that retry is wrong: a 404 there means the file
-    genuinely does not exist, and sleeping burns the whole window three times
-    over per missing date, which is what made backfilling unusable. Callers
-    pass ``wait_for_publish=False`` for historical dates so a 404 is an
-    immediate, logged miss.
+    When ``wait_for_publish`` (the T-1 case) a 404 is retried every 300s until
+    12:00 ET. Pass ``wait_for_publish=False`` for older dates: there a 404
+    means the file does not exist, so it is an immediate, logged miss.
     """
     while True:
         try:
@@ -245,14 +220,8 @@ def manifest_dates(data_root: Path, dataset: str = SESSION_ORACLE) -> set[str]:
     """Dates this job has *finished* landing for ``dataset``, as ISO strings.
 
     The manifest entry is written after the parquet, so this is a completion
-    record rather than a "file exists" guess.
-
-    It is also the cheapest honest answer to "was this date a session?".
-    ``market_gate`` cannot answer it for the past: holidays.json is fed by
-    /v1/marketstatus/**upcoming**, so historical holidays are simply absent
-    and every past weekday looks like a trading day. The vendor publishes a
-    trades_v1 object only for real sessions, which is why history_audit
-    already treats that dataset as the oracle.
+    record. It also proves that a past date was a session, which
+    ``market_gate`` cannot: see docs/decisions/session-oracle.md.
     """
     path = landing.meta_path("flatfile_manifest.json", data_root)
     try:
@@ -270,9 +239,7 @@ def manifest_dates(data_root: Path, dataset: str = SESSION_ORACLE) -> set[str]:
 def _manifest_entry(data_root: Path, dataset: str, d: date) -> dict[str, Any] | None:
     """The manifest row for this dataset+date, if we have landed it before.
 
-    The row is written after the parquet, so its presence is a completion
-    record rather than a "file exists" guess -- which is what makes it safe
-    to skip work on the strength of it.
+    The row is written after the parquet, so it is a completion record.
     """
     path = landing.meta_path("flatfile_manifest.json", data_root)
     try:
@@ -310,10 +277,7 @@ def reuse_local(
 ) -> tuple[int, str] | None:
     """``(bytes, md5)`` when the local copy is byte-identical to what we pulled.
 
-    Re-filtering history -- after widening the ticker roots, say -- otherwise
-    re-downloads tens of gigabytes to produce the same bytes we already hold.
-    Reuse is gated on the manifest md5, so a truncated or half-written file is
-    still fetched again rather than silently trusted.
+    Gated on the manifest md5, so a truncated file is fetched again.
     """
     if not dest.is_file():
         return None
@@ -357,12 +321,8 @@ def _gzip_test(path: Path) -> None:
 def _int_or_none(value: str | None) -> int | None:
     """Parse an integer field, without routing it through a float.
 
-    ``int(float(v))`` silently corrupted nanosecond epochs: they need ~61 bits
-    and float64 carries a 53-bit mantissa, so the low ~8 bits were rounded --
-    measured at 75% of landed trade timestamps, off by up to 128ns. Bar
-    timestamps survived only because they are multiples of 60e9 and so have
-    11 trailing zero bits. The repo's own convention is that timestamps are
-    stored exactly as delivered; this restores that.
+    Never ``int(float(v))``: float64 cannot hold a nanosecond epoch, and the
+    low bits are lost silently. See docs/decisions/exact-integer-timestamps.md.
     """
     if value is None or value == "":
         return None
@@ -420,13 +380,9 @@ _KEEP_RE = r"^O:(" + "|".join(OPTION_ROOTS) + r")\d{6}[CP]\d+$"
 def _cast_int_column(col: Any, type_: Any) -> Any:
     """Cast a string column to an integer type the way ``_int_or_none`` does.
 
-    A plain pyarrow cast rejects decimal spellings: ``"1.0"`` raises rather
-    than yielding 1, which the row-at-a-time path accepts. The fix must not
-    reintroduce the bug this branch exists to remove, so a trailing all-zero
-    fraction is stripped *textually* -- no float ever touches the digits, and
-    a 19-digit nanosecond epoch still lands exactly. Only a genuinely
-    fractional value falls back to float truncation, matching
-    ``int(float(v))``; those are small magnitudes where float64 is lossless.
+    A plain pyarrow cast rejects ``"1.0"``, so a trailing all-zero fraction is
+    stripped *textually*: no float touches the digits of a nanosecond epoch.
+    Only a genuinely fractional value falls back to float truncation.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -444,13 +400,9 @@ def _filter_table(path: Path, dataset: str) -> tuple[Any, int, int]:
     Returns ``(table, rows_in, rows_kept)`` where ``table`` already matches
     ``SCHEMAS[CLEAN_DATASET[dataset]]``.
 
-    The row-at-a-time csv.DictReader path spent ~140s parsing a 12.7M-row
-    trades file, which made re-filtering history impractical (139h for the
-    989 days on disk). Reading columnar and filtering with a regex does the
-    same work in ~13s. Semantics are unchanged: every column is read as a
-    string and cast explicitly, so an empty field becomes null exactly as
-    ``_float_or_none`` / ``_int_or_none`` did, and a column absent from the
-    file is filled with nulls rather than guessed at.
+    Every column is read as a string and cast explicitly, so an empty field
+    becomes null as in ``_filter_file``, and a column absent from the file is
+    filled with nulls. About ten times faster than that row-by-row path.
     """
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -536,12 +488,9 @@ def _filter_file(
 def _update_manifest(data_root: Path, entry: dict[str, Any]) -> Path:
     """Append/replace an entry in _meta/flatfile_manifest.json (keyed by dataset+date).
 
-    A parallel backfill (``BACKFILL_WORKERS`` in scripts/backfill.sh) runs
-    several flatfile_pull processes against the same manifest, so the
-    read-modify-write is serialized with an ``flock`` on a sidecar lock file
-    -- the same pattern SharedTokenBucket uses for its state file -- and the
-    write is a temp-file rename, so an unlocked reader (prune_raw.sh,
-    ``reuse_local``) never sees a half-written manifest.
+    A parallel backfill runs several of these processes, so an ``flock`` on a
+    sidecar file serializes the read-modify-write, and a temp-file rename keeps
+    unlocked readers (prune_raw.sh, ``reuse_local``) from a half-written file.
     """
     path = landing.meta_path("flatfile_manifest.json", data_root)
     with open(path.with_suffix(".lock"), "a", encoding="utf-8") as lock:
@@ -572,15 +521,10 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     dest = (Path(settings.data_root) / "raw" / "flatfiles" / dataset
             / f"dt={d.isoformat()}" / f"{d.isoformat()}.csv.gz")
 
-    # Already in the manifest means already landed, so do nothing. reuse_local
-    # below only skips the *download*: it still re-filters and writes a second
-    # timestamped parquet, which a whole-partition read then double-counts.
-    # That is the hazard refilter.sh quarantines against, and it is not
-    # theoretical -- a repair.sh run for 2026-09-14 landed trades_v1 twice,
-    # 2,861,001 rows counted as 5,722,002. Now that a late sibling dataset
-    # fails the run, every systemd retry would add another copy.
-    # --replace / --force-download are the deliberate rewrite paths (refilter)
-    # and still go through.
+    # Already in the manifest means already landed, so do nothing: reuse_local
+    # below skips only the download, and a second parquet would count every row
+    # twice. --replace and --force-download rewrite on purpose.
+    # See docs/decisions/flatfile-late-publish.md.
     rewriting = (getattr(args, "replace", False)
                  or getattr(args, "force_download", False))
     landed = None if rewriting else _manifest_entry(
@@ -595,28 +539,18 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
                                  "rows_kept": landed.get("rows_kept") or 0,
                                  "bytes": landed.get("bytes") or 0})
 
-    # Reuse is decided BEFORE touching S3. A re-filter of bytes already on
-    # disk must not depend on the vendor being reachable, the credentials
-    # being current, or the object still existing -- HEADing first would make
-    # a local, manifest-verified rewrite fail for reasons that have nothing
-    # to do with it.
+    # Decide reuse BEFORE touching S3: filtering bytes already on disk must not
+    # depend on the vendor, the credentials, or the object still existing.
     reused = None if getattr(args, "force_download", False) else reuse_local(
         dest, Path(settings.data_root), dataset, d
     )
 
     if reused is None:
         logger.log("flatfile_head", dataset=dataset, key=key)
-        # Only wait for publication when this is the file the vendor is about
-        # to publish (yesterday's). Older dates resolve a 404 immediately.
-        #
-        # A dry run never waits: RETRY_SLEEP_S until 12:00 ET is the right
-        # behaviour for the 11:05 cron run and absurd for an inspection, which
-        # would sit there for the best part of an hour before printing what it
-        # already knew at the first HEAD.
-        #
-        # The calendar must be the configured root's, the same one main()
-        # used to pick T-1. Otherwise a holiday known only to that root makes
-        # T-1 look like an old date, and its 404 is an instant ABSENT.
+        # Only wait for the file the vendor is about to publish (yesterday's),
+        # and never in a dry run. The calendar must be the configured root's,
+        # the one main() used to pick T-1, or a holiday known only to that root
+        # makes T-1 look like an old date.
         wait_for_publish = (
             not args.dry_run
             and d >= previous_trading_day(market_gate.today_et(), settings.data_root)
@@ -625,12 +559,8 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
         if args.dry_run:
             logger.log("flatfile_dry_run", dataset=dataset, key=key,
                        present=miss is None)
-            # LATE is the one classification that raises, exits 1 and pings
-            # /fail, so a dry run must never return it -- an inspection that
-            # fails the production check is worse than no inspection. Observed
-            # 2026-09-21: `--dry-run --date <unpublished>` after the cutoff
-            # reddened massive-flatfile-pull. ABSENT and NOT_ENTITLED are real
-            # findings that already exit 0, so they travel back unchanged.
+            # LATE raises and pings /fail, so a dry run must never return it.
+            # ABSENT and NOT_ENTITLED are real findings that exit 0.
             return PullResult(miss=DRY_RUN if miss in (None, LATE) else miss)
         if miss is not None:
             return PullResult(miss=miss)
@@ -652,17 +582,14 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
         table = table.slice(0, args.limit)
 
     clean = CLEAN_DATASET[dataset]
-    # Snapshot what is already here, write, and only then move the old files
-    # aside. Quarantining first would empty the partition if the write below
-    # failed -- and during a long refilter the likely cause of that failure,
-    # a full disk, is exactly when losing the only copy hurts most.
+    # Write first, then move the old files aside. Never reorder: a failed write
+    # must not leave the partition empty.
+    # See docs/decisions/write-then-quarantine.md.
     prior = (landing.clean_files(clean, d, JOB, settings.data_root)
              if getattr(args, "replace", False) else [])
     if getattr(args, "replace", False) and clean == RECONCILED_DATASET:
-        # reconcile writes these same flat-file rows again under its own name
-        # and moves our file aside. Without this, a refilter of a reconciled
-        # day finds none of our files to replace, and the new file sits next
-        # to reconcile's copy: every row counted twice.
+        # reconcile rewrites these same rows under its own name, so replace its
+        # file too. Otherwise every row is counted twice.
         prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
     clean_path = landing.write_clean_table(
         clean, d, table, job=JOB, data_root=settings.data_root
@@ -692,17 +619,11 @@ def incomplete_recent_days(
 ) -> list[tuple[date, list[str]]]:
     """Recent session days the manifest shows as partly landed, oldest first.
 
-    A date with *some* dataset landed was certainly a session -- the vendor
-    publishes nothing at all for a closed day -- so a date carrying one or two
-    of the three is a hole provable without asking the vendor anything. A date
-    carrying none of them is ambiguous (a holiday, or a total miss) and is
-    deliberately left alone: deciding that needs the trades-object HEAD oracle
-    and the trading_days.json cache that history_audit owns, not a guess from
-    here.
+    A date with *some* dataset landed was certainly a session, so what is
+    missing is a hole. A date with none is ambiguous (a holiday, or a total
+    miss) and is left to history_audit.
 
-    ``before`` is exclusive. The caller's own target is pulled immediately
-    after this runs, and sweeping it too would either duplicate that work or,
-    for T-1, sit in the publish wait twice.
+    ``before`` is exclusive: the caller pulls its own target right after this.
     """
     landed = {ds: manifest_dates(data_root, ds) for ds in DATASETS}
     sessions: set[date] = set()
@@ -725,34 +646,17 @@ def _backfill(s3: Any, settings: Settings, before: date,
               errors: list[tuple[str, Exception]] | None = None) -> dict[str, int]:
     """Re-pull datasets missing from recent session days; returns counters.
 
-    This is the fix for the class of bug rather than the instance. On
-    2026-09-15 the vendor published minute_aggs_v1 and day_aggs_v1 for
-    2026-09-14 after the 12:00 ET cutoff; the run exited 0 two datasets short
-    and nothing looked at that date again, because the job only ever targets
-    T-1. With this sweep the next morning's run closes it unattended.
+    Does not raise for a day the vendor never fills: that would fail this job
+    forever, and history_audit already alerts on a gap that persists.
 
-    Deliberately does not raise. A day the vendor never fills would otherwise
-    fail this job forever -- masking a fresh T-1 failure behind a stale one
-    and burning the restart budget on a hole that is not going to close.
-    history_audit already alerts weekly on a gap that persists, with the
-    oracle to tell a hole from a holiday.
+    An exception from one (day, dataset) is a bad object or a bug, not a miss.
+    It is counted in ``backfill_failed``, appended to ``errors`` as ``(where,
+    exception)``, and the sweep goes on; ``_main`` fails the run after the T-1
+    pull. Broken S3 keys still exit 3 at once (SystemExit is not caught here).
 
-    An exception from one (day, dataset) is not a miss, though: it is a bad
-    object or a bug, and the vendor will not fix it by publishing. It is
-    counted in ``backfill_failed``, appended to ``errors`` as ``(where,
-    exception)``, and the sweep goes on. ``_main`` then fails the run after
-    the T-1 pull, so the T-1 data still lands and the error is still loud.
-    Broken S3 keys still exit 3 at once: ``_creds_fail`` raises SystemExit,
-    which is not caught here.
-
-    Always logs ``flatfile_backfill_swept`` and always returns counters, even
-    when it finds nothing. A silent no-op is the expected result on a healthy
-    archive, and without a record of it "the sweep ran and found nothing" and
-    "the sweep never ran" read identically in the log -- which made the
-    unattended verification this sweep was written for impossible to sign off.
-    The empty dict stays reserved for the sweep being *disabled* (an explicit
-    ``--date``, ``--no-backfill`` or a dry run), so the absence of a
-    ``backfilled`` key in ``job_end`` means something different from a zero.
+    Always logs ``flatfile_backfill_swept`` and returns counters, even when it
+    finds nothing. The empty dict is reserved for the sweep being *disabled*.
+    See docs/decisions/flatfile-late-publish.md.
     """
     days = incomplete_recent_days(Path(settings.data_root), before)
     logger.log("flatfile_backfill_swept", lookback=BACKFILL_LOOKBACK,
@@ -807,16 +711,14 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
         **swept,
     }
     if late or backfill_errors:
-        # Log the counters the raise is about to cost: run_job writes
-        # job_error instead of job_end on an exception, and this incident was
-        # read off exactly these fields four days after the fact.
+        # Log the counters now: run_job writes job_error, not job_end, on an
+        # exception, and they would be lost.
         logger.log("flatfile_summary", date=d.isoformat(), **summary)
         transient = [exc for _, exc in backfill_errors if _is_retryable(exc)]
         if transient and not late:
-            # Before the sweep caught errors, an S3 blip here reached run_job,
-            # which retries the whole run after a short wait. Keep that: T-1
-            # was pulled already, so the retry only repeats the sweep. Not when
-            # T-1 is late, which systemd's restart handles, not a 30s wait.
+            # Let run_job retry an S3 blip: T-1 was pulled already, so the retry
+            # only repeats the sweep. Not when T-1 is late, which systemd's
+            # restart handles.
             raise transient[0]
         problems = []
         if late:
@@ -849,10 +751,8 @@ def main(argv: list[str] | None = None) -> int:
     # the appended default then wins (argparse keeps the last --date).
     explicit_date = any(a == "--date" or a.startswith("--date=") for a in argv)
     if not explicit_date:
-        # Resolve against DATA_ROOT without requiring full Settings (the
-        # market gate only needs the holidays cache location). This runs
-        # before run_job's Settings.load(), so a DATA_ROOT that lives only in
-        # .env needs config.default_data_root.
+        # Use the configured root: this runs before Settings.load(), so a
+        # DATA_ROOT that lives only in .env needs config.default_data_root.
         prev = previous_trading_day(market_gate.today_et(), default_data_root())
         argv += ["--date", prev.isoformat()]
     def main_fn(a, st, log):

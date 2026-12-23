@@ -4,24 +4,16 @@ Lives in ``ingest.common`` rather than ``pricing`` so the ingest jobs can use
 it without importing the pricing stack (which carries numpy/scipy). It is
 re-exported from :mod:`pricing.rates` for the pricing API surface.
 
-Every option in this repo was priced with a hardcoded ``r`` (0.04 by default,
-or ``DRIFT_CHECK_R``). For a 5-45 DTE book the correct discount rate is the
-short end of the par curve -- 3.84% (1M) to 3.90% (3M) as of 2026-08-28 -- and
-a flat 4.00% pushes a small, systematic, one-directional error into every
-inverted IV.
-
-This reads what ``ingest.jobs.rates_sync`` lands and interpolates **linearly in
+Reads what ``ingest.jobs.rates_sync`` lands and interpolates **linearly in
 time to maturity** across the quoted tenors, holding the endpoints flat outside
-them. Linear-in-T on par yields is deliberately unclever: it is transparent,
-monotone between quotes, and cannot manufacture a curve shape the data does not
-contain. Anything fancier (bootstrapping zeros, splining forwards) is a
-modelling choice that belongs where the model lives, not in a rate lookup.
+them.
 
 Rates are quoted in **percent** in the source and returned here as **decimals**
 (3.84 -> 0.0384), because that is what every pricing entry point expects.
 
-Falls back loudly: a missing partition or an unusable curve raises rather than
-silently returning a default, since a wrong ``r`` is invisible in the output.
+There is no default rate: a missing partition or an unusable curve raises,
+since a wrong ``r`` is invisible in the output.
+See docs/decisions/treasury-curve-no-default-rate.md.
 """
 
 from __future__ import annotations
@@ -110,22 +102,10 @@ def load_curve(
     The par curve is published on business days, so a Monday option is priced
     off Friday's curve.
 
-    Memoised, because the read underneath is not cheap and the callers ask for
-    the same curve over and over. Every partition must be scanned (see below),
-    and ``pricing.from_market.resolve_r`` calls this once per *quote* -- so
-    pricing one chain re-read the whole ``treasury_yields`` history, back to
-    1962, several hundred times. ``pricing.term_structure.build_for_date``
-    already works around it by hoisting the curve out of its expiry loop, and
-    its docstring records what that was worth: a full-history backfill went
-    from ~63 minutes to a few. Caching here fixes the rest of the callers
-    without each having to know. Under that, the parsed history is kept per
-    data root (see ``_HISTORY``), so a new date does not re-read the files.
-
-    The cache is per process and every consumer is a short-lived job, so a
-    curve landed by ``rates_sync`` mid-run is picked up by the next one.
-    Anything that writes a curve and then reads it back in the same process --
-    a long-lived service, or a test -- must call :func:`clear_curve_cache`
-    rather than assume freshness.
+    Memoised per process, because callers ask for the same curve once per quote
+    and every partition must be scanned (see ``_history``). Anything that
+    writes a curve and then reads it back in the same process must call
+    :func:`clear_curve_cache`.
     """
     want = on_or_before.isoformat() if isinstance(on_or_before, date) else str(on_or_before)
     # lru_cache needs hashable, stable keys; a PathLike would otherwise make
@@ -139,13 +119,10 @@ def clear_curve_cache() -> None:
     _HISTORY.clear()
 
 
-# Parsed treasury_yields history per data root: (file signature, sorted
-# dates, the row kept for each date). The per-date memo above only helps
-# when the same date is asked for again; an archive rebuild asks for a new
-# date every session, and each one re-read the whole history (~0.12 s a date
-# on the 1962+ file set). The signature is every file's path, mtime and
-# size, so a curve landed or rewritten mid-process is picked up the next
-# time a new date is looked up, exactly as the full re-read did.
+# Parsed treasury_yields history per data root: (file signature, sorted dates,
+# the row kept for each date), so an archive rebuild does not re-read it for
+# every session. The signature is every file's path, mtime and size, so a curve
+# landed mid-process is picked up the next time a new date is looked up.
 _HISTORY: dict[str, tuple[tuple[tuple[str, int, int], ...], list[str], list[dict[str, Any]]]] = {}
 
 
@@ -158,12 +135,9 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]]]:
             f"no {DATASET} data under {root}; run `python -m ingest.jobs.rates_sync`"
         )
 
-    # Every partition must be scanned. `dt=` is the *ingestion run date*, not
-    # the curve date: a resumed `--full` walk writes progressively older
-    # history into progressively newer partitions, so the newest partition can
-    # hold 1962 rows while an older one holds last week's curve. Stopping at
-    # the first partition with any match would then return a decades-stale
-    # curve for a current quote.
+    # Scan every partition. `dt=` is the *ingestion run date*, not the curve
+    # date: a `--full` walk writes old history into new partitions, so stopping
+    # at the first match could return a curve that is decades old.
     files = [path for part in sorted(root.glob("dt=*")) for path in sorted(part.glob("*.parquet"))]
     signature = tuple(
         (str(path), st.st_mtime_ns, st.st_size) for path in files for st in (path.stat(),)
@@ -172,9 +146,8 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]]]:
     if cached is not None and cached[0] == signature:
         return cached[1], cached[2]
 
-    # Tie rule: when two rows carry the same date, the first one in
-    # partition, file and row order wins (the old scan replaced its best
-    # row only on a strictly later date).
+    # Tie rule: when two rows carry the same date, the first one in partition,
+    # file and row order wins.
     by_date: dict[str, dict[str, Any]] = {}
     for path in files:
         for row in pq.read_table(path).to_pylist():

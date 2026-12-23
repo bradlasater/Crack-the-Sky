@@ -9,15 +9,9 @@ The statement is generated asynchronously, so ``GetStatement`` answers with
 error 1019 ("statement generation in progress") for the first few seconds; that
 is expected and is polled, not an error.
 
-Why this lives next to the market data: an execution is only interpretable
-against the tape it happened in. Landing fills beside ``option_trades`` and
-``option_snapshots`` means a fill can be placed in the chain -- what the
-surface looked like, where the print sat in the day's volume -- which is the
-whole point of collecting them here rather than reading them in a browser.
-
-The vendor XML is landed verbatim under ``raw/`` and the projection under
-``clean/``, exactly as flat files are handled: the vendor payload is the record
-of truth and is never rewritten.
+Fills land beside ``option_trades`` and ``option_snapshots`` so that each one
+can be placed in the chain it traded in. The vendor XML is landed verbatim
+under ``raw/`` and the projection under ``clean/``.
 
 Run: ``python -m ingest.jobs.ibkr_executions [--date YYYY-MM-DD]``
 """
@@ -295,11 +289,9 @@ def check_parsed(records: list[dict[str, Any]]) -> None:
     """Fail when rows arrived but the field names clearly did not match.
 
     Flex attribute spellings depend on how the query was configured, and
-    ``dict.get`` on a name IBKR does not emit yields None rather than an
-    error. Without this, a query missing (say) UnderlyingSymbol/Strike/Expiry
-    lands a full set of rows whose every column is null, and the job reports
-    success. These two checks are deliberately narrow -- they fire only when
-    a whole class of fields is absent, never on one odd row.
+    ``dict.get`` on a wrong name yields None, so a wrong query would land rows
+    whose every column is null. These two checks are deliberately narrow: they
+    fire only when a whole class of fields is absent, never on one odd row.
     """
     if not records:
         return

@@ -64,10 +64,9 @@ def _ws_raw_stats(data_root: Path, d: date) -> dict[str, Any] | None:
                         tickers.add(rec["sym"])
                     volume += rec.get("v") or 0
     if rows == 0:
-        # Files exist but nothing parsed out of them. That is not "the
-        # websocket captured nothing" -- it is a reader that no longer
-        # understands the format on disk, which is how this comparison
-        # silently degraded into flat-file-vs-zero. Say so instead.
+        # Files exist but nothing parsed out of them: the reader no longer
+        # understands the format on disk. Never report that as "the websocket
+        # captured nothing".
         raise UnreadableWsCapture(
             f"{len(files)} raw WS file(s) for {d.isoformat()} parsed to 0 records"
         )
@@ -123,10 +122,8 @@ def _main(
         return {"rows": len(ff_records), "reconciled": False, **summary}
 
     # Flat file always wins: rewrite the partition with only flatfile rows.
-    # Write the replacement FIRST, then move the old files aside: the other
-    # order (delete, then write) leaves the partition with no data at all when
-    # the write fails -- disk exhaustion mid-rewrite does exactly that -- and a
-    # delete is not recoverable. Same pattern as landing.quarantine_prior.
+    # Write the replacement FIRST, then move the old files aside.
+    # See docs/decisions/write-then-quarantine.md.
     part_dir = data_root / "clean" / CLEAN_DATASET / f"dt={d.isoformat()}"
     prior = sorted(part_dir.glob("*.parquet")) if part_dir.is_dir() else []
     out = landing.write_clean(CLEAN_DATASET, d, ff_records, job=JOB, data_root=data_root)

@@ -177,6 +177,7 @@ jobs:
 
           names = [f"{u['unit']}.{ext}" for u in schedule["units"] for ext in ("service", "timer")]
           names.append("massive-alert@.service")
+          names.append("massive-ws-boot-catchup.service")
           for name in names:
               got = installed / name
               if not got.exists():
@@ -200,6 +201,15 @@ jobs:
               if timer not in timers:
                   print(f"NOT LOADED: {timer}")
                   failed = True
+
+          # Installed but not enabled would look fine until the next reboot.
+          enabled = subprocess.run(
+              ["systemctl", "--user", "is-enabled", "massive-ws-boot-catchup.service"],
+              capture_output=True, text=True,
+          ).stdout.strip()
+          if enabled != "enabled":
+              print(f"NOT ENABLED: massive-ws-boot-catchup.service ({enabled or 'not found'})")
+              failed = True
 
           sys.exit(1 if failed else 0)
           EOF

@@ -7,8 +7,9 @@ coverage"), which cannot run over history until this is fixed. Scope:
 a rebuild of `clean/vol_surface`, and the docs that describe the surface.
 
 Status (2026-12-23): **all ten decisions are made. Steps 1–5b are built,
-with tests. Next is step 6, the check over every session. The rebuild (step
-7) needs its own approval, and this branch must not merge before it.**
+with tests, and step 6 has run over every session. Limits 1 and 2 are met.
+Limit 3 is not met as written; step 6 says why. The rebuild (step 7) needs its
+own approval, and this branch must not merge before it.**
 
 ---
 
@@ -544,19 +545,19 @@ VIX and VIXW therefore keep plain parity: each of their forwards is its own VX
 future, not a point on one smooth curve.
 
 *What it costs `atm_term_structure`.* A row needs one strike with both a call
-and a put. Fewer strikes have both inside an hour, so rows are lost. Same 121
-sessions, compared with the day closes:
+and a put. Fewer strikes have both inside an hour, so rows are lost. Over all
+1,081 sessions, compared with the landed rows:
 
 | rows kept | 1–45 DTE | > 45 DTE |
 |---|---|---|
-| SPY | 100% | 87% |
-| SPX | 100% | 66% |
-| SPXW | 87% | 60% |
-| VIX | 100% | 63% |
-| VIXW | 77% | — |
+| SPY | 100% | 88% |
+| SPX | 97% | 67% |
+| SPXW | 86% | 60% |
+| VIX | 97% | 63% |
+| VIXW | 74% | — |
 
-The rows that stay are better: for SPXW up to 45 DTE, the p90 gap between the
-call's and the put's vol falls from 1.85 points to 0.43. `spy_spot` is the only
+The rows that stay are better: on 121 sampled sessions, for SPXW up to 45 DTE,
+the p90 gap between the call's and the put's vol falls from 1.85 points to 0.43. `spy_spot` is the only
 job that reads this dataset. It uses the nearest SPY expiry, where nothing is
 lost.
 
@@ -597,12 +598,60 @@ landed, beyond what B changes by design (reported, not assumed); and the
 volatility-quartile skew in the missing sessions is gone. If SPXW falls
 short, stop and report rather than loosen a guard.
 
+**Step 6 results (2026-12-23).** Every session from 2022-08-31 to 2026-12-22
+was built in memory with the code in `b799a10`. 1,081 of 1,082 give both an SPXW
+and an SPX surface. The other is 2024-08-05, refused because its tape stops at
+13:15. The fitter drops a book slice in 12 sessions.
+
+| limit (decision 9) | result | met? |
+|---|---|---|
+| at most 5% of sessions lose an expiry on a feature tenor | 7 of 1,081 (0.65%) | yes |
+| at most 1% of tenor rows missing | 0 of 5,405 | yes |
+| holes no more common in volatile markets | see below | **not as written** |
+
+| sessions by SPY volatility | calmest | 2nd | 3rd | most volatile |
+|---|---|---|---|---|
+| lose an expiry on a feature tenor | 0 of 265 | 1 of 265 | 1 of 265 | **5 of 264** |
+| book expiries lost | 2.5% | 1.6% | 1.8% | 2.6% |
+
+Counting every lost expiry, the calmest and the most volatile quarter are the
+same. Counting only losses on a tenor, the most volatile quarter has more, and
+that is unlikely to be chance (p = 0.012 against the other three).
+
+The cause looks like the calendar more than the volatility. Four of the seven
+are from October 2022 to January 2023, when 80 of 83 sessions were in the most
+volatile quarter and few contracts traded in the expiries that were lost: 2 to
+6 in the last hour. From February 2023 on it is 1 of 184 volatile sessions
+against 2 of 792 others.
+
+The effect on a feature is small. All seven are at the 21-session tenor, and in
+every one it is still read between expiries at most 4 sessions apart. In one
+(2024-12-06) nothing is lost at all: 2025-01-09 was a market closure, so the
+expiry before it has the same session count. To size the error, the 21-session
+expiry was hidden in every session that has one and read off its neighbours:
+
+| error in 21-session ATM vol, points | calmest | 2nd | 3rd | most volatile |
+|---|---|---|---|---|
+| median | 0.10 | 0.09 | 0.10 | 0.15 |
+| p90 | 0.25 | 0.27 | 0.34 | 0.50 |
+
+For comparison, the prices themselves carry a median error of about 0.44 points
+(step 5a). The worst single case is 6 points.
+
 **Step 7 — rebuild and swap.** Every session's chain can change under B, so
 this is a full rebuild. It follows the calendar plan's decision-5 procedure:
 rebuild into staging, verify every partition, swap outside the Tue–Sat
 12:00–12:30 window with `surface`/`coverage_audit` stopped, and keep the old
-tree until a week of jobs is clean. Nothing else has to be rebuilt:
-`vol_features` has not landed yet, and drift_check reads only T-1.
+tree until a week of jobs is clean. `vol_features` has not landed yet, and
+drift_check reads only T-1.
+
+*(Corrected 2026-12-23.)* Four datasets change, not one, and they must be
+rebuilt in this order: `atm_term_structure`, then `spy_spot` (838 of its 1,082
+rows are derived from the SPY term structure), then `rv_forecast` (fit on
+`spy_spot`); and `vol_surface`. All four are swapped together.
+`_meta/spy_spot_calibration.json` belongs to `spy_spot` and moves with it.
+2024-08-05 will have no surface and no ATM rows. Before the swap, check what
+that does to its `spy_spot` row, which is derived today.
 
 **Step 8 — docs.** `docs/pricing.html` (the guard's grid, the drop rule, the
 per-root rule), `docs/ingest.html` (the audit check), IMPROVEMENTS.md (the

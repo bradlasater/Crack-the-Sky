@@ -169,6 +169,16 @@
         do not repair them. A sweep still counted as <code>stray</code> on that
         day is a real out-of-schedule sweep and is worth a look.
       </p>
+      <p>
+        <code>drift_check</code> still runs at 17:00, but it reads the chain as
+        of 13:40. A FAIL with "no contracts priced" and a very high
+        <code>stale</code> count means it used 16:40, so check that
+        <code>_meta/holidays.json</code> lists the day as
+        <code>early-close</code>. That file keeps only current and future
+        dates. To re-run an older half day, pass
+        <code>--cutoff-et 13:40</code>; contracts that expired that day are then
+        priced as live.
+      </p>
 
       <footer>
         docs/red-day.html — Crack the Sky handbook.

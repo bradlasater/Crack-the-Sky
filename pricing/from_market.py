@@ -612,6 +612,7 @@ def greeks_asof(
     conventions: GreeksConventions = DEFAULT_CONVENTIONS,
     counts: ChainCounts | None = None,
     european_iv: bool = False,
+    session_close_ns: int | None = None,
 ) -> pa.Table:
     """Last snapshots and forwards at or before ``asof_ns`` → own IV and Greeks.
 
@@ -642,6 +643,14 @@ def greeks_asof(
     fabricated IVs; there is deliberately no ``day_close`` fallback). Rows
     priced off ``day_close``, and ``last`` prints with no trade stamp, are
     not age-filtered. Pass ``None`` to disable.
+
+    ``session_close_ns`` (if set) is the real close of session ``dt``. From
+    that instant on, every contract that expires on ``dt`` counts as expired.
+    It matters only on a half day: SPY and SPXW settle at 13:00 ET then, but
+    :func:`expiry_instant` without a calendar still says 16:00, so they would
+    be priced as live for three more hours. On a full session the two times
+    are equal and nothing changes. Contracts that expire on a *later* half day
+    still get the 16:00 time.
     """
     # r=None means "resolve per contract from the Treasury curve"; only an
     # explicitly supplied rate has to be finite.
@@ -700,6 +709,13 @@ def greeks_asof(
             continue
         qte = replace(quote, asof_ns=int(priced_asof))
 
+        if (
+            session_close_ns is not None
+            and qte.contract.expiry == dt
+            and int(priced_asof) >= session_close_ns
+        ):
+            n_expired += 1
+            continue
         try:
             year_fraction(qte.contract, int(priced_asof))
         except ValueError:

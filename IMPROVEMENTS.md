@@ -80,7 +80,10 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   traded, and prices as live for three hours after it has settled. AM-settled
   roots are unaffected: an early close moves the close, not the open. Wiring
   the live path is step 4 of `docs/plans/trading-day-calendar.md`; the first
-  date it actually bites is 2026-11-27.
+  date it actually bites is 2026-11-27. **Partly fixed**: on the half day
+  itself, `drift_check` now reads the chain as of 13:40 and counts that day's
+  expiries as expired. Before the half day, those contracts still carry the
+  extra three hours.
 - `pricing/daycount.py` — **fixed in code 2026-12-10; archive rebuild owed.**
   AM-settled roots (SPX standard monthlies, VIX, VIXW) no longer count the
   expiry-day session, and the ACT/365 tail subtracts 6.5 hours. The landed

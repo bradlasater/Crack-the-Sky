@@ -66,7 +66,10 @@
       <p>
         <code>python -m pricing.drift_check</code> at <strong>17:00 ET</strong>
         Mon–Fri, after the 16:35 EOD snapshot. As-of is the last snapshot at or
-        before <strong>16:40 ET</strong>.
+        before <strong>16:40 ET</strong>, 40 minutes after the close. On a half
+        day the close is 13:00, so the cutoff is <strong>13:40 ET</strong>, and
+        contracts that expire that day are counted as <code>expired</code>.
+        Half days come from <code>_meta/holidays.json</code>.
       </p>
 
       <h2 id="canary-pass-fail">Identity-first pass/fail</h2>

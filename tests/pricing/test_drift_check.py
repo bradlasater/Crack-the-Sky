@@ -26,11 +26,12 @@ from pricing.drift_check import (
     Thresholds,
     align_vendor,
     cutoff_asof_ns,
+    default_cutoff_et,
     evaluate_drift,
     main,
     run_drift,
 )
-from pricing.from_market import CHAIN_CRR_STEPS, ChainCounts, greeks_asof
+from pricing.from_market import CHAIN_CRR_STEPS, ChainCounts, ChainError, greeks_asof
 from tests.marketdata.conftest import forward_row
 from tests.pricing.test_from_market_chain import (
     ASOF_NS,
@@ -421,6 +422,101 @@ def test_cutoff_is_1640_et_on_the_partition_date() -> None:
     assert ns > ASOF_NS
     got = datetime.fromtimestamp(ns / 1e9, tz=ET)
     assert got.hour == 16 and got.minute == 40
+
+
+def _mark_early_close(root: Path, d: date) -> None:
+    meta = root / "_meta"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "holidays.json").write_text(
+        json.dumps([{"date": d.isoformat(), "status": "early-close"}]),
+        encoding="utf-8",
+    )
+
+
+def _half_day_warehouse(tmp_path: Path) -> None:
+    """One live SPXW call and one that expires on ``DT``, both last traded 12:55."""
+    traded = int(datetime(DT.year, DT.month, DT.day, 12, 55, tzinfo=ET).timestamp() * 1e9)
+    live = _null_vendor(_spxw_snap(_spxw_last(), vendor_iv=None, vendor_delta=None))
+    expiring = dict(live, ticker="O:SPXW260828C07700000",
+                    details_expiration_date=DT.isoformat())
+    for rec in (live, expiring):
+        rec["last_trade_sip_timestamp_ns"] = traded
+    fwd = [
+        forward_row(underlying="I:SPX", expiry=e, forward=F_SPX, asof_ns=traded)
+        for e in (EXPIRY, DT.isoformat())
+    ]
+    _write(tmp_path, snap=[live, expiring], fwd=fwd, ms=traded // 1_000_000)
+
+
+def _run_half_day(tmp_path: Path, **kwargs) -> DriftReport:
+    return run_drift(
+        DT, r=R, data_root=tmp_path, roots=("SPXW",), crr_steps=21,
+        thresholds=LOOSE, **kwargs,
+    )
+
+
+def test_default_cutoff_follows_the_close(tmp_path: Path) -> None:
+    assert default_cutoff_et(DT, tmp_path) == drift_mod.DEFAULT_CUTOFF_ET
+    _mark_early_close(tmp_path, DT)
+    assert default_cutoff_et(DT, tmp_path) == "13:40"
+
+
+def test_half_day_prices_the_chain_and_expires_that_days_contracts(
+    tmp_path: Path,
+) -> None:
+    """2026-11-27: a 16:40 as-of made every print stale and the canary FAILed."""
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    report = _run_half_day(tmp_path)
+    assert report.status == "PASS"
+    assert report.cutoff_et == "13:40"
+    assert report.counts["priced"] == 1
+    assert report.counts["stale"] == 0
+    # It settled at 13:00, so at 13:40 it must not be priced as live.
+    assert report.counts["expired"] == 1
+
+
+def test_half_day_explicit_cutoff_still_wins(tmp_path: Path) -> None:
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    with pytest.raises(ChainError, match="stale=1"):
+        _run_half_day(tmp_path, cutoff_et="16:40")
+
+
+def test_same_day_expiry_is_live_until_the_early_close(tmp_path: Path) -> None:
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    before = _run_half_day(tmp_path, cutoff_et="12:59")
+    assert before.counts["expired"] == 0
+    at_close = _run_half_day(tmp_path, cutoff_et="13:00")
+    assert at_close.counts["expired"] == 1
+
+
+def test_full_session_same_day_expiry_is_live_at_1340(tmp_path: Path) -> None:
+    """The early expiry must come from the calendar, not from the clock."""
+    _half_day_warehouse(tmp_path)
+    report = _run_half_day(tmp_path, cutoff_et="13:40")
+    assert report.counts["expired"] == 0
+
+
+def test_cli_logs_and_reports_the_half_day_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drift_mod, "_dotenv", lambda: {})
+    monkeypatch.setattr(drift_mod, "ping", lambda *a, **k: None)
+    monkeypatch.setenv("LOG_ROOT", str(tmp_path / "logs"))
+    _half_day_warehouse(tmp_path)
+    _mark_early_close(tmp_path, DT)
+    code = main([
+        "--date", DT.isoformat(), "--r", str(R), "--roots", "SPXW",
+        "--min-compare", "1", "--crr-steps", "21", "--data-root", str(tmp_path),
+    ])
+    assert code == 0
+    report = json.loads((tmp_path / "_meta" / "drift_check.json").read_text())
+    assert report["cutoff_et"] == "13:40"
+    logs = "".join(p.read_text() for p in (tmp_path / "logs").rglob("*.log"))
+    start = next(json.loads(x) for x in logs.splitlines() if '"job_start"' in x)
+    assert start["cutoff_et"] == "13:40"
 
 
 def test_cent_reprice_residual_fails_the_solver_band() -> None:

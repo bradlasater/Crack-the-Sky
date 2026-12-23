@@ -46,15 +46,15 @@ from datetime import time as dtime
 from pathlib import Path
 from typing import Any
 
-from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
+from botocore.exceptions import ClientError, NoCredentialsError
 
 from ingest import schemas
 from ingest.common import landing, market_gate
-from ingest.common.cli import _is_retryable, run_job
-from ingest.common.config import Settings, default_data_root
+from ingest.common.cli import _is_retryable, has_date, run_job, with_default_date
+from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.s3 import s3_client
-from ingest.jobs import OPTION_ROOTS, keep_ticker, strip_flag  # noqa: F401  (shared root filter)
+from ingest.jobs import OPTION_TICKER_RE, keep_ticker, strip_flag
 
 JOB = "flatfile_pull"
 DATASETS = ("trades_v1", "minute_aggs_v1", "day_aggs_v1")
@@ -207,10 +207,8 @@ def _head_with_retry(
                 return LATE
             logger.log("flatfile_not_ready", key=key, retry_in_s=RETRY_SLEEP_S)
             time.sleep(RETRY_SLEEP_S)
-        except (EndpointConnectionError, NoCredentialsError) as exc:
-            if isinstance(exc, NoCredentialsError):
-                _creds_fail(str(exc))
-            raise
+        except NoCredentialsError as exc:
+            _creds_fail(str(exc))
 
 
 SESSION_ORACLE = "trades_v1"
@@ -374,9 +372,6 @@ def map_row(dataset: str, row: dict[str, str]) -> dict[str, Any]:
     }
 
 
-_KEEP_RE = r"^O:(" + "|".join(OPTION_ROOTS) + r")\d{6}[CP]\d+$"
-
-
 def _cast_int_column(col: Any, type_: Any) -> Any:
     """Cast a string column to an integer type the way ``_int_or_none`` does.
 
@@ -422,7 +417,9 @@ def _filter_table(path: Path, dataset: str) -> tuple[Any, int, int]:
             ),
         )
     rows_in = raw.num_rows
-    kept = raw.filter(pc.match_substring_regex(raw.column("ticker"), _KEEP_RE))
+    kept = raw.filter(
+        pc.match_substring_regex(raw.column("ticker"), OPTION_TICKER_RE.pattern)
+    )
     rows_kept = kept.num_rows
 
     # Source column for each schema field; None means "not in the flat file".
@@ -525,9 +522,7 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     # below skips only the download, and a second parquet would count every row
     # twice. --replace and --force-download rewrite on purpose.
     # See docs/decisions/flatfile-late-publish.md.
-    rewriting = (getattr(args, "replace", False)
-                 or getattr(args, "force_download", False))
-    landed = None if rewriting else _manifest_entry(
+    landed = None if args.replace or args.force_download else _manifest_entry(
         Path(settings.data_root), dataset, d
     )
     if landed is not None:
@@ -541,7 +536,7 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
 
     # Decide reuse BEFORE touching S3: filtering bytes already on disk must not
     # depend on the vendor, the credentials, or the object still existing.
-    reused = None if getattr(args, "force_download", False) else reuse_local(
+    reused = None if args.force_download else reuse_local(
         dest, Path(settings.data_root), dataset, d
     )
 
@@ -586,8 +581,8 @@ def _pull_dataset(s3: Any, settings: Settings, dataset: str, d: date,
     # must not leave the partition empty.
     # See docs/decisions/write-then-quarantine.md.
     prior = (landing.clean_files(clean, d, JOB, settings.data_root)
-             if getattr(args, "replace", False) else [])
-    if getattr(args, "replace", False) and clean == RECONCILED_DATASET:
+             if args.replace else [])
+    if args.replace and clean == RECONCILED_DATASET:
         # reconcile rewrites these same rows under its own name, so replace its
         # file too. Otherwise every row is counted twice.
         prior += landing.clean_files(clean, d, RECONCILE_JOB, settings.data_root)
@@ -697,7 +692,7 @@ def _main(args: Any, settings: Settings, logger: JsonlLogger) -> dict[str, Any]:
     # backfill still happens on a day the target itself fails.
     backfill_errors: list[tuple[str, Exception]] = []
     swept = (_backfill(s3, settings, d, logger, args, backfill_errors)
-             if getattr(args, "backfill", False) and not args.dry_run else {})
+             if args.backfill and not args.dry_run else {})
 
     results = [_pull_dataset(s3, settings, ds, d, logger, args) for ds in DATASETS]
     entries = [r.entry for r in results if r.entry is not None]
@@ -747,14 +742,9 @@ def main(argv: list[str] | None = None) -> int:
     argv, force_download = strip_flag(argv, "--force-download")
     argv, replace = strip_flag(argv, "--replace")
     argv, no_backfill = strip_flag(argv, "--no-backfill")
-    # "--date=X" is a single argv token; a bare-membership check misses it and
-    # the appended default then wins (argparse keeps the last --date).
-    explicit_date = any(a == "--date" or a.startswith("--date=") for a in argv)
-    if not explicit_date:
-        # Use the configured root: this runs before Settings.load(), so a
-        # DATA_ROOT that lives only in .env needs config.default_data_root.
-        prev = previous_trading_day(market_gate.today_et(), default_data_root())
-        argv += ["--date", prev.isoformat()]
+    explicit_date = has_date(argv)
+    argv = with_default_date(argv)
+
     def main_fn(a, st, log):
         a.force_download = force_download
         a.replace = replace

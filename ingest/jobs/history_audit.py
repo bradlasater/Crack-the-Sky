@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
-from ingest.common.config import Settings, default_data_root
+from ingest.common.cli import run_job, with_default_date
+from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 
 # Moved to market_gate so pricing/ can read the calendar without importing a
@@ -145,14 +145,11 @@ def audit_range(
 
     for d in candidate_days(start, end):
         present = {ds: _partition_has_rows(settings, ds, d) for ds in CLEAN_DATASETS}
-        if all(present.values()):
-            calendar[d.isoformat()] = True
-            statuses.append(DayStatus(d, OK, present))
-            continue
         if any(present.values()):
-            # Some datasets landed, so the market was open. No probe needed.
+            # Something landed, so the market was open. No probe needed.
             calendar[d.isoformat()] = True
-            statuses.append(DayStatus(d, PARTIAL, present))
+            verdict = OK if all(present.values()) else PARTIAL
+            statuses.append(DayStatus(d, verdict, present))
             continue
 
         known = calendar.get(d.isoformat())
@@ -179,12 +176,8 @@ def audit_range(
                 logger.log("history_probe", date=d.isoformat(), session=known,
                            too_recent=too_recent)
 
-        if known is True:
-            statuses.append(DayStatus(d, GAP, present))
-        elif known is False:
-            statuses.append(DayStatus(d, HOLIDAY, present))
-        else:
-            statuses.append(DayStatus(d, UNKNOWN, present))
+        verdict = UNKNOWN if known is None else GAP if known else HOLIDAY
+        statuses.append(DayStatus(d, verdict, present))
 
     # A later session in this audit proves a deferred 404 was a closure.
     for i, d in deferred.items():
@@ -309,10 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     # the Saturday run then gates on Friday's session. An explicit date wins in
     # either form, and T-1 comes from the configured root.
     # See docs/decisions/default-target-date.md.
-    if not any(a == "--date" or a.startswith("--date=") for a in rest):
-        prev = market_gate.previous_trading_day(market_gate.today_et(),
-                                                default_data_root())
-        rest = rest + ["--date", prev.isoformat()]
+    rest = with_default_date(rest)
 
     def main_fn(a, st, log):
         a.start, a.end, a.offline = start, end, offline

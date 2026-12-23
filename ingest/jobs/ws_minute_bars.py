@@ -473,7 +473,7 @@ async def _read_loop(
                 continue
             raise  # subscription never ACKed: recycle the connection
         stats["frames"] += 1
-        if is_subscribe_ack(raw):
+        if not stats["acked"] and is_subscribe_ack(raw):
             stats["acked"] = True
         for rec in parse_events(raw):
             stats["events"] += 1

@@ -4,17 +4,15 @@
 ``python -m signals.spot --date D`` does one day. This does the archive --
 every session that has a SPY day-bar and/or a SPY term-structure row -- and
 then writes ``_meta/spy_spot_calibration.json`` over the overlap (sessions
-where both exist). That report is what Stage 1.1 reads to decide whether the
-parity-only tail needs a Roll-style realised-vol debias.
+where both exist). That report decides whether the parity-only tail needs a
+Roll-style realised-vol debias: docs/decisions/spy-spot-series.md.
 
     venv/bin/python scripts/build_spy_spot.py [--start D] [--end D] [--force]
 
 Existing output for a date is skipped unless ``--force`` (needed after
 the day-bar backfill catches up, or the already-written parity rows stay).
-Interrupted runs resume. After the walk — including a walk that had
-per-date failures — calibration re-reads every written partition so the
-report matches what is on disk, then the process exits nonzero if any
-date failed.
+Interrupted runs resume. Calibration always re-reads every written partition,
+also after per-date failures; the process then exits nonzero.
 """
 
 from __future__ import annotations

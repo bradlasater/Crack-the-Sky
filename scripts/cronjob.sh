@@ -1,43 +1,17 @@
 #!/usr/bin/env bash
 # Run one job under its non-blocking lock, and say so when a run is skipped.
 #
-# `flock -n` drops a run that would overlap the previous one, which is the
-# behaviour we want -- but it drops it *silently*, exiting 1 with no output.
-# On 2026-09-02 six scheduled trades_watchlist runs were discarded that way
-# (14:10, 14:30, 14:50, 15:15, 15:25, 15:35 UTC) and nothing anywhere recorded
-# it: cron.log showed a clean run every five minutes with gaps you had to
-# diff against the schedule to notice. A job with no headroom left is exactly
-# the thing that should be visible before it becomes a job that stops.
+# `flock -n` drops an overlapping run silently, so a skip is logged here as
+# job_skipped. The lock is taken on fd 9 *before* the command runs, and
+# `flock -n -E 99` is used only on that acquire: 99 is contention. Never wrap
+# the command itself, or its own exit 99 is swallowed to 0.
+# See docs/decisions/timers-and-job-locks.md.
 #
-# The lock is taken on fd 9 *before* the command runs, so a command that
-# exits 99 is no longer logged as job_skipped. `flock -n -E 99` is used
-# only on that fd acquire: 99 is contention, other flock failures stay
-# nonzero. Wrapping the command itself with `flock -n -E 99` used to
-# swallow a real exit 99 to 0.
-#
-# BLAS threads are pinned because the SVI fit is not reproducible without it.
-# Same code, same inputs, 1 thread against 8, on 2026-09-04: 397 of 720
-# vol_surface values moved, svi_rho by up to 2.24e-03 relative, while
-# rms_error moved less than 1e-09 -- the optimiser lands elsewhere in an
-# equally good basin. A parameter set that depends on how busy the box was is
-# one the backtester cannot reproduce and a rebuild cannot be diffed against.
-#
-# Eight rather than one. Reproducibility is what the pin buys and any fixed
-# count buys it, so the value is free to be chosen on solver behaviour -- and
-# 1 was never chosen at all, it was the fallback this line happened to carry.
-# Measured 2026-09-08, rebuilding the whole archive at each count: at 1 thread
-# 27 of the 660 sessions that fit cleanly at 8 instead trip the butterfly or
-# calendar arbitrage guard, and 8 of those 27 land with svi_b at its upper
-# bound of 10 -- the solve hit the boundary rather than finding a fit. Eight
-# keeps those sessions and costs nothing measurable elsewhere. The count is
-# explicit, so OpenBLAS partitions the same way whatever else the box is
-# doing; it is a thread count, not a core count, and does not become
-# machine-dependent on a smaller host. Element-wise numpy (the CRR trees in
-# drift_check) does not go through BLAS, so this costs the other jobs nothing.
-# `:=` only fills a variable that is not already set, so an override wins.
-# The units load .env through EnvironmentFile, so a count set there (or in the
-# caller's environment) beats this fallback: scheduled runs get 8 unless .env
-# sets a different value.
+# BLAS threads are pinned to 8 because the SVI fit is not reproducible at a
+# different count. All writers must agree; tests/test_thread_pin.py checks it.
+# `:=` only fills a variable that is not already set, so a count set in .env
+# (the units load it through EnvironmentFile) or by the caller wins.
+# See docs/decisions/blas-thread-pin.md.
 : "${OMP_NUM_THREADS:=8}"
 : "${OPENBLAS_NUM_THREADS:=8}"
 : "${MKL_NUM_THREADS:=8}"
@@ -56,18 +30,12 @@ fi
 
 JOB="$1"
 shift
-# Locks live in a directory only this user can write. In world-writable /tmp,
-# under a predictable name, another local user could create or hold the file
-# first and make every run of the job skip. XDG_RUNTIME_DIR (/run/user/<uid>)
-# is set for systemd user services and for login sessions. It is used only
-# when this user owns it: a plain `su` keeps the previous user's value, and
-# locks there would fail or not be shared. If it is not usable, the script
-# tries /run/user/<uid> directly, then the cache path.
-# Changing this path moves the lock: during the deploy, a job run by hand and
-# a timer run could take different lock files and overlap. Deploy between
-# sessions, when no job is running. A shell without XDG_RUNTIME_DIR (cron,
-# `su`, some ssh commands) still finds /run/user/<uid> directly, so a job run
-# by hand there shares the timer's lock.
+# Locks live in a directory only this user can write, never in /tmp.
+# XDG_RUNTIME_DIR is used only when this user owns it: a plain `su` keeps the
+# previous user's value. A shell without it (cron, `su`, some ssh commands)
+# finds /run/user/<uid> directly and so shares the timer's lock.
+# Changing this path lets a hand run and a timer run overlap during the deploy:
+# deploy between sessions. See docs/decisions/timers-and-job-locks.md.
 # CTS_UID_RUN_DIR exists only so tests can point this step at a tmp dir.
 _uid_run="${CTS_UID_RUN_DIR:-/run/user/$(id -u)}"
 if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -O "$XDG_RUNTIME_DIR" ]; then
@@ -92,15 +60,11 @@ if [ "${1:-}" = "bash" ]; then
 fi
 
 _load_env() {
-  # The generated units set EnvironmentFile, so a scheduled run already has
-  # .env; this covers the path that does not, which is a job run by hand
-  # through this wrapper (and, until 2026-09-10, the crontab, which does not
-  # source .env at all). Fill only variables that are unset. Empty-but-set
-  # must win so tests cannot leak a real ping against production.
-  # TZ_NAME/TRADES_CONCURRENCY ride along because the jobs read them from
-  # os.environ at module import (ingest/common/market_gate.py,
-  # ingest/jobs/trades_watchlist.py): without this, a value set in .env would
-  # apply under systemd but silently not to a hand-run job.
+  # Scheduled runs already have .env through EnvironmentFile; this covers a job
+  # run by hand. Fill only variables that are unset. Empty-but-set must win so
+  # tests cannot leak a real ping against production.
+  # TZ_NAME/TRADES_CONCURRENCY are here because the jobs read them from
+  # os.environ at import, not through Settings.
   local envf line key val
   envf="$REPO_ROOT/.env"
   [ -f "$envf" ] || return 0

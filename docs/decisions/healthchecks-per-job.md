@@ -32,6 +32,15 @@ host.
 
 **The message is cut to size in bytes, not characters.** The limit is 10 KB.
 
+**The two websocket checks.** `ws_minute_bars` starts at 09:25 and sends its last
+ping at about 16:35. Its grace is 480 minutes, so a missing end shows at 17:25;
+with 600 it was 19:25. That check cannot show a process that dies during the day.
+A second check, `ws_minute_bars_alive`, gets a ping every 5 minutes. One cron
+line cannot say "from 09:30 to 16:35", so it covers only hours that are fully
+inside the capture. A stop between 10:00 and 15:55 shows in about 10 minutes, one
+in the first 35 minutes at 10:10, and a later one at 17:25. On holidays and half
+days the job stays up and keeps sending this ping until 15:57.
+
 ## What would change it
 
 Another monitoring service. Keep one check per job and the "no silent stop" rule.

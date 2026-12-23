@@ -63,6 +63,10 @@ options we rejected.
 
 - [Always fit with 8 BLAS threads, and store the number](blas-thread-pin.md)
 - [One Healthchecks check for each job, and an end for every start](healthchecks-per-job.md)
+- [systemd timers from one schedule file, and one lock for each job](timers-and-job-locks.md)
+- [Delete only raw data that we can get again](raw-retention.md)
+- [Backfills: which end first, and no pings from runs by hand](backfill-and-operator-runs.md)
+- [Only our own code may run on the box](public-repo-runner-security.md)
 
 ## How to add one
 

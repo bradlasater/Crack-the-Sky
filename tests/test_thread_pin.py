@@ -12,7 +12,7 @@ it, so the value is chosen on solver behaviour: rebuilding the archive at 1
 thread on 2026-09-08 tripped the butterfly or calendar arbitrage guard on 27
 of the 660 sessions that fit cleanly at 8, and 8 of those 27 landed with
 ``svi_b`` at its upper bound -- the solve hit the boundary instead of finding
-a fit. ``scripts/cronjob.sh`` carries the full measurement.
+a fit. See ``docs/decisions/blas-thread-pin.md``.
 
 These tests pin the mechanism rather than the numerics: the value has to reach
 the job's own process, it has to be the same value in every writer that sets

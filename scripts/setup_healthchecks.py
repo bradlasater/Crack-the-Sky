@@ -42,43 +42,12 @@ API_KEY_ENV = "HEALTHCHECKS_API_KEY"
 
 # job -> (cron schedule, grace_minutes, description)
 #
-# The data lives in deploy/schedule.json -- the canonical schedule the systemd
-# timers are also generated from -- so monitoring cannot drift from what is
-# installed. Where a job runs on several cron lines, the check's schedule is
-# the expression that must hold during the trading session; the grace absorbs
+# The data lives in deploy/schedule.json, which the systemd timers are also
+# generated from. Where a job runs on several cron lines, the check's schedule
+# is the expression that must hold during the trading session; the grace absorbs
 # the rest. Timezone is set per check to America/New_York.
-#
-# Rationale that used to sit next to the values, preserved:
-#
-# ws_minute_bars (grace 480): covers the gap between the 09:25 start and the
-# terminal ping at the ~16:35 capture end (market_gate.option_capture_end_et),
-# plus ~50 minutes of margin. It was 600 (10h), which pushed detection of a
-# missing terminal ping to 19:25; 480 brings it to 17:25 the same day.
-#
-# ws_minute_bars_alive (extra check, no schedule line of its own): the run
-# check above can only answer "did today's capture finish", so a process that
-# dies mid-session stays green until that terminal ping is overdue. This second
-# check is pinged from the job's 5-minute stats tick.
-#
-# On coverage, precisely: capture runs 09:25 -> ~16:35 and the first stats tick
-# lands ~09:30, but one cron expression cannot say "every 5 minutes from 09:30
-# to 16:35" -- the minute field applies to every hour in the hour field.
-# Expecting pings outside the capture window would alarm every single day, so
-# the schedule is the widest band that sits entirely inside it. That gives
-# ~10-minute detection between 10:00 and 15:55; a death in the first 35 minutes
-# surfaces at 10:10, and one after 15:55 is left to the run check above at
-# 17:25. Covering those two tails exactly would take a second and third check
-# for ~55 minutes of the session, which is not worth the alert surface.
-#
-# Weekday holidays and early closes are covered by the job, not by this
-# schedule: on those days ws_minute_bars stays up after its capture (or
-# without one) and pings this check every 5 minutes until 15:57, just past
-# the 15:55 tick (LIVENESS_LAST_TICK in ingest/jobs/ws_minute_bars.py).
-#
-# backfill_underlying: chips away at the rolling ~2-year equity-aggregate
-# window. Without its own check a dead backfill would stay invisible until
-# coverage_audit's *_window check escalated a gap to FAIL at the 30-day edge --
-# far too late for data that cannot be re-fetched afterwards.
+# Why each grace and the extra ws_minute_bars_alive check have their values:
+# docs/decisions/healthchecks-per-job.md.
 SCHEDULE_JSON = Path(__file__).resolve().parents[1] / "deploy" / "schedule.json"
 
 

@@ -17,7 +17,7 @@ import pytest
 
 from ingest.common import landing
 from ingest.common import rates as rates_mod
-from pricing.rates import RateCurveError, load_curve
+from pricing.rates import RateCurveError, load_curve, load_session_curve
 
 ROW = {"date": "2026-08-28", "yield_1_month": 3.84, "yield_3_month": 3.90}
 
@@ -111,3 +111,44 @@ def test_new_dates_reuse_the_parsed_history(tmp_path: Path, monkeypatch) -> None
     for day in range(1, 31):
         load_curve(date(2026, 9, day), tmp_path)
     assert reads == 2
+
+
+# ---------------------------------------------------------------------------
+# load_session_curve: what the daily job for a session could see
+# ---------------------------------------------------------------------------
+
+def _curve(d: str) -> dict:
+    return dict(ROW, date=d)
+
+
+def test_a_rebuild_does_not_see_a_curve_that_landed_later(tmp_path: Path) -> None:
+    """Session 09-10 was priced on 09-11, when 09-09 was the newest curve."""
+    _land(tmp_path, date(2026, 9, 11), _curve("2026-09-09"))
+    assert load_session_curve(date(2026, 9, 10), tmp_path).date == "2026-09-09"
+    _land(tmp_path, date(2026, 9, 14), _curve("2026-09-10"))
+    rates_mod.clear_curve_cache()
+    assert load_session_curve(date(2026, 9, 10), tmp_path).date == "2026-09-09"
+    # The plain lookup still finds the newest one, as the live jobs need.
+    assert load_curve(date(2026, 9, 10), tmp_path).date == "2026-09-10"
+
+
+def test_a_friday_session_is_priced_on_saturday(tmp_path: Path) -> None:
+    """No curve lands on a Saturday, so Friday's job has Friday morning's."""
+    _land(tmp_path, date(2026, 9, 18), _curve("2026-09-16"))
+    _land(tmp_path, date(2026, 9, 21), _curve("2026-09-17"), _curve("2026-09-18"))
+    assert load_session_curve(date(2026, 9, 18), tmp_path).date == "2026-09-16"
+
+
+def test_history_loaded_in_one_go_gets_an_estimated_landing_date(tmp_path: Path) -> None:
+    """The partition says 2026-09-01 for a 2023 curve. The live lag says two
+    curve dates later, which also steps over Columbus Day (2023-10-09)."""
+    days = ["2023-10-04", "2023-10-05", "2023-10-06", "2023-10-10", "2023-10-11", "2023-10-12"]
+    _land(tmp_path, date(2026, 9, 1), *map(_curve, days))
+    got = {d: load_session_curve(date(2023, 10, d), tmp_path).date[-2:] for d in (6, 9, 10, 11)}
+    assert got == {6: "04", 9: "05", 10: "06", 11: "10"}
+
+
+def test_no_curve_landed_in_time_is_an_error(tmp_path: Path) -> None:
+    _land(tmp_path, date(2026, 9, 14), _curve("2026-09-10"))
+    with pytest.raises(RateCurveError, match="had landed by 2026-09-11"):
+        load_session_curve(date(2026, 9, 10), tmp_path)

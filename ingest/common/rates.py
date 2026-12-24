@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import bisect
 import os
-from datetime import date
+from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -50,6 +50,11 @@ TENORS: tuple[tuple[str, float], ...] = (
 )
 
 DATASET = "treasury_yields"
+
+# ``rates_sync`` lands a curve two to five days after its date. A curve that
+# took longer than this was loaded later as history, so its landing date says
+# nothing about when it was published.
+MAX_LIVE_LAG = timedelta(days=7)
 
 
 class RateCurveError(RuntimeError):
@@ -104,8 +109,12 @@ def _data_root(data_root: str | os.PathLike[str] | None = None) -> Path:
 def load_curve(
     on_or_before: date | str,
     data_root: str | os.PathLike[str] | None = None,
+    landed_by: date | None = None,
 ) -> RateCurve:
     """Most recent curve at or before ``on_or_before``.
+
+    ``landed_by`` hides every curve that was not on disk by that date. Jobs
+    that build history need it; they should call :func:`load_session_curve`.
 
     The par curve is published on business days, so a Monday option is priced
     off Friday's curve.
@@ -130,7 +139,22 @@ def load_curve(
     want = on_or_before.isoformat() if isinstance(on_or_before, date) else str(on_or_before)
     # lru_cache needs hashable, stable keys; a PathLike would otherwise make
     # equal roots miss each other.
-    return _load_curve_cached(want, str(_data_root(data_root)))
+    return _load_curve_cached(want, str(_data_root(data_root)), landed_by)
+
+
+def load_session_curve(
+    session: date,
+    data_root: str | os.PathLike[str] | None = None,
+) -> RateCurve:
+    """The curve the daily job for ``session`` sees, whenever it is asked for.
+
+    The daily jobs run at noon on the calendar day after the session (Tue-Sat).
+    Treasury publishes late, so they price Monday to Thursday off the curve
+    from one business day before the session, and Friday off the one from two
+    days before. Without the cut-off, a rebuild finds the session's own curve,
+    which nobody had at the time (docs/plans/surface-coverage.md, finding 5).
+    """
+    return load_curve(session, data_root, landed_by=session + timedelta(days=1))
 
 
 def clear_curve_cache() -> None:
@@ -140,16 +164,37 @@ def clear_curve_cache() -> None:
 
 
 # Parsed treasury_yields history per data root: (file signature, sorted
-# dates, the row kept for each date). The per-date memo above only helps
+# dates, the row kept for each date, the day each one was available). The per-date memo above only helps
 # when the same date is asked for again; an archive rebuild asks for a new
 # date every session, and each one re-read the whole history (~0.12 s a date
 # on the 1962+ file set). The signature is every file's path, mtime and
 # size, so a curve landed or rewritten mid-process is picked up the next
 # time a new date is looked up, exactly as the full re-read did.
-_HISTORY: dict[str, tuple[tuple[tuple[str, int, int], ...], list[str], list[dict[str, Any]]]] = {}
+_HISTORY: dict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], list[str], list[dict[str, Any]], list[date]],
+] = {}
 
 
-def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]]]:
+def _available_on(dates: list[str], landed: dict[str, date]) -> list[date]:
+    """The day each curve could first be read, in the order of ``dates``.
+
+    For a curve that landed within ``MAX_LIVE_LAG`` this is the partition it
+    landed in. Everything before September 2026 was loaded in one go, so for
+    those it is the second curve date after their own. That is when the live
+    curves land, and it skips the bond-market holidays, which a count of
+    weekdays would not.
+    """
+    out = []
+    for i, d in enumerate(dates):
+        if landed[d] - date.fromisoformat(d) <= MAX_LIVE_LAG or i + 2 >= len(dates):
+            out.append(landed[d])
+        else:
+            out.append(date.fromisoformat(dates[i + 2]))
+    return out
+
+
+def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]], list[date]]:
     import pyarrow.parquet as pq
 
     root = Path(data_root) / "clean" / DATASET
@@ -170,30 +215,39 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]]]:
     )
     cached = _HISTORY.get(data_root)
     if cached is not None and cached[0] == signature:
-        return cached[1], cached[2]
+        return cached[1:]
 
     # Tie rule: when two rows carry the same date, the first one in
     # partition, file and row order wins (the old scan replaced its best
     # row only on a strictly later date).
     by_date: dict[str, dict[str, Any]] = {}
+    landed: dict[str, date] = {}
     for path in files:
+        partition = date.fromisoformat(path.parent.name.removeprefix("dt="))
         for row in pq.read_table(path).to_pylist():
             d = str(row.get("date") or "")
             if d and d not in by_date:
                 by_date[d] = row
+                landed[d] = partition
     dates = sorted(by_date)
     rows = [by_date[d] for d in dates]
-    _HISTORY[data_root] = (signature, dates, rows)
-    return dates, rows
+    available = _available_on(dates, landed)
+    _HISTORY[data_root] = (signature, dates, rows, available)
+    return dates, rows, available
 
 
 @lru_cache(maxsize=64)
-def _load_curve_cached(want: str, data_root: str) -> RateCurve:
-    dates, rows = _history(data_root)
+def _load_curve_cached(want: str, data_root: str, landed_by: date | None) -> RateCurve:
+    dates, rows, available = _history(data_root)
     # Newest date at or before ``want``; plain string order, as before.
     i = bisect.bisect_right(dates, want)
+    while landed_by is not None and i > 0 and available[i - 1] > landed_by:
+        i -= 1
     if i == 0:
-        raise RateCurveError(f"no {DATASET} row at or before {want}")
+        raise RateCurveError(
+            f"no {DATASET} row at or before {want}"
+            + (f" that had landed by {landed_by}" if landed_by else "")
+        )
     return RateCurve.from_row(rows[i - 1])
 
 

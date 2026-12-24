@@ -86,10 +86,6 @@
             <td class="job">pricing/from_market.py</td>
             <td><code>expiry_instant</code> and <code>year_fraction</code> can take a session calendar that moves a PM-settled expiry to the 13:00 ET early close, but no production caller passes one yet. So on a half day (2026-11-27, 2026-12-24) every SPY/SPXW contract that expires that day gets three hours of vol time that never traded, and it prices as live for three hours after it has settled. Nothing fails; the numbers are wrong. AM-settled roots are not affected. <code>drift_check</code> handles one part of this: on the half day itself, it counts that day's expiries as expired after 13:00. The full fix is step 4 of <code>docs/plans/trading-day-calendar.md</code>.</td>
           </tr>
-          <tr>
-            <td class="job">pricing/daycount.py</td>
-            <td>Vol time for AM-settled roots (SPX, VIX, VIXW) now ends at the 09:30 ET open on expiry day. This was fixed in code on 2026-12-10. But the landed SPX/VIX/VIXW <code>atm_term_structure</code> rows and SPX <code>vol_surface</code> rows were built before the fix and still hold the old vol time, and their stamps cannot tell old rows from new ones. They stay wrong until the archive is rebuilt with <code>build_term_structure.py --force</code> and <code>build_surface.py --force</code> into a staging root and swapped in. Never rebuild with <code>--root</code> pointed at the live archive.</td>
-          </tr>
         </tbody>
       </table>
 

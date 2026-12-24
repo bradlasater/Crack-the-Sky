@@ -15,6 +15,7 @@ from ingest.common.rates import (
     RateCurveError,
     clear_curve_cache,
     load_curve,
+    load_session_curve,
     rate_for,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "RateCurveError",
     "clear_curve_cache",
     "load_curve",
+    "load_session_curve",
     "rate_for",
 ]

@@ -8,8 +8,9 @@ Two modes, and both compare a base commit with a head:
 
 ``prose`` is for changes that touch only comments and docs. Python must have
 the same syntax tree once docstrings are removed, shell must pretty-print the
-same, JSON must parse to the same values, and YAML and unit files must keep
-every line that is not a comment.
+same, JSON, TOML and YAML must parse to the same values, and unit files must
+keep every line that is not a comment. Any other file must keep every byte,
+unless it is a document (``DOCUMENTS``).
 
 ``golden`` is for code changes. It runs the pricing, signal and ingest
 reductions of both commits on the same landed sessions and compares every
@@ -33,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -67,6 +69,9 @@ SURFACE_DATES = ("2024-11-29", "2025-04-07", "2025-06-20", "2026-11-27", "2026-1
 CHAIN_DATES = ("2026-11-27", "2026-12-18", "2026-12-21")
 FLATFILE_DATE = "2026-12-21"
 
+# Starts the line that a case writes when the code under test raised.
+RAISED = "!! raised "
+
 # The SVI fit depends on the BLAS thread count; 8 is what cronjob.sh pins.
 THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -88,9 +93,15 @@ def python_shape(source: str) -> str:
 
 def shell_shape(source: str) -> str:
     """``source`` as bash prints it back. That drops the comments but leaves
-    an empty line for each, so empty lines are dropped too."""
+    an empty line for each, so empty lines are dropped too.
+
+    An empty line in a heredoc or a quoted string is data. To find those, every
+    empty line first becomes a comment: bash drops it where it is a comment and
+    prints it back where it is data.
+    """
+    marked = re.sub(r"^([ \t]*)$", r"\1# golden-compare: empty line", source, flags=re.MULTILINE)
     with tempfile.NamedTemporaryFile("w", suffix=".sh") as fh:
-        fh.write(source)
+        fh.write(marked)
         fh.flush()
         done = subprocess.run(["bash", "--pretty-print", fh.name],
                               capture_output=True, text=True, check=True)
@@ -109,23 +120,72 @@ def json_shape(source: str) -> str:
     return json.dumps(_drop_comment_keys(json.loads(source)), indent=1)
 
 
+def toml_shape(source: str) -> str:
+    # repr, because TOML has dates and json.dumps does not take them.
+    return "\n".join(f"{k} = {v!r}" for k, v in tomllib.loads(source).items())
+
+
+def yaml_shape(source: str) -> str:
+    """The tree of YAML nodes, one per line. A node keeps its tag, so ``1`` and
+    ``"1"`` differ, and a key that is there twice stays there twice."""
+    import yaml
+
+    def walk(node: Any, depth: int) -> Iterable[str]:
+        pad = "  " * depth
+        if isinstance(node, yaml.ScalarNode):
+            yield f"{pad}{node.tag} {node.value!r}"
+            return
+        yield f"{pad}{node.tag}"
+        for item in node.value:
+            for child in item if isinstance(item, tuple) else (item,):
+                yield from walk(child, depth + 1)
+
+    documents = yaml.compose_all(source, yaml.SafeLoader)
+    return "\n".join(line for doc in documents if doc is not None for line in walk(doc, 0))
+
+
 def hash_comment_shape(source: str) -> str:
-    """Lines that are neither blank nor a whole-line ``#`` comment."""
-    return "\n".join(
-        line for line in source.splitlines() if line.strip() and not line.lstrip().startswith("#")
-    )
+    """Lines that are neither blank nor a whole-line ``#`` comment.
+
+    Two kinds of line are kept because they can have an effect: the line after
+    a ``\\`` at the end of a line, and a comment with a Jinja tag in it.
+    """
+    kept: list[str] = []
+    continued = False
+    for line in source.splitlines():
+        comment = line.lstrip().startswith("#") and "{%" not in line and "{#" not in line
+        if continued or (line.strip() and not comment):
+            kept.append(line)
+            continued = line.endswith("\\")
+    return "\n".join(kept)
 
 
 SHAPES: dict[str, Callable[[str], str]] = {
     ".py": python_shape,
     ".sh": shell_shape,
     ".json": json_shape,
-    ".yml": hash_comment_shape,
+    ".toml": toml_shape,
+    ".yml": yaml_shape,
+    ".yaml": yaml_shape,
     ".example": hash_comment_shape,
-    ".service": hash_comment_shape,
+    ".ini": hash_comment_shape,
     ".j2": hash_comment_shape,
-    ".toml": hash_comment_shape,
+    ".service": hash_comment_shape,
 }
+
+# Files that no job reads. They may change freely.
+DOCUMENTS = (".md", ".html", ".css", ".png")
+
+
+def prose_shape(path: str, raw: bytes) -> str:
+    """What must stay the same in the file at ``path``."""
+    name = Path(path).name
+    shape = SHAPES.get(Path(path).suffix)
+    if name == ".gitignore" or (name.startswith("requirements") and name.endswith(".txt")):
+        shape = hash_comment_shape
+    if shape is None:
+        return "\n".join(repr(line) for line in raw.splitlines(keepends=True))
+    return shape(raw.decode("utf-8"))
 
 
 def _git(*args: str) -> str:
@@ -133,13 +193,13 @@ def _git(*args: str) -> str:
                           capture_output=True, text=True, check=True).stdout
 
 
-def _read(rev: str, path: str) -> str | None:
+def _read(rev: str, path: str) -> bytes | None:
     """File content at ``rev``, or None when it does not exist there."""
     if rev == WORKTREE:
         file = REPO / path
-        return file.read_text(encoding="utf-8") if file.is_file() else None
+        return file.read_bytes() if file.is_file() else None
     done = subprocess.run(["git", "-C", str(REPO), "show", f"{rev}:{path}"],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, check=False)
     return done.stdout if done.returncode == 0 else None
 
 
@@ -163,8 +223,7 @@ def _show_diff(name: str, old: str, new: str, limit: int = 20) -> None:
 def compare_prose(base: str, head: str) -> int:
     failed = 0
     for path in _changed(base, head):
-        shape = SHAPES.get(Path(path).suffix)
-        if shape is None:
+        if path.endswith(DOCUMENTS):
             print(f"text  {path}")
             continue
         old, new = _read(base, path), _read(head, path)
@@ -172,7 +231,7 @@ def compare_prose(base: str, head: str) -> int:
             print(f"DIFF  {path} was {'added' if old is None else 'deleted'}")
             failed += 1
             continue
-        before, after = shape(old), shape(new)
+        before, after = prose_shape(path, old), prose_shape(path, new)
         if before == after:
             print(f"same  {path}")
         else:
@@ -227,6 +286,8 @@ def _env(tree: Path, root: Path) -> dict[str, str]:
 
 def freeze_root(source: Path, dest: Path) -> Path:
     """A data root with links to landed partitions and its own ``_meta``."""
+    # A link with a relative target would point inside ``dest``.
+    source = source.resolve()
     shutil.copytree(source / "_meta", dest / "_meta")
     (dest / "raw").mkdir()
     for dataset in (source / "raw").iterdir():
@@ -256,9 +317,21 @@ def _fingerprint(root: Path) -> str:
     return digest.hexdigest()
 
 
+def _show_raised(output: str) -> None:
+    part = ""
+    for line in output.splitlines():
+        if line.startswith("== "):
+            part = line[3:]
+        elif line.startswith(RAISED):
+            print(f"    {part}: {line[len(RAISED):][:200]}")
+
+
 def compare_golden(base: str, head: str, data_root: Path, workers: int,
                    only: str | None) -> int:
     names = [n for n in cases() if not only or re.search(only, n)]
+    if not names:
+        print(f"ERROR --only {only!r} matches no case. The cases are: {', '.join(cases())}")
+        return 2
     CACHE.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="run-", dir=CACHE))
     with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
@@ -289,14 +362,23 @@ def compare_golden(base: str, head: str, data_root: Path, workers: int,
         print(f"ERROR {error}")
     if errors:
         return 2
-    failed = 0
+    failed = raised = 0
     for name in names:
         old, new = ((out / side / f"{name}.txt").read_text() for side in ("base", "head"))
+        if old == new and f"\n{RAISED}" in old:
+            # Often a missing partition. The code after the error did not run.
+            print(f"ERROR {name}: both sides raised the same error, so they were not compared")
+            _show_raised(old)
+            raised += 1
+            continue
         print(f"{'same ' if old == new else 'DIFF '} {name} ({len(old.splitlines())} lines)")
         if old != new:
             _show_diff(name, old, new)
             failed += 1
     print(f"output: {out}")
+    if raised:
+        print(f"golden: {raised} case(s) not compared, {failed} case(s) differ")
+        return 2
     print("golden: identical" if not failed else f"golden: {failed} case(s) differ")
     return 1 if failed else 0
 
@@ -452,12 +534,14 @@ def _audits(root: Path, _arg: str) -> Iterable[tuple[str, Callable[[], Any]]]:
             settings, date(2022, 9, 1), FREEZE, logger, offline=True)
         return [*logger.events, *statuses, *sorted(calendar.items())]
 
-    def coverage() -> list[str]:
+    def coverage() -> list[Any]:
         # Free disk space is not a property of the code.
         coverage_audit.check_disk = lambda *_: []
         d = date(2026, 12, 18)
-        return coverage_audit._render(
-            d, coverage_audit.run_checks(settings, d, _ListLogger())).splitlines()
+        logger = _ListLogger()
+        checks = coverage_audit.run_checks(settings, d, logger)
+        # The report leaves out ``Check.data``, but the job logs and saves it.
+        return [*logger.events, *checks, *coverage_audit._render(d, checks).splitlines()]
 
     yield "history_audit", history
     yield "coverage_audit", coverage
@@ -496,7 +580,7 @@ def capture(name: str, root: Path, out: Path) -> int:
         except PermissionError:
             raise
         except Exception as exc:  # noqa: BLE001 - an error is a result that must match too
-            lines.append(f"{type(exc).__name__}: {exc}")
+            lines.append(f"{RAISED}{type(exc).__name__}: {exc}")
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return 0
 

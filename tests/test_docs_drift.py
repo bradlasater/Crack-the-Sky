@@ -244,7 +244,7 @@ def test_surface_roots_on_pricing_page() -> None:
 
 
 def test_surface_is_scheduled_after_the_atm_curve() -> None:
-    """The smile is a derived reduction of the same T-1 day bars as the ATM curve."""
+    """The smile is a derived reduction of the same T-1 prices as the ATM curve."""
     units = {u["job"]: u for u in _schedule_units()}
     assert units["surface"]["unit"] == "massive-surface"
     assert units["surface"]["command"] == ["-m", "pricing.surface"]

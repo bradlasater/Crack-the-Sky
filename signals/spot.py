@@ -18,10 +18,12 @@ proxy is ``F e^{-rT}``.
 On overlap sessions ``resid = proxy − actual`` and ``src="bars"`` (the
 stored spot is the actual close). Elsewhere ``resid`` is null.
 
-Measured 2022-08-31..2026-09-04 (1007 sessions, 169 overlap — the SPY
-day-bar backfill is still filling the ~2-year entitlement window):
-median |resid| $0.35, p90 $1.01, max $5.91, lag-1 autocorr −0.09.
-That is 11% of the median |daily SPY move|, below
+A session with neither source can have its official close written by hand in
+``PUBLISHED_CLOSES`` (``src="published"``). There is one, 2024-08-05.
+
+Measured 2022-08-31..2026-12-22 (1082 sessions, 578 overlap), with the
+forward taken from the hour before the close: median |resid| $0.10, p90 $0.30,
+max $5.63, lag-1 autocorr −0.22. That is 3% of the median |daily SPY move|, below
 ``ROLL_DEBIAS_FRAC`` (0.25), so Stage 1.1 should **not** Roll-debias.
 Re-run ``scripts/build_spy_spot.py --force`` after the day-bar backfill
 catches up (without ``--force`` already-written parity rows are skipped);
@@ -60,6 +62,16 @@ DATASET = "spy_spot"
 ROOT = "SPY"
 SRC_BARS = "bars"
 SRC_PARITY = "parity"
+SRC_PUBLISHED = "published"
+# SPY closes entered by hand, for sessions the archive cannot price. A bar close
+# still wins if one ever lands. Check each value against two public sources.
+#
+# 2024-08-05: the vendor's option files stop at 13:15, so there is no closing
+# forward, and the SPY day bars only start on 2024-09-04. Without a row,
+# rv_forecast loses this session and the 22 after it. 517.38 is the close given
+# by Yahoo Finance and StockInvest.us (read 2026-12-23). Yahoo's closes also
+# match our own day bars on all 19 sessions of September 2024.
+PUBLISHED_CLOSES: dict[date, float] = {date(2024, 8, 5): 517.38}
 CALIBRATION_NAME = "spy_spot_calibration.json"
 # Residual as a fraction of the median |daily SPY move|. Above this, a
 # realised-vol estimator that treats the parity-only tail as observed spot
@@ -173,17 +185,23 @@ def assemble(
     term: Mapping[str, Any] | None,
     dividends: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any] | None:
-    """One ``spy_spot`` row, or None when neither source exists."""
+    """One ``spy_spot`` row, or None when no source exists."""
+    published = PUBLISHED_CLOSES.get(session)
     proxy: float | None = None
     q: float | None = None
     if term is not None:
         proxy, q = proxy_spot(term, dividends, session)
-    if close is None and proxy is None:
+    if close is None and published is None and proxy is None:
         return None
     if close is not None:
         src = SRC_BARS
         spot = close
         resid = (proxy - close) if proxy is not None else None
+    elif published is not None:
+        # No resid: the calibration measures the proxy against bar closes only.
+        src = SRC_PUBLISHED
+        spot = published
+        resid = None
     else:
         src = SRC_PARITY
         spot = float(proxy)  # term was not None

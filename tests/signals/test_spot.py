@@ -12,6 +12,7 @@ from ingest.common import landing
 from ingest.common.config import Settings
 from ingest.schemas import SCHEMAS
 from pricing.calendar import SessionCalendar
+from signals import spot as spot_mod
 from signals.spot import (
     ROLL_DEBIAS_FRAC,
     SRC_BARS,
@@ -161,6 +162,28 @@ def test_parity_fill_when_no_bar() -> None:
     proxy, _ = proxy_spot(_term(), [], SESSION)
     assert row["spot"] == pytest.approx(proxy)
     assert row["resid"] is None
+
+
+def test_a_published_close_fills_the_session_with_no_usable_tape() -> None:
+    """2024-08-05: no bar, no closing forward, and a gap costs 23 forecasts."""
+    day = date(2024, 8, 5)
+    row = assemble(day, close=None, term=None, dividends=[])
+    assert row is not None
+    assert (row["src"], row["spot"]) == ("published", 517.38)
+    assert [row[c] for c in ("forward", "dte", "rate", "q", "resid")] == [None] * 5
+    # Every other session with no source still gets no row.
+    assert assemble(date(2024, 8, 6), close=None, term=None, dividends=[]) is None
+
+
+def test_a_published_close_loses_to_a_bar_and_beats_the_proxy(monkeypatch) -> None:
+    monkeypatch.setattr(spot_mod, "PUBLISHED_CLOSES", {SESSION: 700.0})
+    bar = assemble(SESSION, close=CLOSE, term=_term(), dividends=[])
+    assert bar is not None and (bar["src"], bar["spot"]) == (SRC_BARS, CLOSE)
+    row = assemble(SESSION, close=None, term=_term(), dividends=[])
+    assert row is not None and (row["src"], row["spot"]) == ("published", 700.0)
+    # It must not count in the proxy's error report.
+    assert row["resid"] is None
+    assert calibrate([row])["n_overlap"] == 0
 
 
 def test_bars_only_leaves_proxy_columns_null() -> None:

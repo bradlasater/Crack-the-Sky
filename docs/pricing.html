@@ -139,10 +139,37 @@
           exercised now and is worth <code>K-S</code> at every sigma, which is
           a property of the contract, not a solver failure.
         </dd>
+        <dt id="pricing-marks">Closing prices</dt>
+        <dd>
+          <code>pricing.closing_marks</code> gives the ATM curve and the surface
+          their prices. A contract's price is its last trade in the 60 minutes
+          before the close, from the flat-file rows of
+          <code>option_minute_bars</code>. The close is 16:00 ET, or 13:00 on a
+          half day. A contract with no trade in that hour has no price. Day-bar
+          closes are not used, because they can be hours old and because SPXW
+          also trades after 16:00.
+          The forward comes from put-call parity on the same prices. For SPY,
+          SPX and SPXW, an expiry with fewer than 3 call/put pairs takes its
+          forward from the expiries on both sides (<code>method</code> is then
+          <code>interp</code>). VIX and VIXW never do this, because each of their
+          forwards is its own VX future.
+          The reader stops with <code>MarksError</code> if only the live capture
+          has landed, or if the tape ends early, as the vendor's file for
+          2024-08-05 does. That session has no ATM curve and no surface.
+        </dd>
+        <dt id="pricing-curve-date">Which rate curve</dt>
+        <dd>
+          Both builders use <code>load_session_curve(d)</code>: the newest
+          Treasury curve that had landed by the day after session
+          <code>d</code>, when the daily job runs. A rebuild months later gets the
+          same curve, so it cannot use a rate nobody had at the time. History
+          loaded in one go has no true landing date, so it gets an estimated one:
+          two curve dates after its own, which is when live curves land.
+        </dd>
         <dt id="pricing-term">ATM term structure</dt>
         <dd>
-          <code>pricing.term_structure</code> reduces <code>option_day_bars</code>
-          to one row per (date, root, expiry): parity forward, ATM strike, both
+          <code>pricing.term_structure</code> reduces the closing prices below
+          to one row per (date, root, expiry): forward, ATM strike, both
           leg IVs. Same chain the surface fits. Vol time is the hybrid
           (<code>DEFAULT_DAYCOUNT</code>): sessions/252 inside the calendar
           horizon, ACT/365 past it; each row stamps <code>daycount</code> as
@@ -153,9 +180,7 @@
           the 16:00 close. The stamp still has only those two values: the
           row's <code>underlying</code> fixes the settlement side, so
           <code>daycount</code> and <code>underlying</code> together say how
-          <code>t_years</code> was counted. Rows landed before this change
-          did not stop at the open for those roots, so they must be rebuilt
-          (see <code>IMPROVEMENTS.md</code>). Money time (the rate
+          <code>t_years</code> was counted. Money time (the rate
           tenor) stays ACT/365. Scheduled Tue–Sat 12:00 ET;
           archive rebuild via <code>scripts/build_term_structure.py</code>.
           A stale or crossed ATM print is written null, never as zero vol.
@@ -165,19 +190,16 @@
           <code>pricing.surface</code> fits raw SVI (Gatheral),
           <code>w(k) = a + b(ρ(k−m) + √((k−m)² + σ²))</code> over
           <code>k = ln(K/F)</code>, per (date, root, expiry). It fits own-IV
-          OTM strikes from <code>option_day_bars</code>: calls above the parity
-          forward, puts below, with the same chain and the same F as the ATM
-          curve. SPX/SPXW only. SPY strikes invert on the American tree
+          OTM strikes from the closing prices: calls above the forward, puts
+          below, with the same chain and the same F as the ATM curve. SPX/SPXW only. SPY strikes invert on the American tree
           (<code>implied_vol_american</code>), and this fit path is European
           end to end, so an SPY smile is follow-up work, not a flag. No VIX
           surface either: those options are on the VX future, which is a
           different modelling question.
           Before inversion, OTM closes at or below
           <code>MIN_TIME_VALUE_FRAC</code> of the forward are dropped. An OTM
-          close <em>is</em> time value, and a near-worthless one is a stale
-          print where the tick size dominates. Day bars carry no trade age, so
-          the age filter lives on snapshots instead
-          (<code>last_trade_asof_ns</code>).
+          close <em>is</em> time value, and in a near-worthless one the tick
+          size dominates.
           The fit uses box bounds plus a constraint that total variance stays
           non-negative, and a deterministic seed taken from the data.
           <code>MAX_NFEV</code> is raised above scipy's default, because real
@@ -186,14 +208,17 @@
         <dt>SVI surface: arbitrage guards</dt>
         <dd>
           The guards are enforced <em>inside</em> the fit. A slice can break
-          the butterfly rule (<code>g(k) ≥ 0</code> on the padded grid) or the
-          calendar rule (total variance must not fall below the previous
-          expiry's, checked in expiry order on the guard's union grid). Such a
-          slice is refit by SLSQP with both rules as hard constraints, starting
-          from seeds moved into the allowed region. The refit is kept only if
-          it still explains the slice (<code>REPAIR_MAX_REL_RMS</code>). If it
-          does not, the arbitrage is in the data, and the unchanged post-fit
-          guards raise <code>SurfaceArbitrageError</code>.
+          the butterfly rule (<code>g(k) ≥ 0</code>, up to three of the slice's
+          own standard deviations past its strikes) or the calendar rule (total
+          variance must not fall below that of any earlier expiry, compared
+          only where both have strikes). Such a slice is refit by SLSQP with
+          both rules as hard constraints, starting from seeds moved into the
+          allowed region. The refit is kept only if it still explains the slice
+          (<code>REPAIR_MAX_REL_RMS</code>). If it does not, the arbitrage is in
+          the data, and that slice is dropped and logged. The other slices still
+          land. Each root is fit on its own, so SPX cannot stop SPXW. A root
+          with no slice left raises. Nothing is promised about strikes further
+          out than the prices reach.
           <code>Surface.vol(K, T)</code> interpolates linearly in total
           variance between the fitted expiries on either side of T, is flat
           outside the fitted range, and is exact on a fitted expiry.
@@ -205,10 +230,9 @@
           CLI: <code>python -m pricing.surface --date … --underlying SPXW</code>.
           Archive: <code>scripts/build_surface.py</code> →
           <code>vol_surface</code>. Read it back with <code>load_surface</code> /
-          <code>Surface.from_rows</code>; do not refit from day bars.
+          <code>Surface.from_rows</code>; do not refit.
           Vol time follows the ATM curve: an SPX slice stops at the 09:30
-          opening settlement, an SPXW slice at the 16:00 close. Landed SPX
-          rows from before that change are owed the same rebuild.
+          opening settlement, an SPXW slice at the 16:00 close.
         </dd>
         <dt>SVI surface: thread pin</dt>
         <dd>

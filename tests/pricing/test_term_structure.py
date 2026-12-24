@@ -1,4 +1,4 @@
-"""Tests for the ATM term structure built off option_day_bars.
+"""Tests for the ATM term structure built off closing prices.
 
 The reduction is only worth anything if it recovers a vol it was not given,
 so the core test prices a synthetic chain at a known vol and asserts the
@@ -38,7 +38,7 @@ def _sym(root: str, expiry: date, kind: str, strike: float) -> str:
 
 def _chain_bars(root: str = "SPXW", vol: float = VOL, strikes=None,
                 t: float = T) -> list[dict]:
-    """Day bars for a chain priced at ``vol`` in the forward measure."""
+    """Closing prices for a chain priced at ``vol`` in the forward measure."""
     strikes = strikes if strikes is not None else [7600.0, 7650.0, 7700.0, 7750.0]
     bars = []
     for k in strikes:

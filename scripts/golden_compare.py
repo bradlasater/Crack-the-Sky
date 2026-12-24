@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import difflib
 import hashlib
+import io
 import json
 import os
 import re
@@ -72,6 +74,9 @@ FLATFILE_DATE = "2026-12-21"
 # Starts the line that a case writes when the code under test raised.
 RAISED = "!! raised "
 
+# Stands in for an empty line of a shell script; see shell_shape.
+EMPTY_LINE = "# golden-compare: empty line"
+
 # The SVI fit depends on the BLAS thread count; 8 is what cronjob.sh pins.
 THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
                "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -99,7 +104,9 @@ def shell_shape(source: str) -> str:
     empty line first becomes a comment: bash drops it where it is a comment and
     prints it back where it is data.
     """
-    marked = re.sub(r"^([ \t]*)$", r"\1# golden-compare: empty line", source, flags=re.MULTILINE)
+    if EMPTY_LINE in source:
+        raise ValueError(f"the script already contains {EMPTY_LINE!r}")
+    marked = re.sub(r"^([ \t]*)$", rf"\1{EMPTY_LINE}", source, flags=re.MULTILINE)
     with tempfile.NamedTemporaryFile("w", suffix=".sh") as fh:
         fh.write(marked)
         fh.flush()
@@ -126,8 +133,8 @@ def toml_shape(source: str) -> str:
 
 
 def yaml_shape(source: str) -> str:
-    """The tree of YAML nodes, one per line. A node keeps its tag, so ``1`` and
-    ``"1"`` differ, and a key that is there twice stays there twice."""
+    """The tree of YAML nodes, one per line. A node keeps its kind and its tag,
+    so ``1`` and ``"1"`` differ, and a key that is there twice stays there twice."""
     import yaml
 
     def walk(node: Any, depth: int) -> Iterable[str]:
@@ -135,7 +142,7 @@ def yaml_shape(source: str) -> str:
         if isinstance(node, yaml.ScalarNode):
             yield f"{pad}{node.tag} {node.value!r}"
             return
-        yield f"{pad}{node.tag}"
+        yield f"{pad}{type(node).__name__} {node.tag}"
         for item in node.value:
             for child in item if isinstance(item, tuple) else (item,):
                 yield from walk(child, depth + 1)
@@ -153,7 +160,8 @@ def hash_comment_shape(source: str) -> str:
     kept: list[str] = []
     continued = False
     for line in source.splitlines():
-        comment = line.lstrip().startswith("#") and "{%" not in line and "{#" not in line
+        jinja = any(tag in line for tag in ("{%", "{{", "{#"))
+        comment = line.lstrip().startswith("#") and not jinja
         if continued or (line.strip() and not comment):
             kept.append(line)
             continued = line.endswith("\\")
@@ -537,11 +545,16 @@ def _audits(root: Path, _arg: str) -> Iterable[tuple[str, Callable[[], Any]]]:
     def coverage() -> list[Any]:
         # Free disk space is not a property of the code.
         coverage_audit.check_disk = lambda *_: []
-        d = date(2026, 12, 18)
-        logger = _ListLogger()
-        checks = coverage_audit.run_checks(settings, d, logger)
-        # The report leaves out ``Check.data``, but the job logs and saves it.
-        return [*logger.events, *checks, *coverage_audit._render(d, checks).splitlines()]
+        logger, report = _ListLogger(), io.StringIO()
+        args = argparse.Namespace(date="2026-12-18", dry_run=True)
+        # The whole job, because it logs more than the report shows. A dry run
+        # writes nothing.
+        with contextlib.redirect_stderr(report):
+            try:
+                result = [coverage_audit._main_fn(args, settings, logger)]
+            except coverage_audit.CoverageError as exc:  # a red check is a result
+                result = [str(exc)]
+        return [*logger.events, *report.getvalue().splitlines(), *result]
 
     yield "history_audit", history
     yield "coverage_audit", coverage

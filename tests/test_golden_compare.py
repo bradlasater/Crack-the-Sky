@@ -71,6 +71,12 @@ def test_unit_files_keep_what_only_looks_like_a_comment(golden):
     # An empty line after a backslash ends the command.
     assert shape("ExecStart=a \\\n\n  b\n") != shape("ExecStart=a \\\n  b\n")
     assert "{% if x %}" in shape("# {% if x %}\nNice=10\n# {% endif %}\n")
+    assert "{{ item.unit }}" in shape("# journalctl -u {{ item.unit }}\nNice=10\n")
+
+
+def test_shell_refuses_a_script_that_contains_the_marker(golden):
+    with pytest.raises(ValueError, match="already contains"):
+        golden.shell_shape(f"cat <<EOF\n{golden.EMPTY_LINE}\nEOF\n")
 
 
 YML = "# why\non: push  # when\nrun: |\n  cat <<EOF\n  # payload\n\n  EOF\n"
@@ -90,6 +96,7 @@ def test_yaml_ignores_comments_only(golden):
     ("a: x\n", "a: !unsafe x\n"),
     ("a: [b, c]\n", "a: [[b], c]\n"),
     ("a: [{b: c}]\n", "a: [b, c]\n"),
+    ("a: !unsafe {b: c}\n", "a: !unsafe [b, c]\n"),
 ])
 def test_yaml_sees_a_changed_type_key_tag_or_level(golden, old, new):
     assert golden.yaml_shape(old) != golden.yaml_shape(new)
@@ -172,13 +179,17 @@ def test_the_audit_case_sees_data_that_the_report_leaves_out(golden, monkeypatch
 
     monkeypatch.setattr(coverage_audit, "check_disk", coverage_audit.check_disk)
 
-    def captured(gap):
-        checks = [coverage_audit.Check("sweeps", "PASS", "421/421", {"max_gap_s": gap})]
+    def captured(gap, status="PASS"):
+        checks = [coverage_audit.Check("sweeps", status, "421/421", {"max_gap_s": gap})]
         monkeypatch.setattr(coverage_audit, "run_checks", lambda *_: checks)
         return dict(golden._audits(tmp_path, ""))["coverage_audit"]()
 
     assert captured(60) == captured(60)
     assert captured(60) != captured(61)
+    # The events that the job logs are part of the output, also on a red day.
+    assert any("max_gap_s" in line for line in captured(60, "FAIL"))
+    monkeypatch.setattr(golden._ListLogger, "log", lambda *_a, **_k: None)
+    assert not any("max_gap_s" in str(line) for line in captured(60))
 
 
 def test_table_lines_see_one_ulp_a_type_and_the_column_order(golden):

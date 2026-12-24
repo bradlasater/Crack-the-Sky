@@ -57,11 +57,8 @@ REQUIRED_NONNULL: dict[str, tuple[str, ...]] = {
     "underlying_minute_bars": ("ticker",),
     "underlying_day_bars": ("ticker",),
     "spy_spot": ("date", "spot", "src"),
-    # The nine fit outputs are intrinsic; a null in any of them means the row
-    # was malformed at write, not a legitimate absence, so all nine are
-    # required. blas_threads is deliberately not: like vol_surface's, it is
-    # null when the fit ran unpinned, which is a fact about the run to record
-    # (coverage_audit WARNs on it), not a malformed row.
+    # The writer never leaves a fit output null. blas_threads is not listed: null
+    # there means the fit ran unpinned, which is a fact and not a bad row.
     "rv_forecast": (
         "date",
         "horizon",
@@ -296,11 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     print(_render(checks), file=sys.stderr)
     if any(c.status == FAIL for c in checks):
         return 1
-    # This cannot fire after a successful read: read_asof / read_partition
-    # above already fail with "no parquet in ..." when the partition is
-    # missing. It is kept as a second guard, not as the absence check. Note
-    # that list_partitions raises CatalogError (not caught here) when a
-    # sibling dt= folder has a malformed name.
+    # A second guard: the read above already fails when the partition is missing.
     if dt not in list_partitions(args.dataset, data_root=args.data_root):
         print("FAIL  partition  date missing from catalog", file=sys.stderr)
         return 1

@@ -161,8 +161,7 @@ def _build_schemas() -> dict[str, Any]:
     ]
 
     # US Treasury par yield curve, from /fed/v1/treasury-yields. History goes
-    # back to 1962-01-02. This is the discount curve every IV inversion needs;
-    # before it existed, r was hardcoded to 0.04 everywhere.
+    # back to 1962-01-02. This is the discount curve every IV inversion needs.
     treasury_yield_fields = [
         pa.field("date", pa.string()),
         pa.field("yield_1_month", pa.float64()),
@@ -310,10 +309,8 @@ def _build_schemas() -> dict[str, Any]:
         pa.field("min_g", pa.float64()),           # min of Gatheral's g(k)
         pa.field("rate", pa.float64()),            # r used, from the curve
         pa.field("src", pa.string()),              # 'close_60m'
-        # BLAS thread pin the SVI fit ran under (OPENBLAS_NUM_THREADS); null
-        # when the writer ran unpinned. Without it the fit is not
-        # reproducible across a hardware change -- the optimiser lands
-        # elsewhere in an equally good basin at another thread count.
+        # BLAS thread pin the SVI fit ran under; null when unpinned. See
+        # docs/decisions/blas-thread-pin.md.
         pa.field("blas_threads", pa.int64()),
     ]
 

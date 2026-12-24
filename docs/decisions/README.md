@@ -52,6 +52,7 @@ options we rejected.
 - [Invert each price with the engine that prices it again](iv-follows-engine.md)
 - [Bump spot and strike by one step of the tree](crr-bump-width.md)
 - [Build the term structure and the surface from the last hour of trades](closing-price-reductions.md)
+- [Fit one SVI smile per expiry, and never store one with arbitrage](svi-fit-and-arbitrage.md)
 - [The daily canary tests our own maths, not the vendor's numbers](canary-design.md)
 
 ### Signals

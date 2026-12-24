@@ -1,6 +1,6 @@
 requests==2.34.2
 websockets==17.4
 boto3==1.43.83
-pyarrow==25.0.1
+pyarrow==27.0.0
 numpy==2.4.6
 scipy==1.17.1

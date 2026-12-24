@@ -1,39 +1,24 @@
 """ATM implied-vol term structure, one row per (date, root, expiry).
 
-Everything upstream of this stops at "the IV of one contract is correct". A
-5-45 DTE book is not traded off single contracts -- it is traded off the level
-and slope of the ATM curve, and off implied against forecast realised. Neither
-is queryable until the per-contract data is reduced to a term structure, which
-is what this builds.
+**Prices** are each contract's last trade in the hour before the close
+(``pricing/closing_marks.py``). Strike and expiry come out of the OPRA symbol
+(:func:`ingest.jobs.parse_option_ticker`).
 
-**Why minute bars and not snapshots.** ``option_snapshots`` carries strike,
-expiry and open interest already, and would be the obvious source -- but it
-only exists from the day the live sweep started. The flat files go back to
-2022-08-31, so they are the only source with a history worth fitting anything
-to. They carry no contract terms; those come back out of the OPRA symbol via
-:func:`ingest.jobs.parse_option_ticker`. The prices are each contract's last
-trade in the hour before the close, not its day-bar close, which can be hours
-old. See ``pricing/closing_marks.py``.
+**The forward comes from put-call parity,** because no index level is entitled
+on this tier: ``F = K + e^{rT}(C - P)`` at the strike with the smallest
+``|C - P|``. For VIX this is the VX future of that expiry, not a spot VIX. An
+SPY, SPX or SPXW expiry with too few call/put pairs takes its forward from the
+expiries around it (``method`` is then ``interp``).
 
-**The forward is recovered from parity, not from a spot.** No index level is
-entitled on this tier (``I:SPX`` is a 403), so ``forward_from_parity`` takes
-the strike minimising ``|C - P|`` and returns ``F = K + e^{rT}(C - P)``. For
-VIX this is the VX future of that expiry rather than a spot VIX, which is the
-correct object for a term structure -- see that function's note. An SPY, SPX
-or SPXW expiry with too few call/put pairs takes its forward from the expiries
-around it instead (``method`` is then ``interp``).
+**ATM is the strike nearest the forward** that has both a call and a put. Both
+vols are written out, and ``atm_iv`` is their mean. When that strike is also
+the one parity chose, the two vols are equal by construction, so their
+agreement proves nothing.
 
-**ATM is the strike nearest the forward**, with both legs inverted and
-averaged. Note what the two legs do and do not tell you: when that strike is
-also the one parity chose, ``C - P = (F - K)e^{-rT}`` holds by construction
-and the legs invert to the same vol -- agreement there is a tautology, not
-evidence. The strikes differ often enough (parity minimises ``|C - P|``,
-this minimises ``|K - F|``) that the spread is informative when it is
-non-zero, so both legs are written out rather than the mean alone.
+Pricing is in the forward measure: ``S = F``, with ``q`` implied from ``F``,
+which reduces BSM to Black-76.
 
-Pricing is done in the forward measure -- ``S = F`` with ``q`` implied from
-``F``, which reduces BSM to Black-76 -- because a spot and a dividend yield
-are exactly what this tier does not provide.
+The reasons are in docs/decisions/closing-price-reductions.md.
 
 Run: ``python -m pricing.term_structure [--date YYYY-MM-DD] [--underlying SPXW,VIX]``
 (default date: the previous trading day). For the archive, use
@@ -73,22 +58,17 @@ from pricing.iv import implied_vol
 JOB = "term_structure"
 DATASET = "atm_term_structure"
 
-# No DAYS_PER_YEAR here any more, deliberately: one module-level constant is
-# what let vol time and money time share a denominator without saying so.
-# Money time is ``discount_year_fraction``; vol time is the passed
-# ``daycount``. See pricing/daycount.py.
+# There is no DAYS_PER_YEAR here, on purpose. Money time is
+# ``discount_year_fraction``; vol time is the passed ``daycount``. See
+# docs/decisions/vol-time-and-money-time.md.
 
 
 def bars_to_chain(rows: list[dict[str, Any]], root: str) -> list[dict[str, Any]]:
     """Closing prices -> snapshot-shaped records for ``forward_from_parity``.
 
-    Only the four fields parity reads are populated. Reusing that function
-    rather than re-deriving F keeps one definition of the forward in the repo,
-    which matters because the drift canary checks against it.
-
-    Public because ``pricing.surface`` fits its smiles off the same chain;
-    both must recover the forward the same way or the curve and the surface
-    would disagree on F for the same day.
+    Only the fields that parity reads are filled in. Public because
+    ``pricing.surface`` fits its smiles off the same chain: both must recover
+    the forward the same way, or they would disagree on F for the same day.
     """
     out = []
     for row in rows:
@@ -123,18 +103,11 @@ def _invert(price: float | None, F: float, K: float, T: float, r: float,
             kind: str) -> float | None:
     """IV for one leg, or None when the close carries no vol information.
 
-    Two distinct non-answers both become None:
-
-    * A close above the no-arbitrage bound raises out of the solver. That is
-      a crossed or stale print, not a solver failure, so it is not retried
-      with a fudged input.
-    * A close *at* the intrinsic floor inverts to exactly 0.0. At the money
-      the floor is near zero, so an absent or stale ATM print lands there and
-      the solver dutifully reports zero vol. Writing that down would assert
-      the market implied no volatility, which is never true of an ATM option
-      and would drag any downstream average toward zero. Zero is the boundary
-      the solver returns when the price says nothing, so it is treated as
-      nothing -- no threshold required.
+    * A price above the no-arbitrage bound raises out of the solver. It is a
+      crossed or stale print, so it is not tried again with a changed input.
+    * A price *at* the intrinsic floor inverts to exactly 0.0. That means the
+      price says nothing, not that the market implied no volatility, so it
+      becomes None too.
 
     ``T`` is vol time, and the Black-76 price discounts with it too, not
     with money time. See ``pricing/daycount.py`` for why that is accepted.
@@ -158,11 +131,11 @@ def build_rows(
 ) -> list[dict[str, Any]]:
     """ATM term-structure records for one session; pure, so it is testable.
 
-    ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
-    warehouse; it defaults to the Treasury curve the daily job saw. ``daycount`` decides
-    vol time only -- the rate tenor is money time and stays ACT/365 whatever
-    is passed. Vol time runs to each root's settlement, so an AM-settled root
-    (SPX, VIX, VIXW) gets less of it than a PM one on the same expiry date.
+    ``rate_fn(as_of, T) -> float`` defaults to the Treasury curve the daily
+    job saw. ``daycount`` decides vol time only: the rate tenor is money time
+    and stays ACT/365 whatever is passed. Vol time runs to each root's
+    settlement, so an AM-settled root (SPX, VIX, VIXW) gets less of it than a
+    PM one on the same expiry date.
     """
     if rate_fn is None:
         def rate_fn(as_of: date, T: float) -> float:
@@ -179,29 +152,20 @@ def build_rows(
 
         forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
-        # SPX monthlies and both VIX series settle at the open, so their
-        # expiry session adds no variance (see pricing/daycount.py).
+        # AM-settled roots settle at the open, so their expiry session adds no
+        # variance. See docs/decisions/settlement-and-half-days.md.
         am = is_am_settled(root)
 
         for fwd in forwards:
             expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
             dte = (expiry - d).days
-            # A same-day expiry has T=0: no vol reproduces its price, and the
-            # inversion would raise. The forward is still meaningful, but a
-            # term-structure row without an IV is not, so it is skipped.
+            # A same-day expiry has T=0, and no vol reproduces its price.
             if dte <= 0:
                 continue
             T = daycount.year_fraction(d, expiry, am_settled=am)
-            # dte > 0 stops implying T > 0 once vol time is a session count:
-            # a span every day of which is a closure counts zero sessions.
-            # 2025-01-09, the day of mourning for President Carter, does it
-            # for the Wednesday-to-Thursday span ending on it. Zero is the
-            # right answer -- there is no trading left before expiry, so
-            # there is no remaining variance -- and it is the same reason the
-            # dte guard above exists, so it gets the same treatment rather
-            # than a floor, which would invent vol time the calendar denies.
-            # The last day before an AM expiry is the same case: no session
-            # is left before the opening settlement.
+            # Vol time can be zero with dte > 0: no session is left before the
+            # expiry. Skip it, and never set a minimum T. See
+            # docs/decisions/zero-session-spans.md.
             if T <= 0:
                 continue
             stamp = daycount.name_for(d, expiry, am_settled=am)
@@ -209,12 +173,9 @@ def build_rows(
             r = _rate_for_expiry(expiry)
 
             strikes = legs.get(fwd["expiration_date"], {})
-            # Only strikes quoting BOTH legs are eligible. The chain holds just
-            # the contracts that traded, so the strike nearest the forward is
-            # often one-sided; taking it would yield an "ATM point" averaging
-            # a single leg, which is not what this dataset claims to be. An
-            # expiry whose forward came from its neighbours can have no paired
-            # strike at all, and then it gets no row.
+            # Both legs must have traded. The strike nearest the forward often
+            # has one side only, and one leg is not an ATM point. An expiry
+            # whose forward came from its neighbours can have no such strike.
             paired = {k: v for k, v in strikes.items() if "call" in v and "put" in v}
             if not paired:
                 continue
@@ -252,14 +213,8 @@ def build_rows(
 def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     """Write one session's rows, replacing this job's previous output.
 
-    ``write_clean`` adds a NEW timestamped file, so any second run for a date
-    -- a manual retry, or ``build_term_structure.py --force`` -- would leave
-    two files in the partition and a whole-partition read would return every
-    ``(date, root, expiry)`` key twice. That silent doubling is exactly what
-    ``--replace`` exists to prevent on the flat-file path.
-
-    ``landing.replace_clean`` does the work in the safe order: it writes the
-    new file first and only then moves the old ones aside.
+    ``write_clean`` would add a second file, and a reader of the whole
+    partition would then see every ``(date, root, expiry)`` twice.
     """
     return landing.replace_clean(DATASET, d, rows, JOB, settings.data_root)
 
@@ -270,16 +225,8 @@ def build_for_date(
 ) -> list[dict[str, Any]]:
     """Read the partition and reduce it to term-structure rows.
 
-    The curve is loaded once here rather than per expiry. Loading it has
-    to scan every rates partition (the ``dt=`` there is the ingestion run
-    date, not the curve date), and a chain has ~100 expiries, so resolving it
-    inside the loop re-read the whole rates warehouse a hundred times per
-    session. It is a function of the as-of date alone, so hoisting it changes
-    no result -- it took a backfill of the full history from ~63 minutes to
-    a few.
-
-    ``daycount`` defaults to the hybrid bound to this warehouse's calendar,
-    not to a process-global ``DATA_ROOT``, so a staging rebuild cannot silently
+    ``daycount`` defaults to the hybrid bound to this warehouse's calendar, not
+    to a process-global ``DATA_ROOT``, so a staging rebuild cannot silently
     price off the box calendar.
     """
     if daycount is None:
@@ -327,22 +274,11 @@ def _main_fn(
 def main(argv: list[str] | None = None) -> int:
     """CLI for the scheduled T-1 run; exits 0 on success, 1 on failure.
 
-    Uses ``cli.run_job`` for the same reason every capture job does: a
-    reduction that runs nightly and stops producing is exactly as invisible
-    as a capture that stops, and run_job is what wires up the Healthchecks
-    ping, the per-run JSONL log and the trading-day gate.
-
-    ``--date`` defaults to the previous trading day, found on the holiday
-    calendar of the configured DATA_ROOT (``.env`` included). The scheduled
-    Tue-Sat run therefore needs no arguments, and a Saturday run builds
-    Friday's session. An explicit ``--date D`` or ``--date=D`` always wins.
-
-    Bulk history does *not* come through here -- ``scripts/build_term_structure.py``
-    calls :func:`build_for_date` directly, so backfilling a thousand closed
-    days neither pings a monitor nor trips the gate.
+    ``--date`` defaults to the previous trading day, so a Saturday run builds
+    Friday's session. Bulk history does *not* come through here:
+    ``scripts/build_term_structure.py`` calls :func:`build_for_date` directly,
+    so a backfill neither pings a monitor nor trips the trading-day gate.
     """
-    # with_default_date adds T-1 unless the caller passed a date, in either
-    # argparse form, and finds T-1 on the configured root's calendar.
     argv = with_default_date(list(argv) if argv is not None else sys.argv[1:])
     return run_job(JOB, _main_fn, argv)  # run_job exits; return is for tests
 

@@ -1,13 +1,15 @@
 # One SPY price for every session: the close, or the parity price
 
-- **Status:** open: the noise must be measured again
-- **Date:** 2026-09-06
+- **Status:** accepted
+- **Date:** 2026-09-06; measured again 2026-12-23
 - **Code:** `signals/spot.py`, `signals/har_rv.py`, `scripts/build_spy_spot.py`
 
 ## Decision
 
 - Use the day's close when we have the bar. Otherwise use the forward of the
   shortest SPY expiry: `S = F e^(-rT) + PV(dividends)`.
+- A close can be written by hand in `PUBLISHED_CLOSES` for a session that has
+  neither. Check it against two public sources.
 - Store the source in `src`. When both exist, store the difference in `resid`.
 - Treat the series as a real price, with no Roll correction for noise, as long as
   the noise is below 25% of the median daily move.
@@ -33,13 +35,16 @@ list of their own.
 
 ## Evidence
 
-Measured on 2026-09-06 over 1007 sessions, 169 of them with both prices: median
-difference $0.35, p90 $1.01, largest $5.91, lag-1 autocorrelation -0.09. That is
-11% of the median daily move.
+Measured on 2026-12-23 over 1082 sessions, 578 of them with both prices: median
+difference $0.10, p90 $0.30, largest $5.63, lag-1 autocorrelation -0.22. That is
+3% of the median daily move, far below 25%.
 
-**This number is out of date.** On 2026-12-10 the test was corrected, because it
-had counted moves over several days as one. That error pushed the result toward
-"no correction".
+The first result, on 2026-09-06, was $0.35 and 11%. It used day closes for the
+options, and it counted moves over several days as one. Both are corrected.
+
+**One close was written by hand.** On 2024-08-05 the vendor's option file stops at
+13:15, and the SPY bars start a month later. Without that row, `rv_forecast` loses
+the session and the 22 after it.
 
 **The daily list can miss tomorrow's dividend.** The vendor added the dividend of
 2026-09-18 to the list only on that day. So the difference stored for 2026-09-17
@@ -48,5 +53,6 @@ right, because the close was used.
 
 ## What would change it
 
-Run `scripts/build_spy_spot.py --calibrate-only`. Above 25%, realized vol from the
+Run `scripts/build_spy_spot.py --calibrate-only` when the day bars reach further
+back. Above 25%, realized vol from the
 parity part of the series needs a Roll correction.

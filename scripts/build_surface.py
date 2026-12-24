@@ -6,14 +6,9 @@ and is the right entry point after a re-filter, after the rates warehouse is
 extended, or whenever the fit itself changes -- the output is derived, so
 rebuilding it is always safe.
 
-Sessions come from ``_meta/trading_days.json``, the calendar
-``ingest.jobs.history_audit`` verifies against the vendor, so this never has
-to guess whether a date was a trading day. Run that job first if the file is
-absent.
-
-In-process on purpose: the Python interpreter and its libraries load once
-for the whole range instead of once per date, which is the difference
-between minutes and an hour.
+Sessions come from ``_meta/trading_days.json``. Run
+``ingest.jobs.history_audit`` first if the file is absent. The whole range runs
+in one process, so the libraries load only once.
 
     venv/bin/python scripts/build_surface.py [--start D] [--end D]
                                              [--root SPXW] [--force]
@@ -34,12 +29,9 @@ from datetime import date
 from pathlib import Path
 
 # Must precede the pricing import below, and therefore numpy's: OpenBLAS reads
-# its thread count once, when the shared library loads. Setting it afterwards
-# is silently a no-op. See scripts/cronjob.sh for why the fit needs pinning at
-# all and why the count is 8 -- this script is the archive rebuild, so it is
-# the one run where an unreproducible fit does the most damage. The value has
-# to match cronjob.sh's: the scheduled job appends to the same dataset this
-# rebuilds, and a stamp that differs between them makes the archive mixed.
+# its thread count once, when the shared library loads. The value must match
+# cronjob.sh's, which writes to the same dataset. See
+# docs/decisions/blas-thread-pin.md.
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_var, "8")
@@ -129,9 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                 dropped += 1
                 print(f"[surface] {iso} {root} DROPPED {x.expiration_date} dte={x.dte} "
                       f"{x.reason}", file=sys.stderr, flush=True)
-        # write_rows replaces this job's prior output for the date, so a
-        # --force rebuild cannot leave two files in the partition and have a
-        # whole-partition read return every (date, root, expiry) key twice.
+        # write_rows replaces the old file, so --force cannot double the rows.
         write_rows(settings, d, rows_from_surfaces(surfaces))
         ok += 1
         if ok % 100 == 0:

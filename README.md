@@ -27,8 +27,8 @@ Python 3.11+, no pandas (`pyarrow`, `numpy`, `scipy`, `requests`, `websockets`,
 ## What it derives
 
 - **ATM term structure** for every root and a **raw-SVI vol surface** for
-  SPX/SPXW, built daily (Tue–Sat, around noon ET) from the previous session's
-  day bars.
+  SPX/SPXW, built daily (Tue–Sat, around noon ET) from the last hour of the previous
+  session.
 - **A SPY spot series** and a **HAR-RV realised-vol forecast** on top of it,
   with a forecast distribution, not a single number.
 

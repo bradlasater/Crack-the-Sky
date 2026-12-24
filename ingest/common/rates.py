@@ -4,24 +4,16 @@ Lives in ``ingest.common`` rather than ``pricing`` so the ingest jobs can use
 it without importing the pricing stack (which carries numpy/scipy). It is
 re-exported from :mod:`pricing.rates` for the pricing API surface.
 
-Every option in this repo was priced with a hardcoded ``r`` (0.04 by default,
-or ``DRIFT_CHECK_R``). For a 5-45 DTE book the correct discount rate is the
-short end of the par curve -- 3.84% (1M) to 3.90% (3M) as of 2026-08-28 -- and
-a flat 4.00% pushes a small, systematic, one-directional error into every
-inverted IV.
-
 This reads what ``ingest.jobs.rates_sync`` lands and interpolates **linearly in
 time to maturity** across the quoted tenors, holding the endpoints flat outside
-them. Linear-in-T on par yields is deliberately unclever: it is transparent,
-monotone between quotes, and cannot manufacture a curve shape the data does not
-contain. Anything fancier (bootstrapping zeros, splining forwards) is a
-modelling choice that belongs where the model lives, not in a rate lookup.
+them.
 
 Rates are quoted in **percent** in the source and returned here as **decimals**
 (3.84 -> 0.0384), because that is what every pricing entry point expects.
 
-Falls back loudly: a missing partition or an unusable curve raises rather than
-silently returning a default, since a wrong ``r`` is invisible in the output.
+There is no default rate: a missing partition or an unusable curve raises,
+because a wrong ``r`` is invisible in the output. See
+docs/decisions/treasury-curve-no-default-rate.md.
 """
 
 from __future__ import annotations
@@ -119,26 +111,13 @@ def load_curve(
     The par curve is published on business days, so a Monday option is priced
     off Friday's curve.
 
-    Memoised, because the read underneath is not cheap and the callers ask for
-    the same curve over and over. Every partition must be scanned (see below),
-    and ``pricing.from_market.resolve_r`` calls this once per *quote* -- so
-    pricing one chain re-read the whole ``treasury_yields`` history, back to
-    1962, several hundred times. ``pricing.term_structure.build_for_date``
-    already works around it by hoisting the curve out of its expiry loop, and
-    its docstring records what that was worth: a full-history backfill went
-    from ~63 minutes to a few. Caching here fixes the rest of the callers
-    without each having to know. Under that, the parsed history is kept per
-    data root (see ``_HISTORY``), so a new date does not re-read the files.
-
-    The cache is per process and every consumer is a short-lived job, so a
-    curve landed by ``rates_sync`` mid-run is picked up by the next one.
-    Anything that writes a curve and then reads it back in the same process --
-    a long-lived service, or a test -- must call :func:`clear_curve_cache`
-    rather than assume freshness.
+    Memoised, because one chain asks for the same curve hundreds of times. The
+    cache is per process. Anything that writes a curve and then reads it back
+    in the same process, for example a test, must call
+    :func:`clear_curve_cache`.
     """
     want = on_or_before.isoformat() if isinstance(on_or_before, date) else str(on_or_before)
-    # lru_cache needs hashable, stable keys; a PathLike would otherwise make
-    # equal roots miss each other.
+    # str, so that equal roots share one cache entry.
     return _load_curve_cached(want, str(_data_root(data_root)), landed_by)
 
 
@@ -151,8 +130,8 @@ def load_session_curve(
     The daily jobs run at noon on the calendar day after the session (Tue-Sat).
     Treasury publishes late, so they price Monday to Thursday off the curve
     from one business day before the session, and Friday off the one from two
-    days before. Without the cut-off, a rebuild finds the session's own curve,
-    which nobody had at the time (docs/plans/surface-coverage.md, finding 5).
+    days before. Without the cut-off, a rebuild would use the session's own
+    curve, which nobody had at the time.
     """
     return load_curve(session, data_root, landed_by=session + timedelta(days=1))
 
@@ -163,13 +142,11 @@ def clear_curve_cache() -> None:
     _HISTORY.clear()
 
 
-# Parsed treasury_yields history per data root: (file signature, sorted
-# dates, the row kept for each date, the day each one was available). The per-date memo above only helps
-# when the same date is asked for again; an archive rebuild asks for a new
-# date every session, and each one re-read the whole history (~0.12 s a date
-# on the 1962+ file set). The signature is every file's path, mtime and
-# size, so a curve landed or rewritten mid-process is picked up the next
-# time a new date is looked up, exactly as the full re-read did.
+# Parsed treasury_yields history per data root: (file signature, sorted dates,
+# the row kept for each date, the day each one was available). An archive
+# rebuild asks for a new date every session, so the memo above does not help it.
+# The signature is every file's path, mtime and size, so a curve landed or
+# rewritten mid-process is picked up the next time a new date is looked up.
 _HISTORY: dict[
     str,
     tuple[tuple[tuple[str, int, int], ...], list[str], list[dict[str, Any]], list[date]],
@@ -203,12 +180,8 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]], list[date
             f"no {DATASET} data under {root}; run `python -m ingest.jobs.rates_sync`"
         )
 
-    # Every partition must be scanned. `dt=` is the *ingestion run date*, not
-    # the curve date: a resumed `--full` walk writes progressively older
-    # history into progressively newer partitions, so the newest partition can
-    # hold 1962 rows while an older one holds last week's curve. Stopping at
-    # the first partition with any match would then return a decades-stale
-    # curve for a current quote.
+    # Scan every partition. `dt=` is the ingestion run date, not the curve date,
+    # so the newest partition can hold rows from 1962. Never stop at a match.
     files = [path for part in sorted(root.glob("dt=*")) for path in sorted(part.glob("*.parquet"))]
     signature = tuple(
         (str(path), st.st_mtime_ns, st.st_size) for path in files for st in (path.stat(),)
@@ -218,8 +191,7 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]], list[date
         return cached[1:]
 
     # Tie rule: when two rows carry the same date, the first one in
-    # partition, file and row order wins (the old scan replaced its best
-    # row only on a strictly later date).
+    # partition, file and row order wins.
     by_date: dict[str, dict[str, Any]] = {}
     landed: dict[str, date] = {}
     for path in files:
@@ -239,7 +211,7 @@ def _history(data_root: str) -> tuple[list[str], list[dict[str, Any]], list[date
 @lru_cache(maxsize=64)
 def _load_curve_cached(want: str, data_root: str, landed_by: date | None) -> RateCurve:
     dates, rows, available = _history(data_root)
-    # Newest date at or before ``want``; plain string order, as before.
+    # Newest date at or before ``want``, in plain string order.
     i = bisect.bisect_right(dates, want)
     while landed_by is not None and i > 0 and available[i - 1] > landed_by:
         i -= 1

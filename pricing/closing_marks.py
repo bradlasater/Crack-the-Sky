@@ -18,7 +18,7 @@ This module builds the prices that ``pricing.term_structure`` and
   expiries on both sides of it (:func:`closing_forwards`).
 
 The choices and the numbers behind them are in
-``docs/plans/surface-coverage.md``, decision 10.
+docs/decisions/closing-price-reductions.md.
 
 **Which close.** 16:00 ET, or 13:00 on a half day. ``_meta/holidays.json``
 lists only current and future dates, so past half days come from the NYSE rule

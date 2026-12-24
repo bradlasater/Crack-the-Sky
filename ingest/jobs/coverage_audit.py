@@ -35,14 +35,18 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
+
 from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
+from ingest.common.cli import has_date, run_job
 from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import DATASET as RATE_DATASET
 from ingest.jobs import OPTION_ROOTS, ticker_root, underlying_root
 from ingest.jobs.flatfile_pull import CLEAN_DATASET as FLATFILE_CLEAN
+from ingest.jobs.flatfile_pull import DATASETS as FLATFILE_DATASETS
 from ingest.jobs.flatfile_pull import JOB as FLATFILE_JOB
+from ingest.jobs.flatfile_pull import manifest_dates
 
 # Same tuple as pricing.surface.SURFACE_ROOTS. Duplicated so this module
 # does not import pricing; test_coverage_audit pins the two equal.
@@ -96,8 +100,6 @@ EOD_SWEEP_ET = time(16, 35)
 SINGLETON_TOLERANCE = timedelta(minutes=10)
 # Underlying roots we expect on every trading day.
 EXPECTED_ROOTS = ("SPY", "SPX", "VIX")
-# Flat-file datasets flatfile_pull is responsible for.
-FLATFILE_DATASETS = ("trades_v1", "minute_aggs_v1", "day_aggs_v1")
 
 # Datasets whose clean partition flatfile_pull still owns, so the manifest row
 # count can be checked against it. minute_aggs_v1 is absent on purpose:
@@ -318,7 +320,6 @@ def _flatfile_partition_rows(
     Only this job's own files count, because other jobs land in the same
     partitions. ``(-1, -1)`` when a file will not open.
     """
-    import pyarrow.parquet as pq
     part = _clean_root(settings, clean_dataset) / f"dt={d.isoformat()}"
     total = files = 0
     for path in sorted(part.glob(f"{FLATFILE_JOB}-*.parquet")):
@@ -362,7 +363,6 @@ def _check_flatfile_partition(
 
 def _partition_rows(settings: Settings, dataset: str, d: date) -> int:
     """Total rows across a clean partition (0 when absent)."""
-    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     total = 0
     for path in part.glob("*.parquet"):
@@ -393,7 +393,6 @@ def check_partitions(settings: Settings, d: date) -> list[Check]:
 
 def _partition_underlyings(settings: Settings, dataset: str, d: date) -> set[str] | None:
     """Distinct ``underlying`` values in a clean partition; None if unreadable."""
-    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     found: set[str] = set()
     for path in part.glob("*.parquet"):
@@ -473,7 +472,6 @@ def check_rv_forecast(settings: Settings, d: date) -> list[Check]:
     null ``blas_threads`` is a WARN: the row is usable, but a rebuild cannot
     reproduce it.
     """
-    import pyarrow.parquet as pq
     part = _clean_root(settings, "rv_forecast") / f"dt={d.isoformat()}"
     horizons: set[int] = set()
     unpinned = null_horizons = 0
@@ -520,8 +518,6 @@ def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
 
     A run can log thousands of tickers and still hold almost none for one root.
     """
-    import pyarrow.parquet as pq
-
     part = _clean_root(settings, "option_trades") / f"dt={d.isoformat()}"
     counts: dict[str, int] = {}
     for path in part.glob("*.parquet"):
@@ -577,8 +573,6 @@ def _window_sessions(settings: Settings, start: date, end: date) -> list[date]:
     coming holidays, so every past one would look like a missing session. See
     docs/decisions/session-oracle.md.
     """
-    from ingest.jobs.flatfile_pull import manifest_dates
-
     return sorted(
         d for d in (
             date.fromisoformat(x)
@@ -757,13 +751,11 @@ def check_rate_curve(settings: Settings, d: date) -> list[Check]:
     Reads the parquet directly and not through ``load_curve``, so the check
     stays independent of that function's selection rule.
     """
-    import pyarrow.parquet as pq
-
     root = _clean_root(settings, RATE_DATASET)
     if not root.is_dir():
         return [Check("rate_curve", FAIL,
                       f"no {RATE_DATASET} data under {root} -- "
-                      "every IV inversion is running on a fallback rate", {})]
+                      "every IV inversion will raise", {})]
 
     want = d.isoformat()
     newest: str | None = None
@@ -906,7 +898,7 @@ def main(argv: list[str] | None = None) -> None:
     """
     argv = list(sys.argv[1:] if argv is None else argv)
     # The configured root, because Settings.load() has not run yet.
-    if not any(a == "--date" or a.startswith("--date=") for a in argv):
+    if not has_date(argv):
         target = last_completed_session(default_data_root())
         argv += ["--date", target.isoformat()]
     run_job(JOB, _main_fn, argv)

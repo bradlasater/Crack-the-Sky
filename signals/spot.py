@@ -31,6 +31,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from ingest.common import landing, market_gate
@@ -202,22 +203,6 @@ def assemble(
     }
 
 
-def _median(values: list[float]) -> float | None:
-    """Statistical median: average the two middle values when ``n`` is even.
-
-    Matches :func:`ingest.jobs._median` / :func:`pricing.drift_check._median`.
-    Taking ``ordered[n // 2]`` alone is the upper middle and would pin the
-    four-residual overlap test at 0.2 instead of 0.15.
-    """
-    if not values:
-        return None
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
-
-
 def _p90(values: list[float]) -> float | None:
     if not values:
         return None
@@ -292,8 +277,8 @@ def calibrate(
             and _next_session(prev, cur, calendar)
         ):
             moves.append(abs(float(cur["spot"]) - float(prev["spot"])))
-    median_err = _median(abs_err)
-    median_move = _median(moves)
+    median_err = median(abs_err) if abs_err else None
+    median_move = median(moves) if moves else None
     ratio = (
         (median_err / median_move)
         if median_err is not None and median_move is not None and median_move > 0
@@ -330,12 +315,14 @@ def write_calibration(
     return path
 
 
-def rewrite_calibration(settings: Settings) -> dict[str, Any]:
-    """Re-read every landed ``spy_spot`` partition and rewrite the report.
+def read_series(
+    settings: Settings, on_or_before: date | None = None
+) -> tuple[list[dict[str, Any]], SessionCalendar | None]:
+    """Every landed ``spy_spot`` row at or before a date, plus the calendar.
 
-    The session calendar is loaded the way ``har_rv.read_series`` loads it:
-    no calendar files at all means no calendar, but a calendar that cannot
-    answer for a date in the series raises rather than guessing.
+    No calendar files at all (a fresh box or a test root) gives ``None``. A
+    *partial* calendar stays loud: it raises ``CalendarRangeError`` later, when
+    it is asked about a weekday that no source covers.
     """
     try:
         calendar: SessionCalendar | None = load_session_calendar(settings.data_root)
@@ -343,8 +330,14 @@ def rewrite_calibration(settings: Settings) -> dict[str, Any]:
         calendar = None
     rows: list[dict[str, Any]] = []
     for d in partition_dates(settings, DATASET):
-        rows.extend(read_partition(settings, DATASET, d))
-    report = calibrate(rows, calendar)
+        if on_or_before is None or d <= on_or_before:
+            rows.extend(read_partition(settings, DATASET, d))
+    return rows, calendar
+
+
+def rewrite_calibration(settings: Settings) -> dict[str, Any]:
+    """Re-read every landed ``spy_spot`` partition and rewrite the report."""
+    report = calibrate(*read_series(settings))
     write_calibration(settings, report)
     return report
 

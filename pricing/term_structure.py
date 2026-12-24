@@ -147,7 +147,7 @@ def build_rows(
         if not chain:
             continue
 
-        def _rate_for_expiry(expiry: date, _root: str = root) -> float:
+        def _rate_for_expiry(expiry: date) -> float:
             return rate_fn(d, discount_year_fraction(d, expiry))
 
         forwards = closing_forwards(chain, root, d, _rate_for_expiry)
@@ -180,8 +180,7 @@ def build_rows(
             if not paired:
                 continue
             K = min(paired, key=lambda k: abs(k - F))
-            call_px = strikes[K].get("call")
-            put_px = strikes[K].get("put")
+            call_px, put_px = paired[K]["call"], paired[K]["put"]
 
             call_iv = _invert(call_px, F, K, T, r, "call")
             put_iv = _invert(put_px, F, K, T, r, "put")

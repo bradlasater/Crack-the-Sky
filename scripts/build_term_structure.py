@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
                   flush=True)
             continue
         if not rows:
-            # No day bars, or no expiry quoting both legs -- reported, not
+            # No minute bars, or no expiry with both legs -- reported, not
             # silently counted as success.
             empty += 1
             bad.append(iso)

@@ -6,18 +6,22 @@ and slope of the ATM curve, and off implied against forecast realised. Neither
 is queryable until the per-contract data is reduced to a term structure, which
 is what this builds.
 
-**Why day bars and not snapshots.** ``option_snapshots`` carries strike,
+**Why minute bars and not snapshots.** ``option_snapshots`` carries strike,
 expiry and open interest already, and would be the obvious source -- but it
-only exists from the day the live sweep started. ``option_day_bars`` goes back
-to 2022-08-31, has no contract terms at all, and is therefore the only source
-that yields a history worth fitting anything to. The terms come back out of
-the OPRA symbol via :func:`ingest.jobs.parse_option_ticker`.
+only exists from the day the live sweep started. The flat files go back to
+2022-08-31, so they are the only source with a history worth fitting anything
+to. They carry no contract terms; those come back out of the OPRA symbol via
+:func:`ingest.jobs.parse_option_ticker`. The prices are each contract's last
+trade in the hour before the close, not its day-bar close, which can be hours
+old. See ``pricing/closing_marks.py``.
 
 **The forward is recovered from parity, not from a spot.** No index level is
 entitled on this tier (``I:SPX`` is a 403), so ``forward_from_parity`` takes
 the strike minimising ``|C - P|`` and returns ``F = K + e^{rT}(C - P)``. For
 VIX this is the VX future of that expiry rather than a spot VIX, which is the
-correct object for a term structure -- see that function's note.
+correct object for a term structure -- see that function's note. An SPY, SPX
+or SPXW expiry with too few call/put pairs takes its forward from the expiries
+around it instead (``method`` is then ``interp``).
 
 **ATM is the strike nearest the forward**, with both legs inverted and
 averaged. Note what the two legs do and do not tell you: when that strike is
@@ -50,13 +54,13 @@ from ingest.common import landing
 from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
-from ingest.common.rates import load_curve, rate_for
+from ingest.common.rates import load_session_curve
 from ingest.jobs import (
     OPTION_ROOTS,
-    forward_from_parity,
     parse_option_ticker,
     parse_underlyings,
 )
+from pricing.closing_marks import SRC, closing_forwards, read_closing_marks
 from pricing.daycount import (
     DEFAULT_DAYCOUNT,
     DayCount,
@@ -68,7 +72,6 @@ from pricing.iv import implied_vol
 
 JOB = "term_structure"
 DATASET = "atm_term_structure"
-SRC = "day_bars"
 
 # No DAYS_PER_YEAR here any more, deliberately: one module-level constant is
 # what let vol time and money time share a denominator without saying so.
@@ -77,15 +80,15 @@ SRC = "day_bars"
 
 
 def bars_to_chain(rows: list[dict[str, Any]], root: str) -> list[dict[str, Any]]:
-    """Day-bar rows -> snapshot-shaped records for ``forward_from_parity``.
+    """Closing prices -> snapshot-shaped records for ``forward_from_parity``.
 
     Only the four fields parity reads are populated. Reusing that function
     rather than re-deriving F keeps one definition of the forward in the repo,
     which matters because the drift canary checks against it.
 
     Public because ``pricing.surface`` fits its smiles off the same chain;
-    every consumer of ``option_day_bars`` must recover the forward the same
-    way or the curve and the surface would disagree on F for the same day.
+    both must recover the forward the same way or the curve and the surface
+    would disagree on F for the same day.
     """
     out = []
     for row in rows:
@@ -156,14 +159,14 @@ def build_rows(
     """ATM term-structure records for one session; pure, so it is testable.
 
     ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
-    warehouse; it defaults to the landed Treasury curve. ``daycount`` decides
+    warehouse; it defaults to the Treasury curve the daily job saw. ``daycount`` decides
     vol time only -- the rate tenor is money time and stays ACT/365 whatever
     is passed. Vol time runs to each root's settlement, so an AM-settled root
     (SPX, VIX, VIXW) gets less of it than a PM one on the same expiry date.
     """
     if rate_fn is None:
         def rate_fn(as_of: date, T: float) -> float:
-            return rate_for(as_of, T, data_root)
+            return load_session_curve(as_of, data_root).at(T)
 
     rows: list[dict[str, Any]] = []
     for root in roots:
@@ -174,7 +177,7 @@ def build_rows(
         def _rate_for_expiry(expiry: date, _root: str = root) -> float:
             return rate_fn(d, discount_year_fraction(d, expiry))
 
-        forwards = forward_from_parity(chain, _rate_for_expiry, asof_date=d)
+        forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
         # SPX monthlies and both VIX series settle at the open, so their
         # expiry session adds no variance (see pricing/daycount.py).
@@ -206,13 +209,12 @@ def build_rows(
             r = _rate_for_expiry(expiry)
 
             strikes = legs.get(fwd["expiration_date"], {})
-            # Only strikes quoting BOTH legs are eligible. Day bars hold just
+            # Only strikes quoting BOTH legs are eligible. The chain holds just
             # the contracts that traded, so the strike nearest the forward is
             # often one-sided; taking it would yield an "ATM point" averaging
-            # a single leg, which is not what this dataset claims to be. A
-            # paired strike always exists here -- forward_from_parity emits an
-            # expiry only when it found one -- so this narrows the choice
-            # rather than discarding expiries.
+            # a single leg, which is not what this dataset claims to be. An
+            # expiry whose forward came from its neighbours can have no paired
+            # strike at all, and then it gets no row.
             paired = {k: v for k, v in strikes.items() if "call" in v and "put" in v}
             if not paired:
                 continue
@@ -247,21 +249,6 @@ def build_rows(
     return rows
 
 
-def read_day_bars(settings: Settings, d: date) -> list[dict[str, Any]]:
-    """Every day-bar row for one session, across all files in the partition."""
-    import pyarrow.parquet as pq
-
-    part = Path(settings.data_root) / "clean" / "option_day_bars" / f"dt={d.isoformat()}"
-    if not part.is_dir():
-        return []
-    rows: list[dict[str, Any]] = []
-    for path in sorted(part.glob("*.parquet")):
-        rows.extend(
-            pq.read_table(path, columns=["ticker", "close", "window_end_ns"]).to_pylist()
-        )
-    return rows
-
-
 def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     """Write one session's rows, replacing this job's previous output.
 
@@ -283,7 +270,7 @@ def build_for_date(
 ) -> list[dict[str, Any]]:
     """Read the partition and reduce it to term-structure rows.
 
-    The curve is loaded once here rather than per expiry. ``load_curve`` has
+    The curve is loaded once here rather than per expiry. Loading it has
     to scan every rates partition (the ``dt=`` there is the ingestion run
     date, not the curve date), and a chain has ~100 expiries, so resolving it
     inside the loop re-read the whole rates warehouse a hundred times per
@@ -297,9 +284,9 @@ def build_for_date(
     """
     if daycount is None:
         daycount = hybrid_for(settings.data_root)
-    curve = load_curve(d, settings.data_root)
+    curve = load_session_curve(d, settings.data_root)
     return build_rows(
-        read_day_bars(settings, d), d, roots, settings.data_root,
+        read_closing_marks(settings, d), d, roots, settings.data_root,
         rate_fn=lambda _as_of, T: curve.at(T),
         daycount=daycount,
     )
@@ -318,8 +305,8 @@ def _main_fn(
     rows = build_for_date(settings, d, roots)
     if not rows:
         raise TermStructureError(
-            f"no term structure for {d}: no option_day_bars, or no expiry "
-            "quoting both a call and a put"
+            f"no term structure for {d}: no option_minute_bars, or no expiry "
+            "with both a call and a put traded in the last hour"
         )
 
     by_root: dict[str, int] = {}

@@ -450,8 +450,8 @@ def test_build_for_date_binds_hybrid_to_the_warehouse(tmp_path, monkeypatch) -> 
         return ACT_365
 
     monkeypatch.setattr(ts, "hybrid_for", fake_hybrid)
-    monkeypatch.setattr(ts, "load_curve", lambda _d, _root: type("C", (), {"at": staticmethod(lambda T: 0.04)})())
-    monkeypatch.setattr(ts, "read_day_bars", lambda _settings, _d: [])
+    monkeypatch.setattr(ts, "load_session_curve", lambda _d, _root: type("C", (), {"at": staticmethod(lambda T: 0.04)})())
+    monkeypatch.setattr(ts, "read_closing_marks", lambda _settings, _d: [])
     settings = Settings(massive_api_key="k", data_root=tmp_path, log_root=tmp_path / "logs")
     assert ts.build_for_date(settings, DAY) == []
     assert seen == [str(tmp_path)]

@@ -18,15 +18,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from types import ModuleType
 
+import pyarrow.parquet as pq
 import pytest
 
 from ingest.common import cli, landing, market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
+from ingest.common.rates import clear_curve_cache
 from pricing import surface, term_structure
 from pricing.bsm import price
 from signals import har_rv, spot
@@ -36,11 +38,12 @@ from tests.conftest import load_fixture
 # 2026-09-04), so the hybrid counts sessions and never falls back.
 DAY = date(2026, 8, 28)
 EXPIRY = date(2026, 9, 25)
+LAST_MINUTE_NS = int(datetime(2026, 8, 28, 15, 59, tzinfo=market_gate.ET).timestamp()) * 10**9
 F = 7700.0
 VOL = 0.18
 R = 0.04
 CURVE = {
-    "date": "2026-08-28",
+    "date": "2026-08-26",
     "yield_1_month": 3.84, "yield_3_month": 3.90, "yield_1_year": 4.15,
     "yield_2_year": 4.34, "yield_5_year": 4.48, "yield_10_year": 4.73,
     "yield_30_year": 5.22,
@@ -68,7 +71,7 @@ def _chain_bars() -> list[dict]:
         for kind in ("call", "put"):
             bars.append({"ticker": _sym("SPXW", EXPIRY, kind, k),
                          "close": float(price(F, k, t, R, vol, kind, q=R)),
-                         "window_end_ns": 1})
+                         "window_start_ns": LAST_MINUTE_NS, "src": "flatfile"})
     return bars
 
 
@@ -89,14 +92,15 @@ def _calendar_and_curve(root: Path) -> None:
                           ("holidays.json", "holidays_upcoming_2026.json")):
         (meta / name).write_text(json.dumps(load_fixture(fixture)), encoding="utf-8")
     (root / "raw" / "holidays" / "dt=2026-09-06").mkdir(parents=True, exist_ok=True)
-    landing.write_clean("treasury_yields", date(2026, 8, 31), [CURVE],
+    # Wednesday's curve lands on Friday, in time for the job that prices Friday.
+    landing.write_clean("treasury_yields", DAY, [CURVE],
                         job="rates_sync", data_root=root)
 
 
 def _seed(job: str, root: Path) -> date:
     """Land the inputs ``job`` needs for one session; return that session."""
     if job in ("term_structure", "surface"):
-        landing.write_clean("option_day_bars", DAY, _chain_bars(),
+        landing.write_clean("option_minute_bars", DAY, _chain_bars(),
                             job="flatfile_pull", data_root=root)
         return DAY
     if job == "spy_spot":
@@ -167,6 +171,26 @@ def test_dry_run_writes_nothing(job: str, tmp_path: Path) -> None:
     summary = mod._main_fn(_args(d, dry_run=True), _settings(tmp_path), _logger())
     assert summary["rows"] > 0
     assert not (tmp_path / "clean" / mod.DATASET).exists()
+
+
+@pytest.mark.parametrize("job", ["term_structure", "surface"])
+def test_a_later_rerun_uses_the_same_rate_curve(job: str, tmp_path: Path) -> None:
+    """A rebuild must not price a session off a curve that came out after it."""
+    _calendar_and_curve(tmp_path)
+    d = _seed(job, tmp_path)
+    mod = MODULES[job]
+
+    def rates() -> list[float]:
+        clear_curve_cache()
+        mod._main_fn(_args(d, dry_run=False), _settings(tmp_path), _logger())
+        [path] = _files(tmp_path, mod, d)
+        return pq.read_table(path, columns=["rate"])["rate"].to_pylist()
+
+    before = rates()
+    landing.write_clean("treasury_yields", date(2026, 9, 1),
+                        [dict(CURVE, date=d.isoformat(), yield_1_month=9.0, yield_3_month=9.0)],
+                        job="rates_sync", data_root=tmp_path)
+    assert rates() == before
 
 
 @pytest.mark.parametrize("job", sorted(MODULES))

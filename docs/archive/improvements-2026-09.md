@@ -1,5 +1,8 @@
 # Improvements backlog
 
+> **Archived.** This file is history and is not updated. Open items are in
+> [`docs/backlog.md`](../backlog.md); decisions are in [`docs/decisions/`](../decisions/README.md).
+
 Findings from the 2026-09-02 full-repo audit that were **deliberately not fixed** —
 each needs an owner decision, spans module boundaries, or is too invasive for a
 conservative audit pass. Grouped by area, roughly highest-value first.
@@ -197,7 +200,7 @@ conservative audit pass. Grouped by area, roughly highest-value first.
   function of its scalar inputs and every call site computes bumped arguments
   with the same expressions; pinned by
   `tests/pricing/test_bump_greeks_characterization.py` (golden `float.hex()`
-  values compared at rel=1e-12, since the tree's exp/pow differ by a few ULPs
+  values compared at rel=1e-8, since the tree's exp/pow differ by a few ULPs
   across libm/Python builds — bit-exact goldens are not portable). The
   "roughly half" estimate was optimistic: 28 is the floor for the current
   finite-difference scheme; going lower would change the numerics.

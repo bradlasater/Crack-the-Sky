@@ -1,5 +1,8 @@
 # Improvement plan — full-repo quality pass
 
+> **Archived.** This file is history and is not updated. Open items are in
+> [`docs/backlog.md`](../backlog.md); decisions are in [`docs/decisions/`](../decisions/README.md).
+
 Branch: `chore/quality-pass` (from `main` at `cdb5986`). Written 2026-12-10.
 
 This plan comes from nine read-only audits (correctness ×2, structure,

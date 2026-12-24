@@ -161,6 +161,10 @@ def crr_price(
     return float(value[0])
 
 
+def _scalars(*values: ArrayLike) -> tuple[float, ...]:
+    return tuple(float(np.asarray(v, dtype=float)) for v in values)
+
+
 class AmericanCRR:
     """American CRR tree; Greeks by bump-and-revalue of the same names."""
 
@@ -181,11 +185,7 @@ class AmericanCRR:
         q: ArrayLike | None = None,
         F: ArrayLike | None = None,
     ) -> float:
-        S_ = float(np.asarray(S, dtype=float))
-        K_ = float(np.asarray(K, dtype=float))
-        T_ = float(np.asarray(T, dtype=float))
-        r_ = float(np.asarray(r, dtype=float))
-        sig = float(np.asarray(sigma, dtype=float))
+        S_, K_, T_, r_, sig = _scalars(S, K, T, r, sigma)
         qv = float(resolve_q(S_, T_, r_, q=q, F=F))
         cp: CallPut = "call" if _is_call(call_put) else "put"
         return crr_price(S_, K_, T_, r_, sig, cp, q=qv, n_steps=self.n_steps, american=True)
@@ -203,11 +203,7 @@ class AmericanCRR:
         F: ArrayLike | None = None,
         conventions: GreeksConventions = DEFAULT_CONVENTIONS,
     ) -> GreeksCatalog:
-        S_ = float(np.asarray(S, dtype=float))
-        K_ = float(np.asarray(K, dtype=float))
-        T_ = float(np.asarray(T, dtype=float))
-        r_ = float(np.asarray(r, dtype=float))
-        sig = float(np.asarray(sigma, dtype=float))
+        S_, K_, T_, r_, sig = _scalars(S, K, T, r, sigma)
         qv = float(resolve_q(S_, T_, r_, q=q, F=F))
         cp: CallPut = "call" if _is_call(call_put) else "put"
         raw = _bump_greeks(S_, K_, T_, r_, sig, qv, cp, self.n_steps)

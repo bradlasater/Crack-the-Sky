@@ -57,7 +57,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ingest.common.config import Settings  # noqa: E402
 from ingest.common.rates import RateCurveError, load_curve  # noqa: E402
-from ingest.jobs import _OPTION_TICKER_RE, forward_from_parity  # noqa: E402
+from ingest.jobs import OPTION_TICKER_RE, forward_from_parity  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 FIRST_BAD_DAY = date(2026, 11, 9)
@@ -91,7 +91,7 @@ def _prefix(ticker: str | None) -> str:
 
 def _keep_mask(table: pa.Table) -> pa.Array:
     return pc.fill_null(
-        pc.match_substring_regex(table.column("ticker"), _OPTION_TICKER_RE.pattern), False)
+        pc.match_substring_regex(table.column("ticker"), OPTION_TICKER_RE.pattern), False)
 
 
 def _nothing_foreign(table: pa.Table, mask: pa.Array) -> bool:

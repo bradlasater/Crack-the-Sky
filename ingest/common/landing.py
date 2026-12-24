@@ -157,11 +157,7 @@ def write_clean(
         {field.name: rec.get(field.name) for field in schema} for rec in records
     ]
     table = schemas.pa.Table.from_pylist(projected, schema=schema)
-
-    day = dt.isoformat() if isinstance(dt, date) else str(dt)
-    out_dir = _data_root(data_root) / "clean" / dataset / f"dt={day}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    return _write_parquet_atomic(table, out_dir, job)
+    return write_clean_table(dataset, dt, table, job, data_root)
 
 
 def write_clean_table(

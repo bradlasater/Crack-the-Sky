@@ -76,10 +76,10 @@ def _euro_row(cp: str, **over: object) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_vendor_unit_scales_match_from_market_and_are_365_and_100() -> None:
-    """The two copies must not drift; 365→252 or 100→1 would desynchronize diffs."""
-    assert VENDOR_THETA_TO_YEAR == from_market._VENDOR_THETA_TO_YEAR
-    assert VENDOR_VEGA_TO_PER_1 == from_market._VENDOR_VEGA_TO_PER_1
+def test_vendor_unit_scales_come_from_from_market_and_are_365_and_100() -> None:
+    """One definition; 365→252 or 100→1 would desynchronize diffs."""
+    assert VENDOR_THETA_TO_YEAR is from_market.VENDOR_THETA_TO_YEAR
+    assert VENDOR_VEGA_TO_PER_1 is from_market.VENDOR_VEGA_TO_PER_1
     assert VENDOR_THETA_TO_YEAR == float(CALENDAR_DAYS_PER_YEAR) == 365.0
     assert VENDOR_VEGA_TO_PER_1 == 100.0
 

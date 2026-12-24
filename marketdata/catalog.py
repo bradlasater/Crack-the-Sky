@@ -131,8 +131,14 @@ def _parse_stamp(path: Path) -> tuple[int | None, str | None]:
     return None, None
 
 
-def _partition_dir(data_root: Path, dataset: str, dt: date) -> Path:
-    return _clean_dir(data_root, dataset) / f"dt={dt.isoformat()}"
+def partition_dir(
+    dataset: str,
+    dt: date,
+    data_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Folder of one clean partition, present or not. Unknown datasets raise."""
+    _schema(dataset)
+    return _clean_dir(_data_root(data_root), dataset) / f"dt={dt.isoformat()}"
 
 
 def _parquet_files(part: Path) -> list[Path]:
@@ -156,8 +162,7 @@ def files_by_underlying(
     (:func:`read_asof`) treat ``unstamped`` as an error; tolerant callers
     (``ingest.jobs``) read those files separately.
     """
-    _schema(dataset)
-    part = _partition_dir(_data_root(data_root), dataset, dt)
+    part = partition_dir(dataset, dt, data_root)
     files = _parquet_files(part)
     if not files:
         raise CatalogError(f"no parquet in {part}")
@@ -222,8 +227,7 @@ def read_partition(
             "(a whole-partition read double-counts)"
         )
     check_src(dataset, src)
-    root = _data_root(data_root)
-    part = _partition_dir(root, dataset, dt)
+    part = partition_dir(dataset, dt, data_root)
     files = _parquet_files(part)
     if not files:
         raise CatalogError(f"no parquet in {part}")
@@ -256,9 +260,8 @@ def read_asof(
             f"{dataset} is append-only event history; use read_partition "
             "(as-of last-file-wins would hide earlier events)"
         )
-    root = _data_root(data_root)
-    part = _partition_dir(root, dataset, dt)
-    by_underlying, unstamped = files_by_underlying(dataset, dt, root, asof_ns)
+    part = partition_dir(dataset, dt, data_root)
+    by_underlying, unstamped = files_by_underlying(dataset, dt, data_root, asof_ns)
     if unstamped:
         raise AsOfError(
             f"cannot as-of {unstamped[0].name}: filename is not "

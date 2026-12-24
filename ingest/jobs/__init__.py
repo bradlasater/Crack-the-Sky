@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import pyarrow.parquet as pq
@@ -26,9 +27,8 @@ import pyarrow.parquet as pq
 from ingest.common import market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
-from ingest.schemas import SCHEMAS
 from marketdata import catalog
-from marketdata.opra import expiry_year
+from marketdata.opra import expiry_year, ticker_root  # noqa: F401  (re-exported)
 
 # Watchlist parameters: expiration 7-45 days out, strike within +/-15% of that
 # underlying's own reference price, and some sign of life (traded today or a
@@ -45,7 +45,7 @@ DAY_MS = 86_400_000
 # weekly, ~98% of all SPX option trades) from O:SPXL... (a Direxion 3x ETF),
 # and O:VIXW... (a VIX weekly) from O:VIXY... (the ProShares VIX ETF).
 OPTION_ROOTS = ("SPY", "SPX", "SPXW", "VIX", "VIXW")
-_OPTION_TICKER_RE = re.compile(r"^O:(" + "|".join(OPTION_ROOTS) + r")\d{6}[CP]\d+$")
+OPTION_TICKER_RE = re.compile(r"^O:(" + "|".join(OPTION_ROOTS) + r")\d{6}[CP]\d+$")
 
 
 def keep_ticker(ticker: str) -> bool:
@@ -53,13 +53,7 @@ def keep_ticker(ticker: str) -> bool:
 
     That is SPY, SPX, SPXW (SPX weeklies), VIX and VIXW (VIX weeklies).
     """
-    return bool(_OPTION_TICKER_RE.match(ticker or ""))
-
-
-def ticker_root(ticker: str) -> str | None:
-    """OPRA root of an option ticker (``O:SPXW26...`` -> ``SPXW``), else None."""
-    m = re.match(r"^O:([A-Z]+)\d{6}[CP]\d+$", str(ticker or ""))
-    return m.group(1) if m else None
+    return bool(OPTION_TICKER_RE.match(ticker or ""))
 
 
 _OPRA_RE = re.compile(r"^O:([A-Z]+)(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
@@ -152,14 +146,9 @@ def read_partition(
     # dataset name with no schema, must fail the same way whether or not that
     # date happens to have landed yet.
     catalog.check_src(dataset, src)
-    if dataset not in SCHEMAS:
-        raise catalog.CatalogError(
-            f"unknown dataset {dataset!r}; known: {sorted(SCHEMAS)}"
-        )
     # Look at this one folder only: a listing of every partition is slow in a
     # loop over dates, and a malformed folder for another date would fail it.
-    part = Path(settings.data_root) / "clean" / dataset / f"dt={dt.isoformat()}"
-    if not part.is_dir():
+    if not catalog.partition_dir(dataset, dt, settings.data_root).is_dir():
         return []
     return catalog.read_partition(dataset, dt, settings.data_root, src=src).to_pylist()
 
@@ -230,24 +219,31 @@ def _latest_files_by_underlying(
     return by_root, other
 
 
+def _newest_files(
+    settings: Settings, dataset: str, on_or_before: date
+) -> tuple[dict[str, Path], list[Path]]:
+    """:func:`_latest_files_by_underlying` of the newest partition that has any."""
+    for dt in reversed(partition_dates(settings, dataset)):
+        if dt > on_or_before:
+            continue
+        by_root, other = _latest_files_by_underlying(settings, dataset, dt)
+        if by_root or other:
+            return by_root, other
+    return {}, []
+
+
 def latest_snapshots(
     settings: Settings, on_or_before: date
 ) -> dict[str, list[dict[str, Any]]]:
     """Most recent snapshot sweep per underlying root, at or before a date."""
-    for dt in reversed(partition_dates(settings, "option_snapshots")):
-        if dt > on_or_before:
-            continue
-        files, other = _latest_files_by_underlying(settings, "option_snapshots", dt)
-        if not files and not other:
-            continue
-        out = {root: pq.read_table(path).to_pylist() for root, path in files.items()}
-        for path in other:
-            for rec in pq.read_table(path).to_pylist():
-                out.setdefault(
-                    underlying_root(rec.get("underlying_ticker") or ""), []
-                ).append(rec)
-        return out
-    return {}
+    files, other = _newest_files(settings, "option_snapshots", on_or_before)
+    out = {root: pq.read_table(path).to_pylist() for root, path in files.items()}
+    for path in other:
+        for rec in pq.read_table(path).to_pylist():
+            out.setdefault(
+                underlying_root(rec.get("underlying_ticker") or ""), []
+            ).append(rec)
+    return out
 
 
 def latest_contracts(settings: Settings, on_or_before: date) -> list[dict[str, Any]]:
@@ -260,22 +256,16 @@ def latest_contracts(settings: Settings, on_or_before: date) -> list[dict[str, A
     (read in full), drops repeated tickers, and steps back to an earlier
     partition when the newest one holds no parquet.
     """
-    for dt in reversed(partition_dates(settings, "contracts")):
-        if dt > on_or_before:
-            continue
-        files, other = _latest_files_by_underlying(settings, "contracts", dt)
-        if not files and not other:
-            continue
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for path in list(files.values()) + other:
-            for rec in pq.read_table(path).to_pylist():
-                ticker = str(rec.get("ticker") or "")
-                if ticker and ticker not in seen:
-                    seen.add(ticker)
-                    out.append(rec)
-        return out
-    return []
+    files, other = _newest_files(settings, "contracts", on_or_before)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in list(files.values()) + other:
+        for rec in pq.read_table(path).to_pylist():
+            ticker = str(rec.get("ticker") or "")
+            if ticker and ticker not in seen:
+                seen.add(ticker)
+                out.append(rec)
+    return out
 
 
 def forward_from_parity(
@@ -348,13 +338,7 @@ def forward_from_parity(
 
 
 def _median(values: list[float]) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2
+    return median(values) if values else None
 
 
 def reference_price(
@@ -427,24 +411,35 @@ def _liquidity_index(
     return out
 
 
+def _in_band(
+    rec: dict[str, Any], lo_d: date, hi_d: date, lo_k: float, hi_k: float
+) -> bool:
+    """True when the contract is inside the watchlist's expiry and strike band."""
+    exp_raw, strike = rec.get("expiration_date"), rec.get("strike_price")
+    if not exp_raw or strike is None:
+        return False
+    try:
+        exp = date.fromisoformat(str(exp_raw)[:10])
+    except ValueError:
+        return False
+    return lo_d <= exp <= hi_d and lo_k <= float(strike) <= hi_k
+
+
 def compute_watchlist(
     settings: Settings,
     run_date: date,
     logger: JsonlLogger | None = None,
-    dte_min: int = DTE_MIN,
-    dte_max: int = DTE_MAX,
-    moneyness: float = MONEYNESS_PCT,
     require_liquidity: bool = True,
-    min_open_interest: int = MIN_OPEN_INTEREST,
 ) -> list[dict[str, Any]]:
     """Watchlist contracts, banded per underlying and filtered for liquidity.
 
     Each underlying root gets its own reference price (see
     :func:`reference_price`) and therefore its own strike band, so SPX is
     banded around ~7,690 rather than around the SPY price. Contracts are kept
-    when they expire in ``[dte_min, dte_max]`` days, sit within ``moneyness``
-    of that underlying's reference, and -- when ``require_liquidity`` -- traded
-    today or carry at least ``min_open_interest`` contracts of open interest.
+    when they expire in ``[DTE_MIN, DTE_MAX]`` days, sit within
+    ``MONEYNESS_PCT`` of that underlying's reference, and -- when
+    ``require_liquidity`` -- traded today or carry at least
+    ``MIN_OPEN_INTEREST`` contracts of open interest.
 
     Raises RuntimeError when contracts or every reference price are
     unavailable (run contracts_sync / snapshot_sweep first).
@@ -468,8 +463,8 @@ def compute_watchlist(
             continue
         groups.setdefault(underlying_root(rec.get("underlying_ticker") or ""), []).append(rec)
 
-    lo_d = run_date + timedelta(days=dte_min)
-    hi_d = run_date + timedelta(days=dte_max)
+    lo_d = run_date + timedelta(days=DTE_MIN)
+    hi_d = run_date + timedelta(days=DTE_MAX)
 
     watchlist: list[dict[str, Any]] = []
     summary: dict[str, Any] = {}
@@ -479,23 +474,16 @@ def compute_watchlist(
             summary[root] = {"reference": None, "method": method, "selected": 0,
                              "universe": len(recs), "skipped": "no reference price"}
             continue
-        lo_k, hi_k = ref * (1 - moneyness), ref * (1 + moneyness)
+        lo_k, hi_k = ref * (1 - MONEYNESS_PCT), ref * (1 + MONEYNESS_PCT)
         in_band = 0
         selected = 0
         for rec in recs:
-            exp_raw, strike = rec.get("expiration_date"), rec.get("strike_price")
-            if not exp_raw or strike is None:
-                continue
-            try:
-                exp = date.fromisoformat(str(exp_raw)[:10])
-            except ValueError:
-                continue
-            if not (lo_d <= exp <= hi_d and lo_k <= float(strike) <= hi_k):
+            if not _in_band(rec, lo_d, hi_d, lo_k, hi_k):
                 continue
             in_band += 1
             if require_liquidity:
                 volume, oi = liquidity.get(str(rec.get("ticker")), (0.0, 0.0))
-                if volume <= 0 and oi < min_open_interest:
+                if volume <= 0 and oi < MIN_OPEN_INTEREST:
                     continue
             watchlist.append(rec)
             selected += 1
@@ -519,10 +507,10 @@ def compute_watchlist(
         logger.log(
             "watchlist",
             run_date=run_date.isoformat(),
-            dte_range=[dte_min, dte_max],
-            moneyness=moneyness,
+            dte_range=[DTE_MIN, DTE_MAX],
+            moneyness=MONEYNESS_PCT,
             require_liquidity=require_liquidity,
-            min_open_interest=min_open_interest,
+            min_open_interest=MIN_OPEN_INTEREST,
             contracts=len(contracts),
             selected=len(watchlist),
             by_underlying=summary,

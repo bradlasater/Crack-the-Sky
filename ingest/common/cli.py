@@ -68,16 +68,24 @@ def build_parser(job_name: str) -> argparse.ArgumentParser:
     return parser
 
 
+def has_date(argv: list[str]) -> bool:
+    """True when ``argv`` names a date, in either argparse form.
+
+    ``--date=X`` is one token, so a bare ``"--date" in argv`` misses it, and a
+    default appended after it would win.
+    """
+    return any(a == "--date" or a.startswith("--date=") for a in argv)
+
+
 def with_default_date(argv: list[str]) -> list[str]:
     """Return a copy of ``argv`` that ends in ``--date <previous trading day>``.
 
     The jobs that read yesterday's session call this before ``run_job``. An
-    explicit date always wins, in either argparse form (``--date X`` or
-    ``--date=X``). T-1 uses the calendar under ``config.default_data_root()``,
-    because ``Settings.load()`` has not run yet.
+    explicit date always wins (:func:`has_date`). T-1 uses the calendar under
+    ``config.default_data_root()``, because ``Settings.load()`` has not run yet.
     See docs/decisions/default-target-date.md.
     """
-    if any(a == "--date" or a.startswith("--date=") for a in argv):
+    if has_date(argv):
         return list(argv)
     prev = market_gate.previous_trading_day(market_gate.today_et(), default_data_root())
     return [*argv, "--date", prev.isoformat()]

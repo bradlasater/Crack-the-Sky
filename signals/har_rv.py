@@ -202,7 +202,6 @@ def _forecast_row(
 
 def forecast_rows(
     series: Sequence[Mapping[str, Any]],
-    horizons: Sequence[int] = HORIZONS,
     min_train: int = MIN_TRAIN_ROWS,
 ) -> list[dict[str, Any]]:
     """Walk-forward HAR-RV forecast rows for every origin in ``series``.
@@ -225,7 +224,7 @@ def forecast_rows(
     idx = np.arange(n)
     blas = blas_thread_pin()
     out: list[dict[str, Any]] = []
-    for h in horizons:
+    for h in HORIZONS:
         targets = np.array(
             [
                 t if (t := _target(rv, j, h)) is not None else math.nan
@@ -272,11 +271,7 @@ def read_series(
     return rows, calendar
 
 
-def build_for_date(
-    settings: Settings,
-    d: date,
-    horizons: Sequence[int] = HORIZONS,
-) -> list[dict[str, Any]]:
+def build_for_date(settings: Settings, d: date) -> list[dict[str, Any]]:
     """Forecast rows whose origin is ``d``, from partitions at or before it.
 
     Reads only partitions ``<= d``; combined with the walk-forward fit that
@@ -285,12 +280,7 @@ def build_for_date(
     """
     rows, calendar = read_series(settings, on_or_before=d)
     series = realized_variances(rows, calendar)
-    out = [
-        r
-        for r in forecast_rows(series, horizons)
-        if r["date"] == d.isoformat()
-    ]
-    return out
+    return [r for r in forecast_rows(series) if r["date"] == d.isoformat()]
 
 
 def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:

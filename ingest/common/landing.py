@@ -145,13 +145,7 @@ def write_clean(
     """Write records as a schema-projected parquet file; returns the path.
 
     Records may carry extra keys (dropped) and may omit keys (written null).
-    Requires pyarrow; raises ImportError with a clear message otherwise.
     """
-    if schemas.pa is None:  # pragma: no cover - only on pyarrow-less hosts
-        raise ImportError(
-            "pyarrow is required for clean parquet writes; "
-            "install it (pip install -r requirements.txt)"
-        )
     schema = _schema(dataset)
     projected = [
         {field.name: rec.get(field.name) for field in schema} for rec in records

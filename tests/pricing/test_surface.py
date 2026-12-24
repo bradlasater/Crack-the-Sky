@@ -622,7 +622,7 @@ def test_build_surfaces_chains_the_calendar_repair() -> None:
     # fit on the same points does cross the near slice...
     chain = sf.bars_to_chain(bars, "SPXW")
     legs = ts._legs_by_expiry(chain)
-    fwd = next(f for f in sf.closing_forwards(chain, "SPXW", DAY, lambda e: R)
+    fwd = next(f for f in ts.closing_forwards(chain, "SPXW", DAY, lambda e: R)
                if f["expiration_date"].startswith(FAR.isoformat()))
     ks, ws = sf._expiry_points(float(fwd["forward"]), T_FAR, R,
                                legs[fwd["expiration_date"]])

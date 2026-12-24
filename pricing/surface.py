@@ -63,20 +63,19 @@ from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import load_session_curve
 from ingest.jobs import parse_underlyings
-from pricing.closing_marks import SRC, closing_forwards, read_closing_marks
+from pricing.closing_marks import SRC, read_closing_marks
 from pricing.daycount import (
     DEFAULT_DAYCOUNT,
     DayCount,
     DayCountStampError,
-    discount_year_fraction,
     hybrid_for,
-    is_am_settled,
     require_daycount_stamps,
 )
 from pricing.term_structure import (
     _invert,
     _legs_by_expiry,
     bars_to_chain,
+    expiry_terms,
 )
 
 JOB = "surface"
@@ -267,11 +266,27 @@ def _min_g_svi(grid: np.ndarray, a: float, b: float, rho: float, m: float, sigma
     return _argmin_g_svi(grid, a, b, rho, m, sigma)[0]
 
 
+def _raw_params(p: np.ndarray) -> tuple[float, float, float, float, float]:
+    """Fit parameters ``(w0, b, rho, m, sigma)`` as raw SVI ``(a, b, rho, m, sigma)``."""
+    w0, b, rho, m, sigma = (float(v) for v in p)
+    return w0 - b * sigma * math.sqrt(1.0 - rho * rho), b, rho, m, sigma
+
+
 def _min_g(grid: np.ndarray, p: np.ndarray) -> float:
     """:func:`_min_g_svi` for fit parameters (w0, b, rho, m, sigma)."""
-    w0, b, rho, m, sigma = (float(v) for v in p)
-    a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-    return _min_g_svi(grid, a, b, rho, m, sigma)
+    return _min_g_svi(grid, *_raw_params(p))
+
+
+def _clears_guards(
+    p: np.ndarray, grid: np.ndarray, w_floor: np.ndarray | None,
+    cal_grid: np.ndarray | None, min_g: float, min_cal: float,
+) -> bool:
+    """True when ``g >= min_g`` on ``grid`` and ``w - w_floor >= min_cal`` on ``cal_grid``."""
+    if _min_g(grid, p) < min_g:
+        return False
+    return w_floor is None or not (
+        float(np.min(_svi_w(cal_grid, *_raw_params(p)) - w_floor)) < min_cal
+    )
 
 
 def _check_butterfly(
@@ -330,14 +345,7 @@ def _project_to_feasible(
     flat = np.clip(np.array([level, 0.0, 0.0, 0.0, 0.1]), lower, upper)
 
     def ok(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < G_REPAIR_MARGIN:
-            return False
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < G_REPAIR_MARGIN:
-                return False
-        return True
+        return _clears_guards(p, grid, w_floor, cal_grid, G_REPAIR_MARGIN, G_REPAIR_MARGIN)
 
     if ok(p0):
         return p0
@@ -383,11 +391,10 @@ def _repair_fit(
 
     def guard_on(points: np.ndarray) -> NonlinearConstraint:
         def constraint(p: np.ndarray) -> np.ndarray:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            parts = [_g(points, a, b, rho, m, sigma)]
+            raw = _raw_params(p)
+            parts = [_g(points, *raw)]
             if w_floor is not None:
-                parts.append(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)
+                parts.append(_svi_w(cal_grid, *raw) - w_floor)
             return np.concatenate(parts)
 
         # The margin is for the butterfly rows only. On the calendar rows it
@@ -396,21 +403,6 @@ def _repair_fit(
         if w_floor is not None:
             lb = np.concatenate([lb, np.zeros(len(cal_grid))])
         return NonlinearConstraint(constraint, lb, np.inf, jac="3-point")
-
-    def dip(p: np.ndarray) -> float:
-        w0, b, rho, m, sigma = (float(v) for v in p)
-        a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-        return _argmin_g_svi(grid, a, b, rho, m, sigma)[1]
-
-    def feasible(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < -G_TOL:
-            return False
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < -CAL_TOL:
-                return False
-        return True
 
     candidates: list[tuple[float, np.ndarray]] = []
     for start in (x0, seed):
@@ -423,14 +415,14 @@ def _repair_fit(
                 method="SLSQP", jac=objective_jac, bounds=Bounds(lower, upper),
                 constraints=[guard_on(points)], options={"ftol": 1e-12, "maxiter": 1000},
             )
-            if feasible(res.x):
+            if _clears_guards(res.x, grid, w_floor, cal_grid, -G_TOL, -CAL_TOL):
                 candidates.append((objective(res.x), res.x))
                 break
             if _min_g(points, res.x) >= G_REPAIR_MARGIN / 2 and w_floor is not None:
                 break  # a calendar shortfall, which more butterfly points cannot fix
             # A patch around the dip, not the one point: a narrow dip pinned
             # at one point moves to the next gap, and the loop cycles.
-            k = dip(res.x)
+            k = _argmin_g_svi(grid, *_raw_params(res.x))[1]
             patch = k + np.linspace(-K_STEP, K_STEP, 21)
             points = np.union1d(points, patch[(patch >= grid[0]) & (patch <= grid[-1])])
             p = res.x
@@ -530,17 +522,7 @@ def fit_slice(
     if cal_grid is None:
         w_floor = None
 
-    def violates(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < -G_TOL:
-            return True
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < -CAL_TOL:
-                return True
-        return False
-
-    if violates(x):
+    if not _clears_guards(x, grid, w_floor, cal_grid, -G_TOL, -CAL_TOL):
         # Refit under both rules. Keep the repair only while it still explains
         # the slice; otherwise the guards below raise.
         repaired = _repair_fit(ks, ws, residuals, grid, lower, upper, seed, x,
@@ -550,8 +532,7 @@ def fit_slice(
             if r <= REPAIR_MAX_REL_RMS * float(np.mean(ws)):
                 x = repaired
 
-    w0, b, rho, m, sigma = (float(v) for v in x)
-    a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
+    a, b, rho, m, sigma = _raw_params(x)
     rms = float(np.sqrt(np.mean(residuals(x) ** 2)))
     min_g = _check_butterfly(a, b, rho, m, sigma, float(ks[0]), float(ks[-1]), pad)
     return SliceFit(a=a, b=b, rho=rho, m=m, sigma=sigma, rms_error=rms, min_g=min_g)
@@ -837,34 +818,11 @@ def build_surfaces(
         chain = bars_to_chain(bars, root)
         if not chain:
             continue
-
-        def _rate_for_expiry(expiry: date) -> float:
-            return rate_fn(d, discount_year_fraction(d, expiry))
-
-        forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
-        # SPX monthlies settle at the open, SPXW at the close. See
-        # docs/decisions/settlement-and-half-days.md.
-        am = is_am_settled(root)
-
         # Two passes: first each expiry's points, which decide eligibility, then
         # the fits in expiry order, each floored by the slices already kept.
         pending = []
-        for fwd in forwards:
-            expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
-            dte = (expiry - d).days
-            # A same-day expiry has T=0, and no vol reproduces its price.
-            if dte <= 0:
-                continue
-            T = daycount.year_fraction(d, expiry, am_settled=am)
-            # Vol time can be zero with dte > 0: no session is left before the
-            # expiry. Skip it, and never set a minimum T. See
-            # docs/decisions/zero-session-spans.md.
-            if T <= 0:
-                continue
-            stamp = daycount.name_for(d, expiry, am_settled=am)
-            F = float(fwd["forward"])
-            r = _rate_for_expiry(expiry)
+        for fwd, dte, T, stamp, F, r in expiry_terms(chain, root, d, rate_fn, daycount):
             ks, ws = _expiry_points(F, T, r, legs.get(fwd["expiration_date"], {}))
             if len(ks) < MIN_STRIKES:
                 continue

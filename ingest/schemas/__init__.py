@@ -19,10 +19,6 @@ and ``open_interest`` was non-null on all 13,514. Nulls appear on contracts
 with no usable market (deep ITM, expiring), not as a tier limitation.
 ``option_snapshots`` is the only dataset here that cannot be backfilled from
 flat files -- it is gone if it is not captured live.
-
-PyArrow is import-guarded: this module imports cleanly without pyarrow so
-raw-only paths keep working; :func:`ingest.common.landing.write_clean` and
-``marketdata.catalog`` (the partition readers) hard-require it.
 """
 
 from __future__ import annotations
@@ -31,20 +27,11 @@ import json
 from datetime import date
 from typing import Any
 
-try:  # import-guarded: schemas must be importable without pyarrow installed
-    import pyarrow as pa
-except ImportError:  # pragma: no cover - exercised only on pyarrow-less hosts
-    pa = None  # type: ignore[assignment]
+import pyarrow as pa
 
 
-def _build_schemas() -> dict[str, Any]:
-    """Construct the SCHEMAS dict; requires pyarrow."""
-    if pa is None:  # pragma: no cover
-        raise ImportError(
-            "pyarrow is required to build dataset schemas; "
-            "install it (pip install -r requirements.txt) before writing clean data"
-        )
-
+def _build_schemas() -> dict[str, pa.Schema]:
+    """Construct the SCHEMAS dict."""
     contract_fields = [
         pa.field("ticker", pa.string()),
         pa.field("underlying_ticker", pa.string()),
@@ -396,8 +383,7 @@ def _build_schemas() -> dict[str, Any]:
     }
 
 
-# Empty when pyarrow is unavailable; landing.write_clean fails loudly instead.
-SCHEMAS: dict[str, Any] = _build_schemas() if pa is not None else {}
+SCHEMAS: dict[str, pa.Schema] = _build_schemas()
 
 # Event history, not a snapshot of current state. ``landing.quarantine_prior``
 # and ``catalog.read_asof`` both refuse these: last-file-wins would overwrite

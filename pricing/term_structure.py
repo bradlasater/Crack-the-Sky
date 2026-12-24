@@ -30,10 +30,10 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ingest.common import landing
 from ingest.common.cli import run_job, with_default_date
@@ -99,6 +99,49 @@ def _legs_by_expiry(chain: list[dict[str, Any]]) -> dict[str, dict[float, dict[s
     return out
 
 
+class ExpiryTerms(NamedTuple):
+    """What a fit needs to know about one expiry, besides its prices."""
+
+    fwd: dict[str, Any]  # the row of closing_forwards
+    dte: int
+    T: float  # vol time, in the convention that ``stamp`` names
+    stamp: str
+    F: float
+    r: float
+
+
+def expiry_terms(
+    chain: list[dict[str, Any]], root: str, d: date,
+    rate_fn: Callable[[date, float], float], daycount: DayCount,
+) -> Iterator[ExpiryTerms]:
+    """The terms of each expiry in ``chain`` that still has vol time left.
+
+    Public because ``pricing.surface`` fits the same expiries.
+    """
+    def rate_for_expiry(expiry: date) -> float:
+        return rate_fn(d, discount_year_fraction(d, expiry))
+
+    # AM-settled roots settle at the open, so their expiry session adds no
+    # variance. See docs/decisions/settlement-and-half-days.md.
+    am = is_am_settled(root)
+    for fwd in closing_forwards(chain, root, d, rate_for_expiry):
+        expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
+        dte = (expiry - d).days
+        # A same-day expiry has T=0, and no vol reproduces its price.
+        if dte <= 0:
+            continue
+        T = daycount.year_fraction(d, expiry, am_settled=am)
+        # Vol time can be zero with dte > 0: no session is left before the
+        # expiry. Skip it, and never set a minimum T. See
+        # docs/decisions/zero-session-spans.md.
+        if T <= 0:
+            continue
+        yield ExpiryTerms(
+            fwd, dte, T, daycount.name_for(d, expiry, am_settled=am),
+            float(fwd["forward"]), rate_for_expiry(expiry),
+        )
+
+
 def _invert(price: float | None, F: float, K: float, T: float, r: float,
             kind: str) -> float | None:
     """IV for one leg, or None when the close carries no vol information.
@@ -146,32 +189,8 @@ def build_rows(
         chain = bars_to_chain(bars, root)
         if not chain:
             continue
-
-        def _rate_for_expiry(expiry: date) -> float:
-            return rate_fn(d, discount_year_fraction(d, expiry))
-
-        forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
-        # AM-settled roots settle at the open, so their expiry session adds no
-        # variance. See docs/decisions/settlement-and-half-days.md.
-        am = is_am_settled(root)
-
-        for fwd in forwards:
-            expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
-            dte = (expiry - d).days
-            # A same-day expiry has T=0, and no vol reproduces its price.
-            if dte <= 0:
-                continue
-            T = daycount.year_fraction(d, expiry, am_settled=am)
-            # Vol time can be zero with dte > 0: no session is left before the
-            # expiry. Skip it, and never set a minimum T. See
-            # docs/decisions/zero-session-spans.md.
-            if T <= 0:
-                continue
-            stamp = daycount.name_for(d, expiry, am_settled=am)
-            F = float(fwd["forward"])
-            r = _rate_for_expiry(expiry)
-
+        for fwd, dte, T, stamp, F, r in expiry_terms(chain, root, d, rate_fn, daycount):
             strikes = legs.get(fwd["expiration_date"], {})
             # Both legs must have traded. The strike nearest the forward often
             # has one side only, and one leg is not an ATM point. An expiry

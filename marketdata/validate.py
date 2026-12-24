@@ -185,13 +185,6 @@ def validate_tickers(
     return checks
 
 
-def _null_count(table: Any, column: str) -> int:
-    col = table[column]
-    if col.null_count is None:
-        return 0
-    return int(col.null_count)
-
-
 def validate_table(
     table: Any,
     dataset: str,
@@ -208,7 +201,7 @@ def validate_table(
         if col not in table.column_names:
             checks.append(Check(f"required[{col}]", FAIL, "column missing", {}))
             continue
-        nnull = _null_count(table, col)
+        nnull = table[col].null_count
         if nnull:
             checks.append(
                 Check(

@@ -53,6 +53,7 @@ right, because the close was used.
 
 ## What would change it
 
-Run `scripts/build_spy_spot.py --calibrate-only` when the day bars reach further
-back. Above 25%, realized vol from the
-parity part of the series needs a Roll correction.
+Run `scripts/build_spy_spot.py --force` when the day bars reach further back. It
+builds the stored rows again and then measures the noise. `--calibrate-only` is not
+enough, because it only reads the rows that are there. Above 25%, realized vol from
+the parity part of the series needs a Roll correction.

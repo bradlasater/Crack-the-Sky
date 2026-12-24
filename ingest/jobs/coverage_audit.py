@@ -1,34 +1,24 @@
 """coverage_audit: did we actually capture everything for a given day?
 
-Every other job in this repo reports on itself. Nothing reported on the
-*absence* of a job, which is how a dataset can go missing for weeks while
-every log line looks healthy -- the SPX/SPXW hole in ``trades_watchlist`` and
-the websocket job that had never once produced a file were both invisible for
-exactly this reason.
+Every other job reports on itself, so a job that never runs reports nothing.
+This one asserts what one trading day should have landed, and exits non-zero
+when a check fails, so Healthchecks.io and the box CI workflow both show it:
 
-This job asserts expectations for one trading day and exits non-zero when any
-of them fail, so cron, Healthchecks.io and the box CI workflow all surface it:
-
-  * ``option_snapshots`` -- sweeps landed vs. sweeps the schedule implies
-    (derived from ``market_gate``, not hardcoded, so early closes are
-    handled), plus the largest gap between consecutive sweeps.
-  * flat files -- all three datasets present in the manifest with rows kept.
-  * ``contracts`` -- universe present, and per-underlying counts sane.
-  * ``option_trades`` / bars -- partitions non-empty.
-  * ``vol_surface`` -- T-1 SVI fit landed: FAIL without SPXW, the book's
-    root; WARN without SPX, which the fit now lands or fails on its own,
-    and WARN when the fit dropped an SPXW expiry inside the book (derived;
-    a silent skip is as invisible as a capture hole).
-  * ``rv_forecast`` -- T-1 HAR-RV row landed at every horizon, fit under
-    the BLAS pin (derived; it once went three weeks stale with no job and
-    no check to say so).
-  * the par curve -- how many trading days behind the session the newest
-    ``treasury_yields`` row is, since a rates job that stops landing is
-    otherwise silent: every IV still inverts, just off a frozen curve.
+  * ``option_snapshots`` -- sweeps landed vs. sweeps the schedule implies, the
+    largest gap between sweeps, and the pre-open and end-of-day sweeps.
+  * flat files -- all three datasets in the manifest with rows kept, and the
+    partition holds exactly those rows.
+  * ``contracts``, ``option_trades``, bars, forwards -- partitions non-empty.
+  * ``vol_surface`` -- FAIL without SPXW; WARN without SPX, or when the fit
+    dropped an SPXW expiry inside the book.
+  * ``rv_forecast`` -- every horizon landed, fit under the BLAS pin.
+  * per-underlying ticker coverage -- every root has trades, and no others do.
+  * underlying history -- no holes in the window the vendor still serves.
+  * the par curve -- how many trading days old the newest row is.
   * websocket capture -- raw files present and ``ws_gap`` events counted.
   * disk runway -- how many days of snapshot growth the volume still holds.
-  * per-underlying ticker coverage -- so an SPX-shaped hole cannot again look
-    like a healthy run.
+
+The reasons for the limits are in docs/decisions/coverage-audit-checks.md.
 
 Run: ``python -m ingest.jobs.coverage_audit [--date YYYY-MM-DD]``
 (default: the last completed session -- T-1 once the following day's pipeline
@@ -45,27 +35,28 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
+
 from ingest.common import landing, market_gate
-from ingest.common.cli import run_job
+from ingest.common.cli import has_date, run_job
 from ingest.common.config import Settings, default_data_root
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import DATASET as RATE_DATASET
 from ingest.jobs import OPTION_ROOTS, ticker_root, underlying_root
 from ingest.jobs.flatfile_pull import CLEAN_DATASET as FLATFILE_CLEAN
+from ingest.jobs.flatfile_pull import DATASETS as FLATFILE_DATASETS
 from ingest.jobs.flatfile_pull import JOB as FLATFILE_JOB
+from ingest.jobs.flatfile_pull import manifest_dates
 
 # Same tuple as pricing.surface.SURFACE_ROOTS. Duplicated so this module
 # does not import pricing; test_coverage_audit pins the two equal.
 SURFACE_ROOTS = ("SPX", "SPXW")
-# The roots a session is incomplete without. SPXW carries the 5-45 DTE book
-# and every feature; SPX monthlies are fit and landed when they can be, but
-# nothing downstream reads them, so a missing SPX is a WARN
-# (docs/plans/surface-coverage.md, decision 1).
+# The roots a session is incomplete without. Nothing downstream reads SPX, so a
+# missing SPX is a WARN.
 REQUIRED_SURFACE_ROOTS = ("SPXW",)
 # The surface job's name, whose run log records the slices it dropped
 # (pricing.surface.JOB, pinned equal by test_coverage_audit), and the longest
-# DTE in the book: a dropped slice at or inside it leaves a hole a feature
-# would interpolate across (docs/plans/surface-coverage.md, decision 3).
+# DTE in the book: a dropped slice at or inside it is a hole in the book.
 SURFACE_JOB = "surface"
 BOOK_MAX_DTE = 45
 # Same tuple as signals.har_rv.HORIZONS, duplicated for the same reason.
@@ -74,11 +65,9 @@ RV_HORIZONS = (3, 5, 10, 21, 32)
 JOB = "coverage_audit"
 COVERAGE_NAME = "coverage.json"
 
-# When the previous session's pipeline has finished producing, in ET. The
-# surface job is the last link in it (deploy/schedule.json: Tue-Sat 12:15),
-# and this audit's own slot is the 12:30 right behind it. Before this time a
-# session's partitions are not late, they are simply not due -- which is the
-# distinction last_completed_session() exists to draw.
+# When the previous session's pipeline has finished, in ET: the slot of the
+# surface job, its last link (deploy/schedule.json). Before this time a
+# session's partitions are not late, only not due.
 PIPELINE_DONE_ET = time(12, 15)
 
 
@@ -92,46 +81,17 @@ SWEEP_MIN_RATIO = 0.95
 # Largest tolerated hole between consecutive sweeps.
 MAX_SWEEP_GAP_S = 180
 
-# The schedule (deploy/schedule.json) schedules three *different* things into
-# one partition, and conflating them is what made this check useless: it
-# reported a WARN on SPY and SPX every single day, on a healthy box.
-#
-#   05 09            one pre-open sweep, for the prior session's settled OI
-#   30-59 9 / 10-15 / 0-30 16   the continuous 1-minute cadence
-#   35 16            one EOD sweep
-#
-# The 09:05 -> 09:30 wait (1500s) and the 16:30 -> 16:35 wait (300s) are the
-# schedule working as designed, but both blow MAX_SWEEP_GAP_S, so a
-# whole-partition gap scan can only ever cry wolf. Any sweep run by hand
-# outside the session lands in the same partition too, which is how one
-# afternoon of manual runs produced a reported "29,493s gap".
-#
-# So: the cadence numbers below are computed over the continuous window only,
-# and the two deliberate singletons are asserted separately.
-#
-# Early closes are the audit's to own (owner decision 2026-09; the schedule
-# stays as installed). Neither cron nor an OnCalendar expression can state the
-# NYSE calendar, so on a 13:00 close the cadence lines keep firing to 16:30 and
-# those sweeps land in the same partition. sweep_window ends the canonical window at the actual
-# session close via market_gate.market_close_et, and _classify_stamps puts
-# the post-close firings in their own bucket rather than reading ~178 of them
-# as "stray". The early-close answer comes from market_gate reading
-# _meta/holidays.json directly -- the same underlying file pricing.calendar
-# unions into its session calendar -- because the import direction in this
-# repo is pricing -> ingest, never the reverse (see SURFACE_ROOTS above).
+# The schedule puts three different things into one partition: a pre-open sweep
+# at 09:05, one sweep a minute from 09:30 to 16:30, and an EOD sweep at 16:35.
+# The cadence numbers below cover the continuous window only, because the waits
+# between the three are longer than MAX_SWEEP_GAP_S by design. The two single
+# sweeps are asserted on their own.
 SWEEP_WINDOW_OPEN_ET = time(9, 30)
-# Continuous cadence runs to close + 30 min (the schedule's "0-30 16" line).
-# This is deliberately *not* market_gate.option_capture_end_et (close + 35):
-# that is the websocket job's deadline, sized for when the delayed feed
-# *delivers* the last bar, and has nothing to do with when the sweep stops
-# firing. The
-# two were briefly the same number, which is how borrowing it here once
-# understated the expected count by ten sweeps a day.
+# The cadence runs to close + 30 min. This is not
+# market_gate.option_capture_end_et (close + 35), the websocket job's deadline.
 SWEEP_TAIL = timedelta(minutes=30)
-# A stamp is the moment the sweep *wrote*, not the moment cron fired it, and a
-# full two-chain sweep takes ~14s. Without this the 16:30 sweep lands at
-# 16:30:13, outside a window ending at 16:30:00, and gets miscounted as the
-# EOD singleton.
+# A stamp is the moment the sweep *wrote*, about 14 s after it fired, so the
+# 16:30 sweep lands just after 16:30:00 and still belongs to the window.
 SWEEP_WRITE_GRACE = timedelta(minutes=2)
 # The two scheduled singletons, with a tolerance either side for cron jitter
 # and sweep duration.
@@ -140,34 +100,15 @@ EOD_SWEEP_ET = time(16, 35)
 SINGLETON_TOLERANCE = timedelta(minutes=10)
 # Underlying roots we expect on every trading day.
 EXPECTED_ROOTS = ("SPY", "SPX", "VIX")
-# Flat-file datasets flatfile_pull is responsible for.
-FLATFILE_DATASETS = ("trades_v1", "minute_aggs_v1", "day_aggs_v1")
 
-# Datasets whose clean partition flatfile_pull still owns, and so the only
-# ones the manifest row count can be checked against. minute_aggs_v1 is
-# absent on purpose: reconcile rewrites option_minute_bars from the flat file
-# and quarantines flatfile_pull's parquet as it goes, so that partition
-# legitimately holds no flatfile_pull-written file at all. That partition is
-# not checked here, so its protection against a second copy lives in the
-# writers: reconcile moves every older file aside after it writes, and
-# flatfile_pull --replace moves reconcile's file aside as well as its own.
-# Before that second part, a refilter of a reconciled day did store every
-# row twice.
+# Datasets whose clean partition flatfile_pull still owns, so the manifest row
+# count can be checked against it. minute_aggs_v1 is absent on purpose:
+# reconcile rewrites option_minute_bars and moves flatfile_pull's file aside.
 FLATFILE_OWNED_PARTITIONS = ("trades_v1", "day_aggs_v1")
 
-# How stale the par curve may be, measured in trading days between the audited
-# session and the newest curve row at or before it.
-#
-# The vendor publishes at a steady T-2: across the twelve rates_sync runs from
-# 2026-09-01 to 2026-09-18 the newest row was exactly 2 trading days behind the
-# run date every single time (2 calendar days midweek, 4-5 across a weekend or
-# Labor Day). So 2 is the healthy number and anything above it means a run did
-# not land, not that the Treasury was slow.
-#
-# WARN at 3 catches one missed run on the morning after. FAIL at 6 is a job
-# that has stopped: a whole week of sessions discounting off the same curve.
-# The gap is counted in trading days rather than calendar days precisely so a
-# weekend or a holiday does not read as staleness.
+# How old the par curve may be, in trading days before the audited session. The
+# vendor publishes at a steady T-2, so 2 is healthy, 3 to 5 means a run did not
+# land (WARN), and more means the job has stopped (FAIL).
 RATE_CURVE_WARN_TRADING_DAYS = 2
 RATE_CURVE_FAIL_TRADING_DAYS = 5
 
@@ -235,13 +176,9 @@ def _classify_stamps(
     the two scheduled singletons. ``stray`` is everything else -- typically a
     sweep run by hand outside the session; reported, never counted.
 
-    ``post_close`` is the early-close case. The schedule cannot state the NYSE
-    calendar, so on a 13:00 close the cadence lines keep firing to 16:30 and
-    ~178 sweeps land after the canonical window has ended. The audit owns
-    early closes (the schedule deliberately stays put): those sweeps are the
-    schedule working as installed, so they are accounted for separately
-    rather than reported as strays -- and never asserted on, so a sweep job
-    that learns to stop at the early close does not fail the day it ships.
+    ``post_close`` is the early-close case. The schedule cannot know the NYSE
+    calendar, so on a 13:00 close it keeps sweeping to 16:30. Those sweeps are
+    the schedule working as installed: they are counted, never asserted on.
     """
     open_et, end_et = sweep_window(d, data_root)
     preopen_at = datetime.combine(d, PREOPEN_SWEEP_ET, tzinfo=market_gate.ET)
@@ -262,10 +199,9 @@ def _classify_stamps(
         elif abs(at - preopen_at) <= SINGLETON_TOLERANCE:
             out["preopen"].append(ms)
         elif early_close and end_et < at <= cadence_end:
-            # Before the EOD tolerance: the real EOD sweep runs at 16:35,
-            # after cadence_end, so on an early close the still-firing
-            # cadence (16:25-16:30) reaches the tolerance window first and
-            # would otherwise stand in for a missing EOD run.
+            # Test this before the EOD tolerance. On an early close the cadence
+            # still fires at 16:25-16:30, inside that tolerance, and would
+            # stand in for a missing EOD sweep.
             out["post_close"].append(ms)
         elif abs(at - eod_at) <= SINGLETON_TOLERANCE:
             out["eod"].append(ms)
@@ -323,10 +259,8 @@ def check_snapshots(settings: Settings, d: date) -> list[Check]:
              "post_close": len(parts["post_close"]),
              "stray": len(parts["stray"])},
         ))
-    # The two singletons carry data the cadence cannot: the pre-open sweep is
-    # the only capture of the prior session's settled open interest, and the
-    # EOD sweep is what drift_check reprices. Losing either is silent
-    # otherwise, because 421 healthy in-session sweeps say nothing about them.
+    # Only the pre-open sweep has the prior session's settled open interest, and
+    # drift_check reprices the EOD sweep.
     checks.append(Check(
         "snapshots_preopen",
         FAIL if missing_preopen else PASS,
@@ -372,9 +306,7 @@ def check_flatfiles(settings: Settings, d: date) -> list[Check]:
                 f"flatfile[{dataset}]", PASS,
                 f"{entry['rows_kept']:,} rows kept of {entry.get('rows_in', 0):,}",
                 {"rows_kept": entry["rows_kept"], "rows_in": entry.get("rows_in")}))
-        # Only meaningful once the job claims it wrote something: at
-        # rows_kept 0 the flatfile[...] check above already failed, and a
-        # second failure saying the same thing is noise.
+        # At rows_kept 0 the check above already failed.
         if dataset in FLATFILE_OWNED_PARTITIONS and entry and entry.get("rows_kept"):
             checks.append(_check_flatfile_partition(settings, dataset, entry, d))
     return checks
@@ -385,12 +317,9 @@ def _flatfile_partition_rows(
 ) -> tuple[int, int]:
     """``(rows, files)`` that flatfile_pull wrote into a clean partition.
 
-    Scoped to this job's own file names, because other jobs land in the same
-    partitions -- trades_watchlist writes ~90 files a day into option_trades
-    -- and their rows are not what the manifest counted. ``(-1, -1)`` when a
-    file will not open.
+    Only this job's own files count, because other jobs land in the same
+    partitions. ``(-1, -1)`` when a file will not open.
     """
-    import pyarrow.parquet as pq
     part = _clean_root(settings, clean_dataset) / f"dt={d.isoformat()}"
     total = files = 0
     for path in sorted(part.glob(f"{FLATFILE_JOB}-*.parquet")):
@@ -407,16 +336,9 @@ def _check_flatfile_partition(
 ) -> Check:
     """The partition holds exactly the rows the manifest says were written.
 
-    ``partition[...]`` only asks whether a partition is non-empty, and a
-    double-written one passes that easily: 2026-09-04 and 2026-09-14 each
-    carried every flat-file row twice while every check stayed green, for
-    twelve days and four days respectively. Nothing downstream errored --
-    a whole-partition read just returned each trade twice.
-
-    The manifest records ``rows_kept`` per dataset and flatfile_pull writes
-    exactly one file per dataset per date, so this is an exact invariant
-    rather than a plausibility heuristic: more rows than that means a second
-    write, fewer means output that was lost or truncated after the fact.
+    flatfile_pull writes exactly one file per dataset per date, so more rows
+    than ``rows_kept`` means a second write, and fewer means lost output.
+    ``partition[...]`` cannot see either: it only asks for a non-empty one.
     """
     name = f"flatfile_partition[{dataset}]"
     kept = entry.get("rows_kept") or 0
@@ -441,7 +363,6 @@ def _check_flatfile_partition(
 
 def _partition_rows(settings: Settings, dataset: str, d: date) -> int:
     """Total rows across a clean partition (0 when absent)."""
-    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     total = 0
     for path in part.glob("*.parquet"):
@@ -472,7 +393,6 @@ def check_partitions(settings: Settings, d: date) -> list[Check]:
 
 def _partition_underlyings(settings: Settings, dataset: str, d: date) -> set[str] | None:
     """Distinct ``underlying`` values in a clean partition; None if unreadable."""
-    import pyarrow.parquet as pq
     part = _clean_root(settings, dataset) / f"dt={d.isoformat()}"
     found: set[str] = set()
     for path in part.glob("*.parquet"):
@@ -509,14 +429,10 @@ def _dropped_slices(settings: Settings, d: date) -> list[dict[str, Any]]:
 def check_vol_surface(settings: Settings, d: date) -> list[Check]:
     """Yesterday's fitted smile landed -- a silent skip is as invisible as a capture hole.
 
-    Derived, so a missed day is rebuilt with ``scripts/build_surface.py``
-    rather than lost. It is a FAIL when the partition is missing or SPXW is
-    absent, and a WARN when only SPX is: the fit lands each root on its own
-    (``pricing.surface.build_session``), so an SPX-less partition is a
-    legitimate outcome, but still one a row-count check would pass silently.
-    It is also a WARN when the fit dropped an SPXW expiry at or inside
-    ``BOOK_MAX_DTE``: the fit drops a slice it cannot fit rather than lose
-    the session, and a hole in the book would move a feature's bracket.
+    Derived, so a missed day is rebuilt with ``scripts/build_surface.py``. FAIL
+    when the partition is missing or SPXW is absent. WARN when only SPX is,
+    because each root lands on its own (``pricing.surface.build_session``), and
+    WARN when the fit dropped an SPXW expiry at or inside ``BOOK_MAX_DTE``.
     """
     rows = _partition_rows(settings, "vol_surface", d)
     if rows < 0:
@@ -551,14 +467,11 @@ def check_vol_surface(settings: Settings, d: date) -> list[Check]:
 def check_rv_forecast(settings: Settings, d: date) -> list[Check]:
     """Yesterday's HAR-RV forecast landed at every horizon, pinned.
 
-    Derived and rebuilt by ``scripts/build_rv_forecast.py``, so a FAIL costs
-    a rebuild rather than data -- but only if something says so: before this
-    check the dataset sat three weeks stale behind a green audit. A horizon
-    missing from the partition is a FAIL, since the writer emits all of them
-    or raises. A row with a null ``blas_threads`` was fit unpinned and is
-    not reproducible against a rebuild; that is a WARN, the data is usable.
+    Derived, so a missed day is rebuilt with ``scripts/build_rv_forecast.py``. A
+    missing horizon is a FAIL, since the writer emits all of them or raises. A
+    null ``blas_threads`` is a WARN: the row is usable, but a rebuild cannot
+    reproduce it.
     """
-    import pyarrow.parquet as pq
     part = _clean_root(settings, "rv_forecast") / f"dt={d.isoformat()}"
     horizons: set[int] = set()
     unpinned = null_horizons = 0
@@ -572,9 +485,7 @@ def check_rv_forecast(settings: Settings, d: date) -> list[Check]:
         horizons.update(int(h) for h in values if h is not None)
         unpinned += table.column("blas_threads").null_count
     if null_horizons:
-        # The writer never emits one, so this is a malformed row. Name it
-        # rather than let int(None) turn the finding into a job error that
-        # writes no coverage.json.
+        # A malformed row. Report it, so int(None) cannot end the whole audit.
         return [Check(
             "rv_forecast", FAIL,
             f"{null_horizons} rows with a null horizon",
@@ -605,12 +516,8 @@ def check_rv_forecast(settings: Settings, d: date) -> list[Check]:
 def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
     """Per-underlying ticker counts, so a one-sided hole cannot hide.
 
-    This is the check that would have caught the SPY-derived strike band
-    being applied to SPX: the run logged 2,658 tickers and looked fine, but
-    only 2 of them were SPX.
+    A run can log thousands of tickers and still hold almost none for one root.
     """
-    import pyarrow.parquet as pq
-
     part = _clean_root(settings, "option_trades") / f"dt={d.isoformat()}"
     counts: dict[str, int] = {}
     for path in part.glob("*.parquet"):
@@ -627,9 +534,6 @@ def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
         return [Check("underlying_coverage", FAIL,
                       "no option_trades rows to attribute", {})]
 
-    # SPXW carries ~98% of SPX option trades (measured on the 2026-08-28 flat
-    # file: 1,760,084 SPXW vs 33,951 SPX), so its absence means the SPX side
-    # is effectively empty regardless of how healthy the row count looks.
     checks = [Check("underlying_coverage", PASS,
                     ", ".join(f"{k}={v:,}" for k, v in sorted(counts.items())),
                     dict(counts))]
@@ -638,8 +542,7 @@ def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
             checks.append(Check(f"underlying[{root}]", FAIL,
                                 "zero trades captured for this root", {}))
 
-    # Roots outside OPTION_ROOTS mean the ticker filter is admitting other
-    # underlyings (SPXL/SPXS/SPYG are leveraged ETFs, not SPY or SPX).
+    # Other roots mean the ticker filter lets in other underlyings, such as SPXL.
     foreign = {k: v for k, v in counts.items() if k not in OPTION_ROOTS}
     if foreign:
         checks.append(Check(
@@ -653,19 +556,9 @@ def check_underlying_coverage(settings: Settings, d: date) -> list[Check]:
     return checks
 
 
-# The equity aggregate endpoints are entitled only inside a ROLLING window,
-# unlike the option flat files, which go back to 2022 and stay there. Probed
-# 2026-09-03: SPY 1-minute aggs return 200 for 2024-09-03 and 403 "Your plan
-# doesn't include this data timeframe" for 2024-06-03.
-#
-# That makes underlying history the second dataset on this box that expires.
-# option_snapshots is the obvious one and is watched everywhere; this one is
-# quieter and was missed completely -- the job ran faithfully every morning
-# for T-1 and nobody noticed it held four days in total, while two years of
-# fetchable sessions aged off the far edge unclaimed.
-#
-# Measured at 2 years; held slightly short so the check does not itself go
-# hunting past the boundary and call an expected 403 a gap.
+# The vendor serves equity aggregates only inside a ROLLING two-year window, so
+# a session that is not fetched in time is lost. Held a week short of the edge,
+# so an expected 403 is not reported as a gap.
 UNDERLYING_ENTITLEMENT_DAYS = 365 * 2 - 7
 # Sessions this close to falling out of the window are the last chance to
 # fetch them, so a hole there is a FAIL rather than a WARN.
@@ -676,16 +569,10 @@ UNDERLYING_DATASETS = ("underlying_minute_bars", "underlying_day_bars")
 def _window_sessions(settings: Settings, start: date, end: date) -> list[date]:
     """Real sessions in ``[start, end]``, per the vendor's own record.
 
-    Deliberately not ``market_gate.is_trading_day``: holidays.json is fed by
-    /v1/marketstatus/**upcoming**, so it knows nothing about past holidays and
-    the gate fails open on every historical weekday. Auditing against it would
-    report Christmas 2024 as a permanently missing session and this check
-    would never reach PASS. flatfile_pull's manifest lists the dates the
-    vendor actually published trades_v1 for, which is the same oracle
-    history_audit uses.
+    Never use ``market_gate.is_trading_day`` here: holidays.json lists only
+    coming holidays, so every past one would look like a missing session. See
+    docs/decisions/session-oracle.md.
     """
-    from ingest.jobs.flatfile_pull import manifest_dates
-
     return sorted(
         d for d in (
             date.fromisoformat(x)
@@ -713,17 +600,12 @@ def check_underlying_window(
 ) -> list[Check]:
     """Underlying history, against the window the plan will still serve.
 
-    Two questions, because they fail differently. Did yesterday's scheduled
-    run land? And is any of the still-fetchable history missing -- with what
-    is about to expire called out separately, since that is the part where
-    "later" stops being an option.
+    Did yesterday's run land, and is any history missing that can still be
+    fetched? Sessions about to expire are called out separately.
     """
     checks: list[Check] = []
-    # Measured from the vendor's clock, not from the audited day. They differ
-    # by one day in production (this runs on T-1) but not when the job is
-    # pointed at an older date by hand, and a boundary that slides with the
-    # question being asked is the same bug the backfill had: it would report
-    # long-expired sessions as still fetchable.
+    # Count the window from today, not from the audited day: the vendor's limit
+    # does not move when an older date is audited by hand.
     today = today or market_gate.today_et()
     window_start = today - timedelta(days=UNDERLYING_ENTITLEMENT_DAYS)
     if window_start > d:
@@ -793,12 +675,8 @@ def check_websocket(settings: Settings, d: date, logger: JsonlLogger) -> list[Ch
                   {"files": len(files), "bytes": total, "ws_gap_events": gaps})]
 
 
-# Disk runway thresholds, in days of continued snapshot growth.
-#
-# option_snapshots is the one dataset that must never stop, it runs ~1.7 GB a
-# day, and prune_raw.sh correctly refuses to touch it -- so the volume filling
-# up is a capture outage with a long fuse. The fuse is the thing to monitor:
-# working the runway out once, by hand, is not monitoring it.
+# Disk runway thresholds, in days of continued snapshot growth (~1.7 GB a day).
+# option_snapshots must never stop, and prune_raw.sh does not touch it.
 DISK_WARN_DAYS = 180
 DISK_FAIL_DAYS = 60
 # Partitions sampled to estimate daily growth. Enough to smooth a short
@@ -813,14 +691,9 @@ def _partition_bytes(part: Path) -> int:
 def daily_snapshot_growth(settings: Settings, through: date) -> tuple[float, int]:
     """Bytes/day of ``option_snapshots`` growth, and how many days were sampled.
 
-    Partitions after ``through`` are excluded because the audit runs at 12:30
-    against T-1: today's partition is still being written, and including it
-    would halve the estimate and so overstate the runway.
-
-    The busiest sampled day is used rather than the mean. A runway estimate
-    should err towards alarming early, and the sample legitimately contains
-    short days -- the first day of capture, an early close -- that would
-    otherwise flatter the number.
+    Partitions after ``through`` are left out: today's is still being written.
+    The busiest sampled day is used, not the mean, so short days cannot make the
+    runway look longer than it is.
     """
     root = _clean_root(settings, "option_snapshots")
     if not root.is_dir():
@@ -872,39 +745,22 @@ def check_disk(settings: Settings, d: date) -> list[Check]:
 def check_rate_curve(settings: Settings, d: date) -> list[Check]:
     """Is the discount curve the day was priced against actually current?
 
-    Nothing else here notices a stale curve. ``rates_sync`` reports success on
-    a run that lands rows, and every downstream consumer calls
-    ``ingest.common.rates.load_curve``, which takes the newest row at or before
-    the session and is perfectly happy to return one from last week. So a job
-    that stops landing is silent: IVs keep inverting, the surface keeps
-    fitting, and every number is quietly discounted off a curve that has
-    stopped moving.
+    Nothing else notices an old curve: ``load_curve`` returns the newest row at
+    or before the session, however old it is, and every IV still inverts.
 
-    That is not hypothetical. ``rates_sync`` was scheduled Tue-Sat while
-    ``run_job``'s gate tests *today*, so every Saturday fire exited 0 without
-    landing anything, and with no Monday run either, 2026-09-21 was priced off
-    the 2026-09-16 curve -- 3 trading days back, with nothing anywhere saying
-    so. The schedule is Mon-Fri now; this check is what makes the next
-    regression of that shape loud instead.
-
-    Reads the parquet directly rather than through ``rates.load_curve``: the
-    audit wants the date on the newest row, and ``load_curve`` returns a
-    ``RateCurve`` built from it. Going to the files also keeps this honest if
-    the loader's own selection rule ever drifts.
+    Reads the parquet directly and not through ``load_curve``, so the check
+    stays independent of that function's selection rule.
     """
-    import pyarrow.parquet as pq
-
     root = _clean_root(settings, RATE_DATASET)
     if not root.is_dir():
         return [Check("rate_curve", FAIL,
                       f"no {RATE_DATASET} data under {root} -- "
-                      "every IV inversion is running on a fallback rate", {})]
+                      "every IV inversion will raise", {})]
 
     want = d.isoformat()
     newest: str | None = None
     # Every partition, because `dt=` is the ingestion run date, not the curve
-    # date -- a resumed `--full` walk writes 1962 into the newest partition.
-    # Same reason ingest.common.rates._load_curve_cached scans them all.
+    # date. Same rule as ingest.common.rates._history.
     for part in sorted(root.glob("dt=*")):
         for path in sorted(part.glob("*.parquet")):
             try:
@@ -921,8 +777,7 @@ def check_rate_curve(settings: Settings, d: date) -> list[Check]:
         return [Check("rate_curve", FAIL,
                       f"no {RATE_DATASET} row at or before {want}", {})]
 
-    # Trading days, not calendar days: a Monday session is 1 trading day after
-    # Friday, and counting calendar days would flag every weekend.
+    # Trading days, so a weekend or a holiday does not read as an old curve.
     gap = 0
     cursor = d
     curve_date = date.fromisoformat(newest)
@@ -1019,26 +874,12 @@ def last_completed_session(
 ) -> date:
     """The newest session this audit can fairly grade: T-1, but not too early.
 
-    A session is not gradeable the moment it ends. Its data is produced the
-    *following* day by a chain that finishes with the surface job at 12:15 ET
-    (``deploy/schedule.json``), and the audit's own 12:30 slot sits right
-    after it. So the newest gradeable session is the newest trading day whose
-    following day has already passed 12:15 ET.
+    A session's data is produced on the *following* day, by a chain that ends
+    with the surface job at 12:15 ET. So this is the newest trading day whose
+    following calendar day has passed 12:15 ET. On a Monday that is Friday,
+    which Saturday's run processed.
 
-    Plain T-1 was right for the 12:30 run and for the 18:17 ET scheduled CI
-    run, and wrong for everything earlier: a push at 11:55 ET on 2026-09-22
-    failed the ``box`` workflow on ``vol_surface`` for 2026-09-21, a partition
-    that was twenty minutes from being written. The audit was reporting a hole
-    where there was only a job that had not come due.
-
-    Stepping back by the *processing* day rather than a fixed count keeps
-    Monday honest: Friday's session is processed by Saturday's run, so on
-    Monday morning Friday is already complete and stays the target.
-
-    This only moves the date the audit *defaults* to. It never softens a
-    check: once a session is in scope it is graded exactly as strictly as
-    before, and a surface job that genuinely fails to run still fails the
-    12:30 audit.
+    This only moves the *default* date. Every check stays as strict.
     """
     now = now or market_gate.now_et()
     d = market_gate.previous_trading_day(now.date(), data_root)
@@ -1052,17 +893,12 @@ def last_completed_session(
 def main(argv: list[str] | None = None) -> None:
     """Entry point; defaults --date to the last completed session, then run_job.
 
-    The date must be resolved before ``run_job``: the audit runs Tue-Sat to
-    grade the prior session, and ``run_job``'s market gate would otherwise
-    exit 0 on the Saturday run.
+    The date must be resolved before ``run_job``: on the Saturday run, its
+    market gate would otherwise exit 0.
     """
     argv = list(sys.argv[1:] if argv is None else argv)
-    # argparse also accepts ``--date=X``; a bare "--date" membership test
-    # misses that form, and the appended default would silently override the
-    # date the caller asked to audit. The default is computed against the
-    # configured root: main() runs before run_job's Settings.load(), so a
-    # DATA_ROOT that lives only in .env needs config.default_data_root.
-    if not any(a == "--date" or a.startswith("--date=") for a in argv):
+    # The configured root, because Settings.load() has not run yet.
+    if not has_date(argv):
         target = last_completed_session(default_data_root())
         argv += ["--date", target.isoformat()]
     run_job(JOB, _main_fn, argv)

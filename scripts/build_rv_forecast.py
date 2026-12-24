@@ -38,10 +38,10 @@ from ingest.common.config import Settings  # noqa: E402
 from signals.har_rv import (  # noqa: E402
     DATASET,
     forecast_rows,
-    read_series,
     realized_variances,
     write_rows,
 )
+from signals.spot import read_series  # noqa: E402
 
 
 def already_built(settings: Settings, d: date) -> bool:

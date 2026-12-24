@@ -115,12 +115,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     today = _today()
     end = date.fromisoformat(a.end) if a.end else today - timedelta(days=1)
-    # The oldest session the plan will still serve. A property of the vendor's
-    # clock, NOT of the range being asked for: deriving it from `end` let a
-    # historical end slide the boundary backwards and admit sessions that had
-    # already expired -- precisely the wasted requests this exists to stop --
-    # and a future end slide it forwards and skip fetchable ones. `end` caps
-    # the range and nothing else.
+    # The oldest session the plan will still serve. Measured from today, never
+    # from `end`, which caps the range and nothing else.
+    # See docs/decisions/backfill-and-operator-runs.md.
     boundary = today - timedelta(days=UNDERLYING_ENTITLEMENT_DAYS)
     start = date.fromisoformat(a.start) if a.start else boundary
     if start < boundary:
@@ -147,11 +144,9 @@ def main(argv: list[str] | None = None) -> int:
     unfetchable = dict.fromkeys((n for n, _, _ in jobs), 0)
     failed: list[tuple[str, date, str]] = []
 
-    # The vendor's own record of which days it published a tape for.
-    # market_gate cannot answer this for the past: holidays.json is fed by
-    # /v1/marketstatus/upcoming, so historical holidays are absent and every
-    # past weekday looks like a session. Asking for Christmas 2024 burns a
-    # request on an endpoint that is throttled hard enough to matter.
+    # The vendor's own record of which days it published a tape for. Not
+    # market_gate: holidays.json lists only upcoming closures, so every past
+    # weekday looks like a session.
     known = {date.fromisoformat(x) for x in manifest_dates(Path(settings.data_root))}
     sessions = sorted(d for d in known if start <= d <= end)
     if not sessions:
@@ -195,11 +190,8 @@ def main(argv: list[str] | None = None) -> int:
                 if _have(settings, dataset, day):
                     done[dataset] += 1
                     break
-                # Returned successfully and wrote nothing. Both jobs land no
-                # partition for an empty response, so this is indistinguishable
-                # here from a session the vendor served as empty -- and
-                # silently moving on would leave an expiring session missing
-                # while the run still exits 0. Retry, then say so.
+                # Returned successfully and wrote nothing. An expiring session
+                # may be missing, so retry, then say so instead of exiting 0.
                 if attempt == ATTEMPTS:
                     failed.append((dataset, day, "no partition written"))
                     break

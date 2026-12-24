@@ -1,11 +1,11 @@
 """contracts_sync: sync the option-contract reference universe per underlying.
 
 Paginates ``/v3/reference/options/contracts`` for each underlying (default
-SPY,SPX — the SPXW endpoint returns 0 rows because SPXW weeklies are listed
-under SPX; SPXW stays accepted when passed explicitly), lands raw JSONL plus
-a clean ``contracts`` parquet partition,
-and diffs the new contract set against the previous clean partition for the
-same underlying, logging ``{event: "contracts_diff", new: n, gone: n}``.
+SPY, SPX and VIX; the SPXW endpoint returns 0 rows because SPXW weeklies are
+listed under SPX, but SPXW stays accepted when passed explicitly), lands raw
+JSONL plus a clean ``contracts`` parquet partition, and diffs the new contract
+set against the previous clean partition for the same underlying, logging
+``{event: "contracts_diff", new: n, gone: n}``.
 
 ``--expired`` adds an ``expired=true`` pass written to the separate
 ``contracts_expired`` dataset (same schema), and injects ``--force`` --
@@ -46,26 +46,16 @@ def _previous_tickers(
 ) -> set[str]:
     """Tickers of the most recent partition that actually holds ``underlying``.
 
-    Walking back per underlying is the point. ``latest_clean_records`` returns
-    whatever the newest partition is, and the underlyings are synced in order
-    into a *shared* partition -- so at the 08:00 run SPY writes today's
-    partition first, and SPX and VIX then diff against a partition that does
-    not contain them yet. The baseline came back empty and every contract
-    looked new: 2026-09-02 reported SPX ``new=28642, gone=0`` on a day the
-    universe barely moved, and ``gone`` was structurally always zero, so a
-    mass delisting could never have shown up.
+    Do not use the newest partition: the underlyings are synced in order into a
+    *shared* one, so it may not contain this underlying yet, and every contract
+    would look new. See docs/decisions/contracts-diff-baseline.md.
     """
     for dt in reversed(partition_dates(settings, dataset)):
         if dt > run_date:
             continue
-        # Answer from the filenames before touching parquet: clean files are
-        # named ``{job}-{underlying}-{epoch_ms}.parquet`` (catalog's stamp
-        # parsing), so a partition with no file labelled with this underlying
-        # cannot hold a baseline for it. Without the short-circuit the
-        # first-ever run for a new underlying reads every historical
-        # partition just to compute an empty set. Files whose name carries no
-        # underlying label (``other``) still have to be read -- their
-        # contents are not in the filename.
+        # Answer from the filenames before touching parquet: a partition with
+        # no file labelled with this underlying cannot hold a baseline for it.
+        # Files with no underlying label (``other``) still have to be read.
         files, other = _latest_files_by_underlying(settings, dataset, dt)
         if underlying_root(underlying) not in files and not other:
             continue
@@ -130,13 +120,9 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, expired: bool, user_
     client = MassiveClient(settings, priority=ratelimit.LOW)
     underlyings = parse_underlyings(args.underlying, DEFAULT_UNDERLYINGS)
     totals = {"rows": 0, "new": 0, "gone": 0, "expired_rows": 0}
-    # The live-universe pass is per-session data and belongs to sessions only.
-    # ``--expired`` injects ``--force`` to clear run_job's gate (see main), and
-    # letting that injected force reach this pass would write a `contracts`
-    # partition dated a Saturday -- the exact thing main's docstring promises
-    # it will not do. So this pass re-checks the calendar itself, and only a
-    # force the *caller* typed overrides it. Result: the injected force
-    # un-gates the expired pass and nothing else.
+    # The live-universe pass belongs to sessions only, so it re-checks the
+    # calendar itself. The --force that --expired injects (see main) must not
+    # reach it; only a force the *caller* typed overrides the calendar here.
     run_date = run_date_from_args(args)
     sync_live = user_forced or market_gate.is_trading_day(run_date, settings.data_root)
     if not sync_live:
@@ -159,26 +145,11 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, expired: bool, user_
 def main(argv: list[str] | None = None) -> None:
     """Entry point: ``python -m ingest.jobs.contracts_sync [--expired]``.
 
-    ``--expired`` injects ``--force``, because otherwise the expired pass can
-    never run at all. It is scheduled once a week, on Saturday, and Saturday
-    is never a trading day -- so ``run_job``'s market gate raised
-    ``SystemExit(0)`` before any work happened. The failure was silent by
-    design twice over: the gate exits *quietly* so market holidays do not page,
-    and ``run_job`` answers that exit with a Healthchecks *success* ping
-    ("exited early (not a trading day, or nothing to do)"), so the check stayed
-    green while ``clean/contracts_expired`` was never created. Observed
-    2026-09-05: ``job_start`` logged at 09:00:01, process gone one second
-    later, no ``job_end``, no partition.
-
-    Injecting it here rather than in the unit's command line keeps a hand-run
-    ``python -m ingest.jobs.contracts_sync --expired`` on a weekend from
-    falling into the same hole, and lets CI assert the invariant.
-
-    The plain weekday runs stay gated on purpose: 08:00 and 16:30 fire Mon-Fri
-    regardless of the market calendar, and must not write a contracts
-    partition on Thanksgiving. Only the expired pass -- reference data whose
-    subject is the universe, not a session -- bypasses the calendar, the same
-    way ``holidays_sync`` does.
+    ``--expired`` injects ``--force``: it is scheduled on Saturdays, so the
+    market gate would stop it before any work, and that quiet exit counts as a
+    success. The plain weekday runs stay gated on purpose, because they must
+    not write a contracts partition on a holiday.
+    See docs/decisions/contracts-diff-baseline.md.
     """
     argv, expired = strip_flag(list(sys.argv[1:] if argv is None else argv), "--expired")
     user_forced = "--force" in argv

@@ -5,13 +5,10 @@ clean-partition readers, per-underlying reference prices, the watchlist
 computation and CLI conveniences for job-specific extra flags on top of the
 shared ``cli.run_job`` parser.
 
-Reference prices are **per underlying**. An earlier version derived a single
-strike band from the SPY price and applied it to every contract; because SPX
-trades near 10x SPY, that band excluded essentially the entire SPX/SPXW
-universe (on 2026-08-31 it selected 2 of 28,648 SPX contracts) while logging
-a healthy-looking run. The index level itself (``I:SPX``) is not entitled on
-this tier at any endpoint, so the SPX reference comes from put-call parity on
-the option chain we already snapshot -- see :func:`forward_from_parity`.
+Reference prices are **per underlying**: never band one root by another's
+price. The SPX level is not entitled on this tier, so it comes from put-call
+parity on our own chain; see :func:`forward_from_parity` and
+docs/decisions/parity-reference-price.md.
 """
 
 from __future__ import annotations
@@ -33,11 +30,9 @@ from ingest.schemas import SCHEMAS
 from marketdata import catalog
 from marketdata.opra import expiry_year
 
-# Watchlist parameters: expiration 7-45 days out, strike within +/-15% of
-# that underlying's own reference price, and some sign of life (traded today
-# or a real open-interest position). The liquidity filter is strictly better
-# than tightening the band: it keeps every contract that actually trades and
-# drops dead strikes.
+# Watchlist parameters: expiration 7-45 days out, strike within +/-15% of that
+# underlying's own reference price, and some sign of life (traded today or a
+# real open-interest position).
 DTE_MIN = 7
 DTE_MAX = 45
 MONEYNESS_PCT = 0.15
@@ -161,9 +156,8 @@ def read_partition(
         raise catalog.CatalogError(
             f"unknown dataset {dataset!r}; known: {sorted(SCHEMAS)}"
         )
-    # Look at this one folder only. Listing every partition to answer for a
-    # single date made a loop over N dates cost N^2 directory reads, and let a
-    # malformed folder for some other date fail this read.
+    # Look at this one folder only: a listing of every partition is slow in a
+    # loop over dates, and a malformed folder for another date would fail it.
     part = Path(settings.data_root) / "clean" / dataset / f"dt={dt.isoformat()}"
     if not part.is_dir():
         return []
@@ -295,20 +289,12 @@ def forward_from_parity(
     quoting both a call and a put. With no rate this is ``F = K + C - P``
     (method ``parity-r0``). When ``rate_for_expiry`` is supplied,
     ``F = K + e^{rT}(C - P)`` with ``T = max((expiry - asof).days, 0) / 365``
-    (method ``parity``). Needs only the option chain, which matters because
-    no index endpoint on this tier will return the SPX level.
-
-    Validated against live data on 2026-08-31: SPX expiries resolved to
-    7684-7698 across the term structure, versus 7673.8 for the SPY close x10
-    proxy (~0.2% low, consistent with dividend accrual).
+    (method ``parity``).
 
     **For VIX this returns the VX future, not a spot VIX, and that is
-    correct.** VIX options are options on the VIX future of their own expiry,
-    so the per-expiry parity forward *is* that future -- which is the object a
-    term-structure model wants. Do not "fix" this by discounting it toward a
-    spot VIX; the two are different quantities and the vendor does not supply
-    the index level on this tier anyway. Measured 2026-09-01, the curve came
-    out in contango: 15.26 / 16.28 / 16.58 / 17.23 / 18.16 / 18.47.
+    correct.** VIX options are options on the VIX future of their own expiry.
+    Do not "fix" this by discounting it toward a spot VIX.
+    See docs/decisions/parity-reference-price.md.
 
     Returns records shaped for the ``forwards`` dataset, sorted by expiry.
     """
@@ -474,9 +460,8 @@ def compute_watchlist(
     liquidity = _liquidity_index(snapshots) if require_liquidity else {}
     spy_ref = latest_spy_price(settings, run_date)
 
-    # Contracts are listed by underlying, and the vendor files non-standard
-    # roots under ours (SPXO under SPX, B1SPY under SPY, since 2026-11-09).
-    # Grouping by underlying alone admitted them; only OPTION_ROOTS are polled.
+    # The vendor files non-standard roots under ours (SPXO under SPX, B1SPY
+    # under SPY), so check the ticker's own root and not only the underlying.
     groups: dict[str, list[dict[str, Any]]] = {}
     for rec in contracts:
         if not keep_ticker(str(rec.get("ticker") or "")):

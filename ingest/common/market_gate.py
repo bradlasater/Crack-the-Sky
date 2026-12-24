@@ -40,22 +40,14 @@ EARLY_CLOSE = time(13, 0)
 HOLIDAYS_NAME = "holidays.json"
 CALENDAR_NAME = "trading_days.json"
 
-# Capture has to outlive the close by two independent margins, so the buffer
-# is derived from them rather than picked. A flat "close + 20" looked generous
-# and silently truncated every session:
+# Capture must outlive the close by the sum of these margins. Do not shorten
+# it: a flat "close + 20" dropped the 16:04-16:15 bars every day.
+# See docs/decisions/websocket-capture-window.md.
 #
 #   +15  options keep trading to 16:15 ET, past the 16:00 equity close
 #   +15  wss://delayed.massive.com is a 15-minute delayed feed
 #   + 1  a minute bar is only delivered once its own window has closed
 #   + 4  margin for delivery jitter
-#
-# Measured 2026-09-01..03: bars arrived a constant 962.7s after their window
-# start -- exactly the 15-minute delay plus the 60s bar. Under close+20 the
-# last bar ever captured therefore started at 16:03, and 16:04-16:15 were
-# dropped every day: 6,927 SPY/SPX/VIX rows on 2026-09-02 alone, 63% of that
-# session's reconcile delta. Flat files carry the same bars, so this was lost
-# convenience rather than lost data -- but reconcile reported it as generic
-# drift, which is the expensive part.
 OPTION_CLOSE_LAG = timedelta(minutes=15)
 WS_FEED_DELAY = timedelta(minutes=15)
 WS_BAR_WINDOW = timedelta(minutes=1)
@@ -64,10 +56,8 @@ OPTION_CAPTURE_BUFFER = (
     OPTION_CLOSE_LAG + WS_FEED_DELAY + WS_BAR_WINDOW + WS_DELIVERY_MARGIN
 )
 
-# Cache of parsed holidays.json keyed by resolved file path, carrying the
-# mtime it was read at. holidays_sync rewrites the file atomically, and a
-# session-long process (the websocket capture runs all day) would otherwise
-# gate on the calendar it started with.
+# Cache of parsed holidays.json by path, with the mtime it was read at, so a
+# process that runs all day picks up a rewrite by holidays_sync.
 _holiday_cache: dict[Path, tuple[int | None, list[dict]]] = {}
 
 

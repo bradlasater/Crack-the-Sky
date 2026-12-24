@@ -25,18 +25,15 @@ from marketdata.types import CallPut, Contract, ExerciseStyle
 ALLOWED_ROOTS: tuple[str, ...] = ("SPY", "SPX", "SPXW", "VIX", "VIXW")
 MULTIPLIER: int = 100
 
-# Settlement time of day, ET, per root. Expiry is an instant, not a date: SPX
-# is AM-settled off the opening prints, while SPY and the SPXW weeklies settle
-# at the close. Treating expiry as UTC midnight (20:00 ET the day before)
-# understates T by ~20h at every tenor, which biases inverted IV by ~108bp at
-# 7 DTE and ~15bp at 30 DTE, and makes every same-day expiry look expired.
+# Settlement time of day, ET, per root. Expiry is an instant, not a date:
+# treating it as UTC midnight understates T by ~20h at every tenor.
+# See docs/decisions/settlement-and-half-days.md.
 SETTLEMENT_ET: dict[str, tuple[int, int]] = {
     "SPY": (16, 0),    # PM settled
     "SPXW": (16, 0),   # PM settled weeklies
     "SPX": (9, 30),    # AM settled monthlies
-    # VIX options settle to the SOQ at the Wednesday OPEN -- both standard and
-    # weekly series are AM settled, unlike the SPX/SPXW split above. Assuming
-    # 16:00 here would reintroduce the ~20h T error on the whole VIX surface.
+    # VIX options settle to the SOQ at the Wednesday OPEN, both standard and
+    # weekly series. 16:00 here would make T 6.5h too long.
     "VIX": (9, 30),
     "VIXW": (9, 30),
 }
@@ -55,9 +52,9 @@ _ROOT_META: dict[str, tuple[str, ExerciseStyle]] = {
     "SPY": ("SPY", "american"),
     "SPX": ("SPX", "european"),
     "SPXW": ("SPX", "european"),
-    # VIX options are European options on the VIX FUTURE of that expiry, not
-    # on the index. See forward_from_parity: the per-expiry parity forward is
-    # the VX future, and must not be discounted to a "spot VIX".
+    # VIX options are European options on the VIX FUTURE of that expiry, not on
+    # the index. Never discount the parity forward to a "spot VIX".
+    # See docs/decisions/parity-reference-price.md.
     "VIX": ("VIX", "european"),
     "VIXW": ("VIX", "european"),
 }
@@ -78,16 +75,10 @@ class OPRAParseError(ValueError):
 def expiry_year(yy: int) -> int:
     """Full year for a two-digit OPRA expiry suffix: always ``2000 + yy``.
 
-    The 19xx pivot some symbology decoders apply to ``yy >= 80`` does not
-    apply here. Everything this codebase reads -- vendor flat files from 2020
-    on, REST reference data for the live universe -- holds only 21st-century
-    contracts, so a ``yy >= 80`` suffix is a corrupt ticker, not a 1980s
-    expiry, and decoding it to 19xx would hand pricing an expiry decades in
-    the past instead of an obviously out-of-range future date.
-
-    This is the single decoder: ``ingest.jobs.parse_option_ticker`` (which
-    recovers terms from four years of ``option_day_bars`` tickers) imports it
-    from here, so the two paths cannot drift apart again.
+    No 19xx pivot: a ``yy >= 80`` suffix is a corrupt ticker, and must become
+    an obviously out-of-range date, not an expiry decades in the past. This is
+    the single decoder; ``ingest.jobs.parse_option_ticker`` imports it.
+    See docs/decisions/opra-roots-and-years.md.
     """
     return 2000 + yy
 

@@ -70,11 +70,9 @@ def _sync_dataset(
         job = f"{JOB}-{ticker}"
         raw_path = landing.write_raw(dataset, run_date, raw_results, job=job,
                                      data_root=settings.data_root)
-        # Each run lands the full history, so a second run on the same day
-        # must replace the first. Two files would make signals.spot count
-        # every dividend twice. A --limit run or an empty answer is not the
-        # full history, and replacing with it would lose dividends, so those
-        # add a file as before.
+        # Each run lands the full history, so it must replace the first one of
+        # the day, or signals.spot counts every dividend twice. A --limit run
+        # or an empty answer is not the full history and must not replace it.
         full = args.limit is None and bool(records)
         write = landing.replace_clean if full else landing.write_clean
         clean_path = write(dataset, run_date, records, job,

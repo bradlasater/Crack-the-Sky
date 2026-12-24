@@ -4,33 +4,17 @@ The watchlist is the per-underlying 7-45 DTE / +/-15% moneyness / liquid
 contract set (see ``ingest.jobs.compute_watchlist``). Cursor state at
 ``_meta/trades_cursor.json`` maps ``{ticker: last_sip_ts_ns}``; each run
 polls ``/v3/trades/{ticker}?timestamp.gte={cursor+1}&sort=timestamp&order=asc``
-and paginates fully (hot contracts do ~1,900 trades/min), then updates the
-cursors and lands clean ``option_trades`` rows with ``src='rest'``, each under
-the ``dt=`` of the day the trade actually happened rather than the day it was
-fetched -- an uncursored first poll returns a contract's whole history, so
-those are routinely not the same day.
+and paginates fully, then updates the cursors and lands clean
+``option_trades`` rows with ``src='rest'``, each under the ``dt=`` of the day
+the trade happened, not the day it was fetched.
 
-Concurrency: the corrected watchlist is ~8,000 tickers (it was ~2,660 while
-SPX was being excluded by a SPY-derived strike band), which is ~26 minutes
-serially and cannot be met by any sane schedule -- ``flock -n`` would simply
-skip most runs, which is precisely the kind of silent shortfall this job is
-supposed to avoid. Tickers are therefore polled through a thread pool whose
-total outbound rate is bounded by the shared token bucket in
-``ingest.common.ratelimit``, not by the pool size.
-
-Adaptive polling: the watchlist is ~9,100 tickers but a median five-minute
-slot only has trades in ~850 of them (measured 2026-09-03), so ~90% of every
-run's requests returned nothing while the job sat pinned against the shared
-40 rps bucket -- 248s of a 300s slot, with six overruns and nine skipped
-slots that day. Tickers that keep coming back empty are therefore polled less
-often, on the ladder in :data:`BACKOFF_MAX` below.
-
-The safety property that makes this cheap: skipping a poll does not touch the
-ticker's cursor, so the next poll still asks for everything since the last
-trade actually seen. Backoff can only ever delay a trade's *arrival*, never
-drop it -- and ``_meta/trades_poll_state.json`` is a pure optimisation hint
-that can be deleted at any time, costing one expensive run and nothing else.
-The cursor file remains the only correctness-critical state.
+Tickers are polled through a thread pool; the shared token bucket in
+``ingest.common.ratelimit`` bounds the request rate, not the pool size.
+Tickers that keep coming back empty are polled less often. That can delay a
+trade but never drop it, because a skipped poll does not move the cursor. The
+cursor file is the only correctness-critical state;
+``_meta/trades_poll_state.json`` can be deleted at any time.
+See docs/decisions/trades-adaptive-polling.md.
 
 This job is a same-day convenience. The ``trades_v1`` flat file pulled the
 next morning is the authoritative record and is strictly more complete.
@@ -59,14 +43,9 @@ CURSOR_NAME = "trades_cursor.json"
 POLL_STATE_NAME = "trades_poll_state.json"
 DEFAULT_CONCURRENCY = int(os.environ.get("TRADES_CONCURRENCY", "8"))
 
-# Longest gap, in five-minute slots, between polls of a persistently silent
-# ticker. The ladder is linear up to this cap: a ticker that has come back
-# empty ``n`` times in a row is polled every ``min(n, BACKOFF_MAX)`` slots, so
-# one quiet slot costs nothing and only a sustained silence earns a real skip.
-#
-# 4 slots = 20 minutes of same-day latency on the least active contracts,
-# against a ~3x cut in requests. Set TRADES_BACKOFF_MAX=1 to disable entirely
-# (every ticker every slot, the pre-2026-09 behaviour).
+# Longest gap, in five-minute slots, between polls of a silent ticker: one that
+# came back empty ``n`` times in a row is polled every ``min(n, BACKOFF_MAX)``
+# slots. TRADES_BACKOFF_MAX=1 polls every ticker every slot.
 BACKOFF_MAX = max(1, int(os.environ.get("TRADES_BACKOFF_MAX", "4")))
 
 
@@ -106,9 +85,8 @@ def _load_cursors(settings: Settings) -> dict[str, int]:
         return {}
     cursors: dict[str, int] = {}
     for k, v in data.items():
-        # Keep only real JSON integers: bools are ints in Python, and a huge
-        # exponent like 1e1000 parses to inf (int(inf) raises OverflowError,
-        # which would brick every run) -- drop all of those.
+        # Keep only real JSON integers. Bools are ints in Python, and int() of
+        # a huge exponent (1e1000 parses to inf) would fail every run.
         if isinstance(v, bool) or not isinstance(v, int):
             continue
         cursors[str(k)] = v
@@ -127,11 +105,8 @@ def _load_poll_state(settings: Settings, run_date: date) -> tuple[int, dict[str,
     """Read ``_meta/trades_poll_state.json`` as ``(run_index, {ticker: [silent, due]})``.
 
     Anything unreadable, or written for a different session, yields empty
-    state. That is deliberate: the failure mode of this file must always be
-    "poll everything", never "skip something". A fresh session in particular
-    must not inherit yesterday's silence counters -- the open is exactly when
-    the whole book goes live again and precisely the wrong moment to be
-    skipping three quarters of it.
+    state: this file must always fail to "poll everything", never to "skip
+    something".
     """
     path = landing.meta_path(POLL_STATE_NAME, data_root=settings.data_root)
     try:
@@ -143,12 +118,8 @@ def _load_poll_state(settings: Settings, run_date: date) -> tuple[int, dict[str,
         }
         return int(data["run"]), tickers
     except Exception:  # noqa: BLE001 - see below
-        # Deliberately broad. The contract this file has with the job is
-        # "never cause a skip", and there are more ways to be malformed than
-        # to be well-formed: a top-level list raises AttributeError on .get,
-        # a truncated ticker value raises IndexError on v[1], a non-numeric
-        # one raises ValueError. Enumerating them invites the next shape to
-        # crash the job over an optimisation hint.
+        # Deliberately broad: a malformed hint must never cause a skip or a
+        # crash, whatever its shape.
         return 0, {}
 
 
@@ -163,17 +134,9 @@ def _save_poll_state(
     tmp.replace(path)
 
 
-# The last trades slot of the day is "0-30/5 16", so any run at or after this
-# is the closing one. It ignores backoff and sweeps every ticker.
-#
-# Without this, a quiet ticker could fall due after the final run and have its
-# closing trades left for the next morning. Those trades are no longer
-# misfiled when that happens -- _by_trade_date sends them to the session they
-# belong to -- but they would still arrive a day late, and the same-day tape
-# is the entire point of this job. The sweep is about latency now, not
-# partitioning.
-#
-# Cost is one full sweep a day -- ~9,100 requests, ~150s at the current rate.
+# The last trades slot is "0-30/5 16", so a run at or after this is the closing
+# one. It ignores backoff and polls every ticker; otherwise a quiet ticker's
+# closing trades would arrive a day late.
 CLOSING_SWEEP_AFTER_ET = time(16, 25)
 
 
@@ -253,11 +216,8 @@ def _by_trade_date(
 ) -> dict[date, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
     """Split one run's output into ``{trade_date: (raw_rows, clean_rows)}``.
 
-    dt= must mean "the day these trades happened", not "the day we happened to
-    fetch them". Those coincide for a warm cursor and diverge badly without
-    one: a contract's first-ever poll has no cursor and returns its entire
-    history, which is how 1,594,219 rows of older trades (87.6% of the
-    partition's REST rows) came to sit under dt=2026-09-01.
+    ``dt=`` means the day a trade happened, not the day we fetched it. The two
+    differ on a contract's first poll, which returns its entire history.
     """
     out: dict[date, tuple[list, list]] = {}
     # strict: the lockstep between raw and records is a contract, not a hope.
@@ -284,19 +244,10 @@ def _completed_flatfile_dates(settings: Settings) -> set[str]:
 def _flatfile_covered(settings: Settings, day: date, completed: set[str]) -> bool:
     """Has ``flatfile_pull`` already landed the authoritative record for ``day``?
 
-    Both halves are required, and neither is sufficient.
-
-    ``landing.write_clean`` publishes the ``.parquet`` file under its final
-    name only when it is complete, but ``flatfile_pull`` adds its manifest
-    entry later, and can still fail between the two steps. The two jobs also
-    overlap: flatfile_pull runs at 11:05 and this one runs every five minutes
-    straight through it. So a file on disk does not yet prove the pull
-    finished, and dropping REST rows on the strength of it -- then saving
-    cursors past them -- could leave no usable copy of those trades anywhere.
-
-    The manifest entry is the completion record, so require it too. Requiring
-    only the manifest would be wrong in the other direction: an entry with the
-    parquet since pruned is not coverage either.
+    Both the parquet and the manifest entry are required. The pull publishes
+    the file first and can still fail before it adds the entry, while this job
+    runs alongside it; and an entry whose parquet was pruned is not coverage.
+    See docs/decisions/trades-adaptive-polling.md.
     """
     if day.isoformat() not in completed:
         return False
@@ -355,16 +306,10 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=JOB) as pool:
         list(pool.map(work, due))
 
-    # Contracts that have rolled off the watchlist must not accumulate in the
-    # state files forever -- backoff state and cursors alike, or
-    # trades_cursor.json grows by every ticker ever watched and never shrinks.
-    # Pruning a cursor costs one full-history re-poll if the contract rotates
-    # back on (duplicates, never gaps: the cursor only moves forward, and
-    # flat-file-covered days are dropped below), which is the right price for
-    # a bounded file. Both prunes are skipped entirely under --limit: `tickers`
-    # was truncated above, so pruning against it would delete the state for
-    # every contract the limited run never looked at, and the next real run
-    # would poll all of them at once.
+    # Contracts that left the watchlist must not pile up in the state files. A
+    # pruned contract that comes back is polled from the start: duplicates,
+    # never gaps. Skip both prunes under --limit: `tickers` is truncated then,
+    # and pruning would wipe the state of every contract it left out.
     pruned_cursors: set[str] = set()
     if args.limit is None:
         keep = set(tickers)
@@ -382,11 +327,9 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
         errors=len(errors),
     )
 
-    # A quiet tape yields rows=0 and is fine; a run where EVERY polled ticker
-    # errored is an outage (lost entitlement, broken endpoint), and must not
-    # report success. One bad ticker still must not kill the run -- only 100%.
-    # Compare with the due tickers, not the whole list: backoff skips some
-    # tickers on most slots, and a slot whose every poll failed learned nothing.
+    # Zero rows is fine on a quiet tape, and one bad ticker must not kill the
+    # run. EVERY polled ticker failing is an outage and must not report success.
+    # Compare with the due tickers, because backoff skips some on most slots.
     if due and len(errors) == len(due):
         raise RuntimeError(
             f"every ticker poll failed ({len(errors)}/{len(due)}); "
@@ -396,12 +339,9 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger):
     if not args.dry_run:
         if records:
             partitions = _by_trade_date(records, raw_trades, run_date)
-            # An uncursored first poll drags in a contract's whole history --
-            # 2,544 rows across 165 past sessions on 2026-09-03 alone. Filing
-            # those by trade date is correct but pointless: flatfile_pull has
-            # already landed the authoritative, strictly more complete record
-            # for those days, so each would add a one- or two-row parquet to a
-            # partition that was already right. Drop them, and say how many.
+            # A first poll returns a contract's whole history. For days the flat
+            # file covers, that adds a few rows to a partition that is already
+            # complete, so drop them and log how many.
             completed = _completed_flatfile_dates(settings)
             covered = {
                 d for d in partitions

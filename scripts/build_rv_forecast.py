@@ -26,14 +26,8 @@ from datetime import date
 from pathlib import Path
 
 # Must precede the signals import below, and therefore numpy's: OpenBLAS reads
-# its thread count once, when the shared library loads. Same reasoning as
-# scripts/build_surface.py -- the archive rebuild is where an unreproducible
-# fit does the most damage.
-#
-# The count matches cronjob.sh's, which pins the scheduled daily job
-# (massive-rv-forecast), so a rebuilt row and a daily row are fit under the
-# same count. Every row stamps the count it ran under in ``blas_threads``, so
-# an override on either side is visible in the data rather than assumed away.
+# its thread count once, when the shared library loads. The count matches
+# cronjob.sh's. See docs/decisions/blas-thread-pin.md.
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_var, "8")

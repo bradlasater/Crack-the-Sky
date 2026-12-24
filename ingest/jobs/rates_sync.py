@@ -3,23 +3,17 @@
 ``/fed/v1/treasury-yields`` returns the full curve (1M through 30Y) back to
 1962-01-02, 500 rows per page. ``/fed/v1/inflation`` returns CPI, core CPI,
 PCE, core PCE and PCE spending. Both are entitled on this tier.
-
-Why this exists: every option priced in this repo used a hardcoded ``r=0.04``.
-For a 5-45 DTE book the correct discount rate is the short end of this curve --
-3.84% (1M) to 3.90% (3M) as of 2026-08-28 -- and using 4.00% instead pushes a
-small but systematic error into every inverted IV. :mod:`pricing.rates` reads
-what this job lands.
+:mod:`pricing.rates` reads what this job lands
+(docs/decisions/treasury-curve-no-default-rate.md).
 
 Incremental by default (the most recent page, cheap enough to run daily);
 ``--full`` walks back through the history.
 
-The history walk is **resumable**, because /fed/* enforces a quota that no
-polite pacing wins outright -- a full walk gets a few thousand rows further
-each run before the endpoint refuses. Progress is kept per dataset in
-``_meta/rates_cursor.json`` as the oldest date landed, and the next ``--full``
-resumes with ``date.lt=<oldest>`` rather than re-walking from today. Being
-rate-limited mid-walk is therefore a normal stopping point (logged
-``rates_partial``, exit 0), not a failure; landing nothing at all still fails.
+The history walk is **resumable**, because /fed/* enforces a quota. Progress is
+kept per dataset in ``_meta/rates_cursor.json`` as the oldest date landed, and
+the next ``--full`` resumes with ``date.lt=<oldest>``. Being rate-limited
+mid-walk is a normal stopping point (logged ``rates_partial``, exit 0); landing
+nothing at all still fails.
 
 Run: ``python -m ingest.jobs.rates_sync [--full]``   (repeat --full to continue)
 """
@@ -42,13 +36,10 @@ JOB = "rates_sync"
 YIELDS_PATH = "/fed/v1/treasury-yields"
 INFLATION_PATH = "/fed/v1/inflation"
 PAGE = 500
-# /fed/* is throttled far harder than the options endpoints. Measured: about 5
-# requests, then 429 until roughly a 30s cooldown -- so ~1 request per 6s
-# sustained. The default 40 rps bucket blows straight through that and the
-# 1/2/4/8/16s retry ladder gives up about a second short of the cooldown.
-#
-# This is its own budget, not shared with the Polygon jobs. The daily
-# incremental run is 2 requests total and is unaffected; only --full pages.
+# /fed/* is throttled far harder than the options endpoints: about 5 requests,
+# then 429 until roughly a 30s cooldown. The shared bucket (60 rps) and the
+# client's retry ladder cannot get through that, so this job has its own budget.
+# Only --full pages; the daily run is 2 requests.
 FED_RPS = 0.2
 FED_BURST = 5.0
 
@@ -80,9 +71,8 @@ def _load_cursor(settings: Settings) -> dict[str, str]:
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
-        # `[]` or `null` parse fine and then blow up on .items(). The cursor is
-        # read on every run, including incremental, so a malformed file would
-        # break the daily job as well as the backfill.
+        # `[]` or `null` parse fine and then fail on .items(), and the cursor
+        # is read on every run.
         return {}
     return {str(k): str(v) for k, v in data.items()}
 
@@ -112,9 +102,8 @@ def _fetch(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Return ``(rows, complete)``, newest-first.
 
-    ``complete`` is False when the walk stopped early because the endpoint
-    rate-limited us -- the caller keeps the rows and records a cursor so the
-    next run resumes instead of starting over.
+    ``complete`` is False when the endpoint rate-limited us: the caller keeps
+    the rows and records a cursor so the next run resumes.
     """
     params: dict[str, Any] = {"limit": PAGE, "sort": "date.desc"}
     if before:
@@ -134,10 +123,8 @@ def _fetch(
             if limit is not None and len(rows) >= limit:
                 break
     except MassiveHTTPError as exc:
-        # Only an exhausted quota is a resumable stopping point. A permanent
-        # 400/404 -- or exhausted 5xx -- means the endpoint is broken, and
-        # labelling that "partial" would bank it as progress and exit 0,
-        # hiding the breakage as ordinary rate limiting.
+        # Only an exhausted quota is a resumable stopping point. Any other
+        # status means the endpoint is broken and must not count as progress.
         if exc.status_code != 429:
             raise
         complete = False

@@ -48,11 +48,9 @@ def default_data_root(env_path: str | os.PathLike[str] | None = None) -> Path:
     """DATA_ROOT exactly as ``Settings.load()`` resolves it, without the
     credential check.
 
-    A job ``main()`` that computes a default ``--date`` runs before
-    ``run_job`` -- and therefore before ``Settings.load()`` -- so a bare
-    ``market_gate.previous_trading_day(today)`` reads only ``os.environ``.
-    A DATA_ROOT that lives solely in .env is then missed, and T-1 is picked
-    against the default root's holiday calendar.
+    For a job ``main()`` that computes a default ``--date`` before
+    ``Settings.load()`` has run: a DATA_ROOT that lives only in .env is not in
+    ``os.environ`` yet. See docs/decisions/default-target-date.md.
     """
     path = Path(env_path) if env_path is not None else Path(".env")
     file_vals = _parse_env_file(path)
@@ -117,18 +115,15 @@ class Settings:
         log_root = Path(log_root_raw) if log_root_raw else data_root / "logs"
 
         # Several helpers (landing._data_root, logging_utils._default_log_root)
-        # resolve these from os.environ so their signatures work bare. Values
-        # that came from the .env file are not in the process environment yet,
-        # so export them here -- otherwise a non-default DATA_ROOT in .env
-        # silently splits raw/clean data from the logs.
+        # read these from os.environ, so export the values that came from .env.
+        # Otherwise a non-default DATA_ROOT splits the data from the logs.
         os.environ.setdefault("DATA_ROOT", str(data_root))
         os.environ.setdefault("LOG_ROOT", str(log_root))
 
         ping_key = get("HEALTHCHECKS_PING_KEY") or None
-        # Shared-URL mode hid dead jobs (one success greened the only check).
-        # Dropping it silently would also hide missed runs, so leftover
-        # HEALTHCHECKS_PING_URL without a ping key fails at load with a
-        # migration path rather than disabling monitoring unnoticed.
+        # One shared URL hid dead jobs, so it is not supported. Fail here:
+        # ignoring it would switch monitoring off unnoticed.
+        # See docs/decisions/healthchecks-per-job.md.
         if get("HEALTHCHECKS_PING_URL") and not ping_key:
             print(
                 "ERROR: HEALTHCHECKS_PING_URL is no longer supported. "

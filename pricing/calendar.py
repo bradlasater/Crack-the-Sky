@@ -1,46 +1,24 @@
 """Session calendar: is a date a trading session, and how many sessions apart.
 
-Counting the sessions between today and an expiry 5-45 days out is a question
-about *future* dates, and neither calendar file under ``_meta`` answers it
-alone:
+Unions the two calendar files under ``_meta``:
 
 * ``trading_days.json`` (``ingest.jobs.history_audit``) is vendor-attested but
-  purely historical. It accumulates by asking whether a flat file exists for a
-  *past* date, so it holds nothing after the last audit -- 1048 weekdays,
-  2022-08-31 through 2026-09-04, and not one day beyond.
-* ``holidays.json`` (``ingest.jobs.holidays_sync``) looks forward but is
-  partial: it is the ``/v1/marketstatus/upcoming`` window, naming closures
-  ahead of its fetch and nothing behind it.
+  purely historical: nothing after the last audit.
+* ``holidays.json`` (``ingest.jobs.holidays_sync``) names upcoming closures
+  only: nothing behind its fetch.
 
-This module unions the two -- attested history where it exists,
-weekday-minus-holidays across the forward window -- and raises outside both.
+Attested history answers where it exists, weekday-minus-holidays across the
+forward window, and :class:`CalendarRangeError` is raised outside both. The
+raise is the point: a wrong session count shifts every IV and theta the same
+way, and every number stays plausible.
 
-The raise is the point. A wrong session count does not announce itself: it
-shifts T by one session, which moves every IV and every theta in the same
-direction at once, and every number stays plausible. Answering "probably a
-session" for a date nothing attests to is the failure worth being loud about,
-so :class:`CalendarRangeError` is raised where a default would be guessed.
-
-Weekends are settled before either source is consulted, because Saturday and
-Sunday are never sessions and consulting a source about them would invent a
-coverage gap where none exists. ``history_audit`` runs Saturday 13:00 ET,
-verifying through Friday; ``holidays_sync`` runs Sunday 07:00 ET, so its
-window opens that Sunday. In the healthy steady state the only date falling
-between attested history and the forward window is the Saturday in between --
-which needs no coverage. A *weekday* in that gap means one of the two jobs is
-behind, and that is exactly when this module should refuse to answer.
-
-The forward window opens on the day ``holidays_sync`` last ran, not on its
-first record. A record list whose earliest entry is in November proves there
-is no closure before November only if the list was fetched before November;
-fetched after, a passed holiday has simply dropped off the upcoming window and
-weekday-minus-holidays would call it a session. The fetch date is therefore
-read from the newest ``raw/holidays/dt=`` partition -- the raw zone is never
-rewritten, and ``scripts/prune_raw.sh`` keeps this dataset by name ("tiny
-reference data").
+The forward window opens on the day ``holidays_sync`` last ran, read from the
+newest ``raw/holidays/dt=`` partition, *not* on its first record: a holiday that
+has passed simply drops off the list. Weekends are settled before either source
+is consulted. See docs/decisions/session-calendar-sources.md.
 
 Session *counts* are all this module produces. Turning a count into a year
-fraction is the caller's business and is deliberately not decided here.
+fraction is the caller's business.
 """
 
 from __future__ import annotations
@@ -60,11 +38,9 @@ from ingest.common.market_gate import (
 
 RAW_HOLIDAYS_DATASET = "holidays"
 
-# The NYSE half-day close, ET. This is the convention rather than a per-record
-# time: ``load_early_closes`` keeps only the dates, discarding the vendor's own
-# ``close`` field, and every early-close record the box has ever carried closes
-# at 13:00. An early close moves the *close* only -- the 09:30 open is
-# unchanged -- which is why it can reach a PM settlement and never an AM one.
+# The NYSE half-day close, ET. Fixed here because ``load_early_closes`` keeps
+# only the dates; every early close the vendor has sent ends at 13:00. The
+# 09:30 open does not move, so an AM settlement is never affected.
 EARLY_CLOSE_ET: tuple[int, int] = (13, 0)
 
 
@@ -131,13 +107,10 @@ class SessionCalendar:
     def sessions_between(self, start: date, end: date) -> int:
         """Sessions in the half-open interval ``(start, end]``.
 
-        Half-open so that a same-day expiry counts zero sessions and each
-        session is counted once when intervals are chained. Counting ``end``
-        suits an expiry that settles at the close; for one that settles at
-        the open, ``pricing.daycount`` passes the day before expiry as ``end``,
-        because the expiry session adds no variance to it. Raises if any date
-        in the interval is uncovered -- a partial count would be worse than no
-        count, because it is indistinguishable from a short month.
+        A same-day expiry counts zero sessions, and each session is counted
+        once when intervals are chained. For an expiry that settles at the
+        open, ``pricing.daycount`` passes the day before expiry as ``end``.
+        Raises if any date in the interval is uncovered.
         """
         if end < start:
             raise ValueError(f"end {end} precedes start {start}")
@@ -190,11 +163,8 @@ def load_session_calendar(
         try:
             sessions[date.fromisoformat(key)] = was_session
         except ValueError:
-            # An unparseable key names no date at all, so it attests to nothing
-            # and cannot be the sole record for a day: dropping it loses no
-            # coverage, and the rest of the file still loads. A *missing*
-            # attested date is the different case, and is left uncovered so
-            # that asking about it raises rather than guessing.
+            # An unparseable key names no date, so dropping it loses no
+            # coverage. A *missing* date is different: asking about it raises.
             continue
 
     holidays = load_holidays(data_root)

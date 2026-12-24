@@ -2,25 +2,15 @@
 # backfill.sh START_DATE END_DATE — loop flatfile_pull over a date range.
 #
 # Resume-safe: a date is "done" once the manifest records all three datasets
-# for it with rows_kept > 0 (the same rows_kept-aware index prune_raw.sh
-# builds), so this can be killed and restarted freely. A date whose entries
-# all parsed to zero rows is NOT done and is re-pulled, not skipped forever.
+# for it with rows_kept > 0, so this can be killed and restarted freely.
 # Weekends/holidays are skipped by the job's market gate (quiet exit 0).
 # Dates outside the plan's history window log flatfile_not_entitled and are
 # skipped, not fatal. A date whose pull fails does not stop the batch, but the
-# failed dates are listed at the end and the script exits 1, so a partial
-# backfill never reports "done".
+# failed dates are listed at the end and the script exits 1.
 #
-# Runs NEWEST-FIRST by default. If the run is interrupted you keep the recent
-# history, which is what a 5-45 day horizon model actually needs.
-#
-# Dates are independent, so the pull runs BACKFILL_WORKERS-wide in parallel
-# (default 4; 1 restores the old serial loop). Manifest writes are
-# flock-serialized inside flatfile_pull, so concurrent workers cannot corrupt
-# _meta/flatfile_manifest.json. Parallelism belongs here, not in the live
-# jobs: day-to-day ingest is vendor-rate-bound (one shared bucket, 60 rps
-# sustained and 40 burst by default; see ingest/common/ratelimit.py), only
-# backfills are compute/wait-bound.
+# Runs NEWEST-FIRST by default, BACKFILL_WORKERS-wide in parallel (default 4;
+# 1 is a serial loop). Manifest writes are flock-serialized inside
+# flatfile_pull. See docs/decisions/backfill-and-operator-runs.md.
 #
 #   bash scripts/backfill.sh 2022-08-15 2026-08-27
 #   MIN_FREE_GB=150 BACKFILL_ORDER=oldest BACKFILL_WORKERS=8 bash scripts/backfill.sh ...
@@ -37,11 +27,8 @@ if [ $# -ne 2 ]; then
 fi
 START="$1"; END="$2"
 
-# Operator runs must not ping the production Healthchecks checks. The jobs
-# below read ./.env through Settings.load, and a value set in the environment
-# beats the file, so an empty key here means "no pings" for every job this
-# script starts. HEALTHCHECKS_PING_URL is emptied too: a legacy URL left in
-# .env without a key makes Settings.load refuse to start.
+# Operator runs must not ping the production checks. An empty key in the
+# environment beats .env. See docs/decisions/backfill-and-operator-runs.md.
 export HEALTHCHECKS_PING_KEY= HEALTHCHECKS_PING_URL=
 
 # Validate the original arguments before any clamping or comparison below:
@@ -112,10 +99,8 @@ fi
 # the clear low-space message instead of dying on an empty string comparison.
 free_gb() { df -BG --output=avail "$DATA_ROOT" 2>/dev/null | tail -1 | tr -dc '0-9' || true; }
 
-# The manifest is read ONCE into a rows_kept-aware index, exactly as
-# prune_raw.sh builds it: dataset|date, kept only when rows_kept > 0. The old
-# check counted entries regardless of rows_kept, so a date whose three files
-# parsed to zero SPY/SPX rows was treated as done and skipped forever.
+# The manifest is read ONCE into a rows_kept-aware index: dataset|date, kept
+# only when rows_kept > 0, exactly as prune_raw.sh builds it.
 MANIFEST_INDEX="$(mktemp)"
 # One line per date whose pull failed. A file, not an array, because in the
 # parallel mode each date runs in its own xargs child shell; a short line

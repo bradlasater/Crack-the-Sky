@@ -1,32 +1,14 @@
 """snapshot_sweep: full-chain option snapshots per underlying.
 
-Paginates ``/v3/snapshot/options/{underlying}`` (limit=250) for SPY and
-I:SPX, landing clean ``option_snapshots`` parquet (nested payload flattened
+Paginates ``/v3/snapshot/options/{underlying}`` (limit=250) for SPY, I:SPX
+and VIX, landing clean ``option_snapshots`` parquet (nested payload flattened
 via ``schemas.flatten_snapshot``) plus a ``forwards`` record set derived from
-put-call parity on the chain.
+put-call parity on the chain. ``--raw`` also keeps the raw JSONL.
 
-**This is the only dataset here that cannot be backfilled.** Trades and bars
-can be re-pulled from S3 flat files years later; implied volatility, greeks,
-open interest and the underlying price exist only at the moment they are
-swept. That is why this job runs at the highest cadence and why the other
-REST jobs yield API budget to it.
-
-Chains are swept concurrently: SPY (~55 pages, ~7s), I:SPX (~115 pages, ~13s)
-and VIX (~7 pages, ~1s) are independent, so wall time is the slowest chain
-rather than the sum, which is what makes a 1-minute schedule fit. VIX is
-almost free next to the other two. Pagination *within* a chain
-stays sequential because ``next_url`` is a chain.
-
-Being independent, they also fail independently: one chain's error is
-recorded and the rest still land, and the run fails only when *every* chain
-does. Each chain writes its own parquet, so letting a single failure out
-would both discard the chains that already succeeded and have ``run_job``
-retry the whole sweep -- re-fetching them into a second file for the same
-minute.
-
-Raw JSONL is off by default (``--raw`` re-enables it): at a 1-minute cadence
-it is ~6 GB/day of payload whose every schema-projected field is already in
-the parquet.
+**This is the only dataset here that cannot be backfilled**, so the other REST
+jobs yield API budget to it. Chains are swept concurrently and fail
+independently: the run fails only when *every* chain does.
+See docs/decisions/snapshots-irreplaceable.md.
 """
 
 from __future__ import annotations
@@ -55,13 +37,8 @@ JOB = "snapshot_sweep"
 DEFAULT_UNDERLYINGS = ["SPY", "I:SPX", "VIX"]
 SNAPSHOT_PATH = "/v3/snapshot/options"
 
-# Slug for the second check, pinged only when every chain came back clean.
-# The job's own check cannot carry this: a partial failure has to report
-# success (see _main_fn), so a chain that is down on every single run keeps
-# massive-snapshot-sweep green forever. Pinging a separate check only on a
-# fully clean sweep turns Healthchecks' grace period into the alert -- one
-# transient failure is absorbed by the next minute's clean run, and a chain
-# down for longer than the grace stops the pings and pages.
+# Second check, pinged only when every chain came back clean: a partial failure
+# reports success, so the job's own check cannot show a chain that stays down.
 ALL_CHAINS_JOB = "snapshot_sweep_all_chains"
 
 
@@ -101,11 +78,9 @@ def _sweep_underlying(
     finally:
         client.get = orig_get  # type: ignore[method-assign]
 
-    # The vendor lists every root it files under an underlying in that
-    # underlying's chain: since 2026-11-09 that includes SPXO under I:SPX and
-    # B1SPY under SPY. Only OPTION_ROOTS belong in the clean dataset (and in
-    # the parity forwards, which would otherwise mix a second series into the
-    # same strikes). Raw keeps the vendor's full response.
+    # The vendor files other roots under ours (SPXO under I:SPX, B1SPY under
+    # SPY, since 2026-11-09). Only OPTION_ROOTS belong in the clean dataset and
+    # in the parity forwards. Raw keeps the vendor's full response.
     records = []
     foreign: dict[str, int] = {}
     for rec in (schemas.flatten_snapshot(r) for r in raw_results):
@@ -119,10 +94,8 @@ def _sweep_underlying(
             logger.log("foreign_roots_dropped", underlying=underlying,
                        rows=sum(foreign.values()), by_prefix=foreign)
 
-    # Parity gives C - P = e^{-rT}(F - K), so the spread must be undiscounted
-    # to get the forward. Without a curve the r=0 approximation is used and
-    # the rows say so via method="parity-r0" -- the sweep must never fail
-    # because the rates warehouse is behind.
+    # Without a curve, use r=0 and record method="parity-r0": the sweep must
+    # never fail because the rates warehouse is behind.
     rate_fn = None
     try:
         curve = load_curve(run_date, data_root=settings.data_root)
@@ -178,9 +151,7 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, eod: bool, write_raw
     underlyings = parse_underlyings(args.underlying, DEFAULT_UNDERLYINGS)
     log_lock = threading.Lock()
     totals = {"rows": 0, "pages": 0, "forwards": 0, "eod": eod}
-    # The exception objects are kept, not just their text: run_job classifies
-    # retryability by exception *type*, so the all-failed path below has to
-    # re-raise the real thing.
+    # Keep the exception objects: run_job decides on a retry by exception *type*.
     failures: list[tuple[str, Exception]] = []
 
     def sweep(underlying: str) -> dict[str, int] | None:
@@ -208,44 +179,25 @@ def _main_fn(args, settings: Settings, logger: JsonlLogger, eod: bool, write_raw
             "chain_error", underlying=underlying, error=f"{type(exc).__name__}: {exc}"
         )
 
-    # Letting one chain's exception out of this function costs the run twice
-    # over. Each chain writes its own parquet inside _sweep_underlying, so the
-    # chains that finished are already on disk -- and run_job retries the whole
-    # sweep on a transient error, which re-fetches them and lands a *second*
-    # file for the same minute. Duplicate snapshot rows are not repairable
-    # after the fact the way a missed page is, because this dataset cannot be
-    # re-pulled at all.
-    #
-    # Every chain failing is the different case: an outage (lost entitlement,
-    # broken endpoint) that must not report success, and one with nothing
-    # landed for the retry to duplicate.
+    # Never let one chain's exception out: run_job would retry the whole sweep
+    # and land a second file for the chains that already finished. When every
+    # chain failed, nothing landed, so a retry is safe.
+    # See docs/decisions/snapshots-irreplaceable.md.
     if underlyings and len(failures) == len(underlyings):
         logger.log(
             "sweep_failed",
             chains=len(underlyings),
             failed=[underlying for underlying, _ in failures],
         )
-        # Re-raise the first chain's own exception rather than a summarising
-        # wrapper. cli._is_retryable classifies by exception *type* and does
-        # not look through __cause__, so a RuntimeError around an exhausted
-        # 429/5xx would mark a transient whole-endpoint outage deterministic
-        # and spend one attempt where this used to get three. The summary is
-        # in sweep_failed above, which is the part a human reads anyway; the
-        # exception's job here is to carry the retry classification.
-        #
-        # Retrying is safe precisely here: every chain failed, so nothing
-        # landed for the retry to duplicate.
+        # Re-raise the original exception, never a wrapper: cli._is_retryable
+        # reads the type and does not look through __cause__.
         raise failures[0][1]
 
     totals["errors"] = len(failures)
 
-    # Alert on *sustained* partial capture, not on a single bad chain. At a
-    # 1-minute cadence, pinging /fail on any failure would page on every
-    # transient 429; withholding this ping instead lets the check's grace
-    # window decide how long a chain may stay down before it matters.
-    #
-    # Skipped on a dry run, which lands nothing and so cannot attest that the
-    # capture is healthy.
+    # Alert on a chain that stays down, not on one bad sweep: withhold this
+    # ping and let the check's grace window decide. A dry run lands nothing,
+    # so it cannot attest anything.
     if underlyings and not failures and not args.dry_run:
         url, autocreate = healthcheck_url(settings, ALL_CHAINS_JOB)
         ping(

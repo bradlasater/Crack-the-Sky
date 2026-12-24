@@ -12,71 +12,34 @@ Vendor theta is per calendar day and vega per 1% vol, so ``diff_theta`` and
 the same conversions ``pricing.drift_check`` compares with); the raw vendor
 columns are also carried unchanged.
 
-Three things here are load-bearing on this data feed:
+Four things here are load-bearing on this data feed:
 
 * **Expiry is an instant.** Settlement is 16:00 ET for SPY/SPXW (PM) and
   09:30 ET for AM-settled SPX monthlies and both VIX series
-  (:data:`marketdata.opra.SETTLEMENT_ET`). Using the expiry *date* at UTC
-  midnight is 20:00 ET the day before, understating T at every tenor and
-  biasing inverted IV by ~108bp at 7 DTE. Those times are the full-session
-  ones: on a half day the close is 13:00 ET, so :func:`expiry_instant` and
-  :func:`year_fraction` take an optional session calendar that moves a
-  PM-settled expiry accordingly. They do not load one themselves, so a caller
-  that passes nothing keeps the nominal time on every date.
+  (:data:`marketdata.opra.SETTLEMENT_ET`). On a half day the close is 13:00 ET:
+  :func:`expiry_instant` and :func:`year_fraction` take an optional session
+  calendar for that, and a caller that passes nothing keeps the nominal time.
+  See docs/decisions/settlement-and-half-days.md.
 * **Every price here is a traded price, never a mid.** Option NBBO is 403 on
-  this tier -- both ``/v3/quotes`` and the ``quotes_v1`` flat file -- so
-  :attr:`marketdata.types.Quote.market_price` is the last trade, else the
-  session close. There is no bid, no ask and no spread anywhere in the
-  warehouse, and that assumption propagates into every IV and every greek
-  computed from one. Three consequences worth holding onto:
-
-  - A traded price may print anywhere in the spread -- at the bid, at the ask,
-    or inside it -- so inverted IV carries an unknown offset from the mid,
-    bounded in the worst case by roughly half the spread in vol terms. Without
-    NBBO that offset cannot be measured or corrected for, only bounded, and
-    the bound is widest exactly where spreads are widest: the OTM wings the
-    skew is made of. Treat it as noise of unknown sign whose scale grows with
-    illiquidity, not as a symmetric error that averages out over a series.
-  - The usual liquidity screen -- discard quotes wider than some threshold --
-    is unavailable, because there is no width to measure. Volume and open
-    interest are the substitutes the snapshot does carry.
-  - A last trade can be arbitrarily stale on an illiquid strike. The median
-    last print on the traded SPY chain at the 16:40 ET as-of was 7-25 h old
-    (measured 2026-09-01..04), and a print that old inverted against today's
-    spot is a fabricated IV, not an observation -- see issue #44 for the
-    below-intrinsic tail this produced. ``Quote`` therefore carries the
-    trade's own stamp (``last_trade_asof_ns``, from
-    ``option_snapshots.last_trade_sip_timestamp_ns``) alongside
-    ``asof_ns`` -- which still prefers ``underlying_last_updated_ns``, the
-    right clock for spot and rates -- and :func:`greeks_asof` skips
-    last-priced rows whose trade is older than ``max_trade_age_ns`` (default
-    ``DEFAULT_MAX_TRADE_AGE_MIN`` minutes), counting them in
-    ``ChainCounts.n_stale``. There is no ``day_close`` fallback: the reprice
-    identity needs a contemporaneous market price and a stale one is not
-    one. Rows priced off ``day_close`` are unaffected.
-
+  this tier, so there is no bid, ask or spread anywhere in the warehouse. An
+  inverted IV carries an unknown offset from the mid, widest in the OTM wings;
+  it is not a symmetric error that averages out. Stale last trades are skipped.
+  See docs/decisions/traded-prices-only.md.
 * **The discount rate comes from the landed Treasury curve** when the caller
   passes ``r=None``, interpolated to the contract's own maturity
-  (:mod:`pricing.rates`). A flat 4% against a real 3.84% short end is a small
-  but one-directional error in every inverted IV -- 2.7bp at 7 DTE rising to
-  6.9bp at 45 DTE. Passing an explicit ``r`` still wins, so a canary can pin a
-  rate deliberately.
-* **SPX has no spot.** The index level is not entitled on this tier and the
-  snapshot carries ``underlying_price = null`` for the whole SPX chain (~68% of
-  the universe; SPXW alone is ~98% of SPX trade volume). Pass the per-expiry
-  parity ``Forward`` and pricing switches to Black-76, which is the right model
-  for a European index option anyway -- no dividend yield to guess.
+  (:mod:`pricing.rates`). An explicit ``r`` wins. There is no default rate.
+* **SPX has no spot.** The snapshot carries ``underlying_price = null`` for the
+  whole SPX chain. Pass the per-expiry parity ``Forward`` and pricing switches
+  to Black-76.
 
 Market price rule
 -----------------
-This warehouse is not entitled to option NBBO (no bid/ask on
-``option_snapshots``). Invert ``last_trade_price`` when it is present, else
-``day_close`` (see :attr:`marketdata.types.Quote.market_price`). A missing
-price is skipped (nothing to invert). A price outside discounted no-arbitrage
-bounds raises ``ValueError`` — never NaN. A last trade older than
-``max_trade_age_ns`` at the as-of is stale and skipped (counted, never a
-``day_close`` fallback); below-intrinsic rejects are counted separately
-inside the uninvertible tally.
+Invert ``last_trade_price`` when it is present, else ``day_close`` (see
+:attr:`marketdata.types.Quote.market_price`). A missing price is skipped. A
+price outside discounted no-arbitrage bounds raises ``ValueError`` — never NaN.
+A last trade older than ``max_trade_age_ns`` at the as-of is stale and skipped
+(counted in ``ChainCounts.n_stale``, never a ``day_close`` fallback);
+below-intrinsic rejects are counted separately inside the uninvertible tally.
 
 Greeks engine per root
 ----------------------
@@ -88,7 +51,7 @@ the reprice identity closes on the same tree. ``european_iv=True`` /
 Chain CRR uses ``crr_steps`` (default 51, vs 401 on the single-quote engine)
 so a short ATM slice is tractable. Pass ``spy_american_moneyness`` to
 CRR-price only SPY strikes within that fraction of the forward and
-European-price the rest.
+European-price the rest. See docs/decisions/iv-follows-engine.md.
 """
 
 from __future__ import annotations
@@ -132,11 +95,9 @@ from pricing.rates import RateCurveError, rate_for
 
 ET = ZoneInfo("America/New_York")
 
-# Engines are chosen by the contract's own exercise style, not by a module
-# default. SPY options are American; valuing them as European silently drops
-# the early-exercise premium, which is exactly the kind of quiet modelling
-# error this package exists to avoid. Callers can still pass `engine=` to
-# override (e.g. to price SPY European deliberately, for comparison).
+# Engines are chosen by the contract's own exercise style: valuing SPY as
+# European silently drops the early-exercise premium. Callers can still pass
+# `engine=` to override.
 _ENGINES: dict[str, Engine] = {
     "european": EuropeanBSM(),
     "american": AmericanCRR(),
@@ -146,16 +107,10 @@ _ENGINES: dict[str, Engine] = {
 # chain at that depth is not a reasonable CLI. 51 steps stays American.
 CHAIN_CRR_STEPS = 51
 
-# A last-priced row whose trade printed more than this long before the as-of
-# is stale and skipped. Measured on 2026-09-01..04 at the canary's 16:40 ET
-# as-of: the freshest print in the warehouse is ~25 min old, because these
-# options stop trading at 16:15 ET and nothing can print after that (the
-# 16:35 EOD sweep only records it), so anything under ~30 min would skip
-# every row; the median traded SPY contract last printed ~7-25 h earlier;
-# and 74-100% of the session's below-intrinsic SPY put prints (issue #44)
-# were more than 60 min old. One hour clears the gap after the close and
-# catches that population without needing the arbitrage violation to
-# trigger first.
+# A last-priced row whose trade printed more than this long before the as-of is
+# stale and skipped. Options stop trading at 16:15 ET, so at the canary's 16:40
+# anything under ~30 min would skip every row.
+# See docs/decisions/traded-prices-only.md.
 DEFAULT_MAX_TRADE_AGE_MIN = 60.0
 DEFAULT_MAX_TRADE_AGE_NS = int(DEFAULT_MAX_TRADE_AGE_MIN * 60 * 1e9)
 
@@ -212,20 +167,12 @@ def expiry_instant(
     16:00 ET for SPY and SPXW (PM-settled); 09:30 ET for AM-settled SPX
     monthlies and both VIX series. See :data:`marketdata.opra.SETTLEMENT_ET`.
 
-    Those are the times on a *full* session. On a half day the close moves to
-    13:00 ET while the open stays at 09:30, so a PM-settled contract expiring
-    on one settles three hours earlier than this function assumes without a
-    ``calendar``. Pass a :class:`~pricing.calendar.SessionCalendar` to have
-    that applied.
-
-    Only a settlement later than the early close can be pulled in by one,
-    which is what the time comparison below tests: AM-settled roots are
-    unaffected by definition, so they never consult the calendar and never
-    raise on a date outside its window. For a PM-settled root outside that
-    window the :class:`~pricing.calendar.CalendarRangeError` propagates
-    deliberately -- half days before it are recorded nowhere on disk, and
-    answering 16:00 there would be the guess ``is_early_close`` exists to
-    refuse.
+    Those are the times on a *full* session. Pass a
+    :class:`~pricing.calendar.SessionCalendar` to move a PM settlement to the
+    13:00 ET close of a half day. AM-settled roots never consult the calendar.
+    For a PM-settled root outside the calendar's window the
+    :class:`~pricing.calendar.CalendarRangeError` propagates deliberately:
+    16:00 there would be a guess.
     """
     hour, minute = settlement_time_et(contract.root)
     if (
@@ -252,9 +199,7 @@ def year_fraction(
 
     ``calendar`` is forwarded to :func:`expiry_instant`. Without one, a
     PM-settled contract expiring on a half day still prices as live for the
-    three hours after it has actually settled, because the non-positive-T
-    guard below is measuring against a settlement instant that has not
-    happened.
+    three hours after it has settled.
     """
     settles = expiry_instant(contract, calendar)
     t = (settles.timestamp() * 1e9 - asof_ns) / (days * 86400.0 * 1e9)
@@ -369,14 +314,11 @@ def implied_vol_quote(
 ) -> float:
     """Invert the quote's last/close; ignore the vendor IV diagnostic.
 
-    The inverter follows the **engine**, not the contract's exercise style.
-    Those differ: :func:`_chain_engine` prices a far-from-the-money SPY strike
-    with ``EuropeanBSM`` even though the contract is American, and
-    :func:`greeks_asof` downgrades further once its American budget is spent.
-    Inverting such a row on the tree and repricing it in closed form would put
-    the early-exercise premium straight back into the reprice residual --
-    the error this routing exists to remove. With ``engine=None`` the caller
-    gets the European invert, which is what every non-chain call wants.
+    The inverter follows the **engine**, not the contract's exercise style:
+    :func:`_chain_engine` prices some American contracts with ``EuropeanBSM``,
+    and inverting those on the tree would put the early-exercise premium into
+    the reprice residual. With ``engine=None`` the caller gets the European
+    invert, which is what every non-chain call wants.
     """
     px = quote.market_price
     if px is None:
@@ -699,12 +641,8 @@ def greeks_asof(
             )
         priced_asof = asof_ns if asof_ns is not None else quote.asof_ns
         if priced_asof is None:
-            # Untraded VIX contracts carry no timestamp at all: the vendor
-            # supplies no underlying for VIX, so underlying_last_updated_ns is
-            # null, and a contract that never printed has no trade or day
-            # stamp either (421 of 1,520 VIX rows on 2026-09-01; zero for SPY
-            # and SPX). Count it as a skip rather than aborting the chain --
-            # one unquoted wing should not take down the nightly canary.
+            # Untraded VIX contracts carry no timestamp at all. Count a skip:
+            # one unquoted wing must not abort the chain.
             n_no_asof += 1
             continue
         qte = replace(quote, asof_ns=int(priced_asof))
@@ -726,13 +664,10 @@ def greeks_asof(
             n_no_price += 1
             continue
 
-        # A last trade older than the threshold at this as-of is stale: the
-        # reprice identity needs a contemporaneous market price, and a print
-        # from hours or days ago inverted against today's spot fabricates an
-        # IV (issue #44). Skip, count, and do NOT fall back to day_close --
-        # a stale close is not a contemporaneous price either. Rows priced
-        # off day_close (last is None) and prints with no trade stamp are
-        # not age-filtered.
+        # A stale last trade against today's spot fabricates an IV. Skip,
+        # count, and do NOT fall back to day_close, which is not a
+        # contemporaneous price either. Rows priced off day_close (last is
+        # None) and prints with no trade stamp are not age-filtered.
         if (
             max_trade_age_ns is not None
             and qte.last is not None
@@ -769,16 +704,13 @@ def greeks_asof(
                 and n_crr >= max_rows
             ):
                 eng = EuropeanBSM()
-            # Resolve the rate once per quote: passing r=None separately to
-            # each helper would look up the curve three times and, worse, let
-            # the q_out reconstruction below use a different rate than the IV
-            # it is reconciling against.
+            # Resolve the rate once per quote, so the q_out reconstruction below
+            # uses the same rate as the IV it is reconciling against.
             rate = resolve_r(
                 qte, r, year_fraction(qte.contract, qte.asof_ns), data_root=data_root
             )
-            # The inverter follows the engine this row will actually be
-            # repriced with, so the reprice identity closes. --euro-iv pins it
-            # back to the European invert for A/B against the old behaviour.
+            # The inverter follows the engine this row will be repriced with,
+            # so the reprice identity closes. --euro-iv pins it to European.
             iv_eng = None if european_iv else eng
             own_iv = implied_vol_quote(qte, r=rate, forward=fwd, engine=iv_eng)
             if not math.isfinite(own_iv):
@@ -896,21 +828,15 @@ def latest_stamp_ns(
 ) -> int:
     """Newest file stamp (ns epoch) among the snapshot and forwards files.
 
-    The CLI's default as-of. :func:`greeks_asof` with ``asof_ns=None`` prices
-    each row at the quote's own stamp, and that stamp falls back to the
-    trade time when the snapshot has no underlying stamp (all of SPX on this
-    tier, see :func:`marketdata.types.quotes_from_snapshot_rows`). T is then
-    measured from the trade, and every trade looks 0 minutes old, so the
-    stale-trade filter never fires. One instant for the whole chain fixes
-    both. The newest stamp across both datasets is used because the sweep
-    writes the forwards file a few ms after the snapshot file, and every
-    file at or before it is exactly the set ``asof_ns=None`` would read.
+    The CLI's default as-of. With ``asof_ns=None``, :func:`greeks_asof` prices
+    each row at the quote's own stamp, which can be the trade time: T is then
+    measured from the trade, and the stale-trade filter never fires. The newest
+    stamp across both datasets reads exactly the files ``asof_ns=None`` would.
+    See docs/decisions/traded-prices-only.md.
 
-    ``roots`` keeps only files of the underlyings those roots trade on, so
-    ``--roots SPY`` is not aged against an SPX sweep that landed later. A
-    file name with no underlying label is always kept, because it may hold
-    any root. The sweep writes labels like ``I:SPX``; the ``I:`` index
-    prefix is dropped before matching.
+    ``roots`` keeps only files of the underlyings those roots trade on. A file
+    name with no underlying label is always kept, because it may hold any root.
+    The ``I:`` index prefix of sweep labels is dropped before matching.
     """
     wanted = None if roots is None else {root_underlying(root) for root in roots}
     newest: int | None = None

@@ -1,40 +1,17 @@
 #!/usr/bin/env bash
 # Prune raw payloads that can be rebuilt, keeping everything that cannot.
 #
-# WHAT IS SAFE TO DELETE, AND WHY
-#   raw/option_trades          rebuilt from the trades_v1 flat file
-#   raw/option_day_bars        rebuilt from the day_aggs_v1 flat file
-#   raw/option_minute_bars_ws  superseded at reconcile by minute_aggs_v1
-#   raw/underlying_day_bars    one grouped-daily REST call rebuilds it
-#
-# WHAT IS NEVER TOUCHED
-#   clean/**                   the parquet every reader and model uses
-#   raw/option_snapshots       IV/greeks/OI cannot be rebuilt from anything
-#   raw/flatfiles              the authoritative vendor payload
-#   raw/contracts, dividends, splits, holidays   tiny reference data
-#   _meta/**, logs/**
-#
-# QUARANTINE
-#   _quarantine/** holds output that a re-filter or re-pull has already
-#   superseded on disk -- by construction, the copy that replaced it is in
-#   clean/. It had no retention path at all and had grown to 22 GB, which is
-#   most of a re-filter's worth of dead weight. It is pruned here on its own
-#   clock (QUARANTINE_RETAIN_DAYS, default 30) because its ages are the dates
-#   of the *runs* that quarantined it, not of the market data inside.
-#
-# FLAT FILES (opt-in, --flatfiles)
-#   raw/flatfiles is 65 GB and is deliberately NOT pruned by default: it is
-#   the authoritative vendor payload, and the repo treats it as the record
-#   everything else reconciles against. It is however re-downloadable from S3
-#   -- that is the whole reason trades and bars count as backfillable -- so
-#   --flatfiles enables pruning it under a deliberately long retention
-#   (FLATFILE_RETAIN_DAYS, default 365) and only for dates the manifest shows
-#   were parsed successfully. Turn it on when disk pressure warrants it;
-#   leaving it off keeps the current behaviour exactly.
+# Pruned (RETAIN_DAYS, default 90): raw/option_trades, raw/option_day_bars,
+#   raw/option_minute_bars_ws, raw/underlying_day_bars.
+# Pruned (QUARANTINE_RETAIN_DAYS, default 30, by file age): _quarantine/**.
+# Opt-in with --flatfiles (FLATFILE_RETAIN_DAYS, default 365): raw/flatfiles.
+# NEVER touched: clean/**, raw/option_snapshots, raw/contracts, dividends,
+#   splits, holidays, _meta/**, logs/**.
 #
 # A partition is only pruned when the flat file that replaces it is recorded
 # in _meta/flatfile_manifest.json with rows kept, so a failed pull can never
-# lead to deleting the only copy.
+# lead to deleting the only copy. The exception is raw/underlying_day_bars,
+# which one REST call rebuilds. See docs/decisions/raw-retention.md.
 #
 # Usage:  bash scripts/prune_raw.sh [--apply] [--flatfiles]
 #           (dry-run without --apply)
@@ -81,10 +58,8 @@ log() { printf '{"ts":"%s","event":"prune","%s}\n' "$(date -Is)" "$1"; }
 cutoff="$(date -I -d "$RETAIN_DAYS days ago")"
 log "msg\":\"start\",\"data_root\":\"$DATA_ROOT\",\"retain_days\":$RETAIN_DAYS,\"cutoff\":\"$cutoff\",\"apply\":$APPLY"
 
-# The manifest is read ONCE into a lookup file. It used to be re-parsed by a
-# fresh python process for every candidate partition, which is fine for the
-# ~90 days of the prunable sets but takes minutes across the ~3,000
-# dataset-days under raw/flatfiles.
+# The manifest is read ONCE into a lookup file: raw/flatfiles alone is ~3,000
+# dataset-days.
 MANIFEST_INDEX="$(mktemp)"
 trap 'rm -f "$MANIFEST_INDEX"' EXIT
 if [ -f "$MANIFEST" ]; then
@@ -145,20 +120,14 @@ done
 qcutoff="$(date -I -d "$QUARANTINE_RETAIN_DAYS days ago")"
 qroot="$DATA_ROOT/_quarantine"
 if [ -d "$qroot" ]; then
-  # Age the individual dt= batches, never the bucket above them. The two
-  # layouts in use nest the date at different depths --
+  # Age the individual dt= batches, NEVER the bucket above them: a directory's
+  # mtime does not change when files land deeper inside, so deleting a bucket
+  # would take its fresh output with it. The date sits at different depths --
   #   _quarantine/pre-root-filter/dt=<date>/<dataset>/
   #   _quarantine/refilter/<dataset>/dt=<date>/
-  # -- so the batch is found by name at any depth rather than by position.
+  # -- so the batch is found by name at any depth.
   #
-  # Pruning the top-level bucket instead would be destructive: a directory's
-  # mtime does not change when files are added *below* an existing child, so
-  # refilter/ can look untouched for months while fresh output lands under
-  # refilter/<dataset>/. Deleting it wholesale would take the last 30 days of
-  # quarantined output with it -- exactly the data someone would reach for.
-  #
-  # mtime, not the dt= value: dt= is the market date of the data, while
-  # retention here is about how long ago it was superseded.
+  # mtime, not the dt= value: retention is about when the data was superseded.
   while IFS= read -r batch; do
     [ -d "$batch" ] || continue
     mtime="$(date -I -r "$batch")"

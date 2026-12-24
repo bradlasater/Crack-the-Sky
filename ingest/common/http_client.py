@@ -200,10 +200,8 @@ class MassiveClient:
     def _sleep(self, attempt: int, why: str) -> None:  # noqa: D401
         """Exponential backoff before retry ``attempt`` (base 1s, x2).
 
-        Nothing follows the final attempt, so it skips the backoff: sleeping
-        2**(MAX_TRIES-1) seconds before raising an error that is already
-        decided only delays the caller's own retry/fail path (a 32s stall
-        against snapshot_sweep's 60s budget).
+        Nothing follows the final attempt, so it skips the backoff: that sleep
+        would only delay the caller (32s against snapshot_sweep's 60s budget).
         """
         if attempt >= MAX_TRIES:
             return

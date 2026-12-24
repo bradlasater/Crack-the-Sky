@@ -1,32 +1,19 @@
 """history_audit: is every trading day in the archive actually present?
 
-``coverage_audit`` answers "did today work". Nothing answered "is the history
-complete", and the difference is not academic: 19 trading days between
-2023-02-15 and 2023-04-04 sat missing from the archive while every daily
-check passed, because the daily check only ever looks at T-1. They surfaced
-only when someone went looking by hand.
-
-The hard part is not finding dates with no data -- it is deciding whether a
-missing date is a market holiday or a hole. ``_meta/holidays.json`` cannot
-answer that: ``holidays_sync`` reads ``/v1/marketstatus/upcoming``, so it
-holds the next ten months and knows nothing about 2023. Guessing from a
-hardcoded holiday list would be worse, because it silently misses ad-hoc
-closures (a national day of mourning is not on anybody's rrule).
-
-So the vendor decides. They publish a flat file for every session and none
-for a closed day, which makes a HEAD on the trades object an authoritative
-trading-day oracle. Only dates with nothing on disk are probed, so a healthy
-archive costs no network at all, and every answer is cached in
-``_meta/trading_days.json`` -- which accumulates into the verified historical
-calendar the repo otherwise does not have.
+``coverage_audit`` answers "did today work"; this answers "is the history
+complete". The hard part is telling a market holiday from a hole:
+``_meta/holidays.json`` holds only days ahead, so the vendor decides. They
+publish a flat file for every session and none for a closed day, which makes a
+HEAD on the trades object the oracle. Only dates with nothing on disk are
+probed, and every answer is cached in ``_meta/trading_days.json``.
+See docs/decisions/session-oracle.md.
 
 Run: ``python -m ingest.jobs.history_audit [--start YYYY-MM-DD]
 [--end YYYY-MM-DD] [--offline]``
 
-``run_job`` gates on the *run* date, which for this job is incidental -- the
-subject is the archive, not today. ``--date`` therefore defaults to the
-previous trading day, so the weekly Saturday cron line gates on Friday's
-session and no ``--force`` is needed.
+``run_job`` gates on the *run* date, but the subject here is the archive.
+``--date`` therefore defaults to the previous trading day, so the weekly
+Saturday run gates on Friday's session and needs no ``--force``.
 """
 
 from __future__ import annotations
@@ -64,18 +51,11 @@ OK, GAP, PARTIAL, HOLIDAY, UNKNOWN = "OK", "GAP", "PARTIAL", "HOLIDAY", "UNKNOWN
 # Verdicts that mean data we should have is not there.
 BAD = (GAP, PARTIAL)
 
-# A vendor 404 for a recent day can just mean the file is not published yet
-# (it normally comes out around 11:00 ET the next day). So a recent 404 is
-# trusted as a holiday only with other evidence: the vendor's own holiday
-# list names the day as closed, or a later day in the same audit has a
-# session (the vendor publishes in date order). Without either, it is
-# trusted once it is at least this many calendar days old. A week leaves room
-# for a long weekend and a vendor that is several days late.
-#
-# The evidence rules matter because the audit runs only on Saturdays. A
-# holiday that waits a whole week to be saved falls out of the forward
-# holiday window at Sunday's holidays_sync, and then the pricing calendar
-# cannot answer for it and the T-1 signal jobs fail all week.
+# A vendor 404 for a recent day can just mean the file is not published yet, so
+# it counts as a holiday only with other evidence: the vendor's own holiday
+# list, or a later session in the same audit (the vendor publishes in date
+# order). Without either, it is trusted at this many calendar days old.
+# See docs/decisions/session-oracle.md.
 HOLIDAY_MIN_AGE_DAYS = 7
 
 
@@ -95,9 +75,8 @@ class DayStatus:
 def _partition_has_rows(settings: Settings, dataset: str, d: date) -> bool:
     """True when the clean partition holds at least one non-empty parquet.
 
-    Presence of the directory is not enough: ``--replace`` moves the previous
-    file aside before the new one lands, so an interrupted re-filter can leave
-    a partition that exists and contains nothing.
+    Presence of the directory is not enough: an interrupted write can leave a
+    partition that exists and contains nothing.
     """
     part = Path(settings.data_root) / "clean" / dataset / f"dt={d.isoformat()}"
     if not part.is_dir():
@@ -125,9 +104,8 @@ def candidate_days(start: date, end: date) -> list[date]:
 def _vendor_has_session(s3: Any, bucket: str, d: date) -> bool | None:
     """True/False from the vendor, or None when the answer is unavailable.
 
-    A 404 is a closed market. Anything else -- a 403 on an unentitled window,
-    a network failure -- is explicitly *not* evidence of a holiday, so it
-    returns None and the day is reported UNKNOWN rather than quietly excused.
+    A 404 is a closed market. Anything else (a 403, a network failure) is *not*
+    evidence of a holiday, so the day is reported UNKNOWN.
     """
     from botocore.exceptions import ClientError
 
@@ -183,10 +161,8 @@ def audit_range(
                 from ingest.common.s3 import s3_client
                 s3 = s3_client(settings) if s3_factory is None else s3_factory()
             answer = _vendor_has_session(s3, settings.massive_s3_bucket, d)
-            # Too recent to call it a holiday: the file may simply not be
-            # published yet. Saving False would stop this day from ever being
-            # asked about again, so a hole here could never turn into a GAP.
-            # Leave it UNKNOWN and ask again on the next run.
+            # Saving False would stop this day from ever being asked about
+            # again, so leave it UNKNOWN and ask on the next run.
             too_recent = (
                 answer is False
                 and (today - d).days < HOLIDAY_MIN_AGE_DAYS
@@ -329,15 +305,10 @@ def main(argv: list[str] | None = None) -> int:
             rest.append(a)
             i += 1
 
-    # run_job gates on the run date, which for this job is incidental -- the
-    # subject is the archive, not today. Defaulting to the previous trading
-    # day (the same convention flatfile_pull uses) means the weekly Saturday
-    # cron line gates on Friday's session and needs no --force.
-    # argparse also accepts ``--date=X``; a bare "--date" membership test
-    # misses that form, and the appended default would silently override the
-    # gate date the caller passed through. The default is computed against
-    # the configured root: main() runs before run_job's Settings.load(), so a
-    # DATA_ROOT that lives only in .env needs config.default_data_root.
+    # run_job gates on the run date, so default it to the previous trading day:
+    # the Saturday run then gates on Friday's session. An explicit date wins in
+    # either form, and T-1 comes from the configured root.
+    # See docs/decisions/default-target-date.md.
     if not any(a == "--date" or a.startswith("--date=") for a in rest):
         prev = market_gate.previous_trading_day(market_gate.today_et(),
                                                 default_data_root())

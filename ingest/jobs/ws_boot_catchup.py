@@ -1,17 +1,13 @@
 """Resume the websocket capture after a mid-session boot.
 
-``massive-ws-minute-bars.timer`` fires once, at 09:25 ET, with
-``Persistent=false``. On 2026-12-22 the box rebooted at 14:15 ET and the
-capture stayed down for the rest of the session, because its next fire was the
-following morning. ``massive-ws-boot-catchup.service`` runs this once per boot.
+``massive-ws-minute-bars.timer`` fires once, at 09:25 ET, and does not catch
+up. ``massive-ws-boot-catchup.service`` runs this once per boot. It only
+decides, then starts the ordinary capture unit, so the resumed run has the same
+lock, restart budget, failure alert and logs as a scheduled one.
 
-It only decides, then starts the ordinary capture unit, so the resumed run has
-the same lock, restart budget, failure alert and logs as a scheduled one.
-
-The decision is made here, not by starting the capture unit on every boot,
-because that job pings Healthchecks: an overnight boot would send ``/start``
-and then sleep until 09:25, long enough to be paged as a hung run, and a
-weekend boot would send a success that clears a real Friday failure.
+Do not start the capture unit on every boot instead: it pings Healthchecks, and
+a night or weekend boot would page or clear a real failure.
+See docs/decisions/websocket-capture-window.md.
 
 Run: ``python -m ingest.jobs.ws_boot_catchup [--dry-run]``
 """

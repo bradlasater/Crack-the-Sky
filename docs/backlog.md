@@ -44,6 +44,16 @@ second one lists refactors that were declined, with the reasons.
 - **Next:** run `scripts/build_spy_spot.py --calibrate-only`, then read the
   result again.
 
+### The spot residual misses a dividend on the day before its ex-date
+
+- **Where:** `signals/spot.py`, `load_dividends` with the as-of list.
+- **Problem:** the vendor adds a dividend to the list only on its ex-date. On the
+  day before, the parity price leaves it out. `resid` is about one dividend too
+  low on 2026-09-17 (-1.93) and 2026-12-17 (-3.10). The stored price is right,
+  because the bar was used. On a session with no bar the price would be wrong.
+- **Next:** rebuild those rows with the newest list, or let the daily job read
+  `declaration_date` from a source that announces dividends earlier.
+
 ## Data on the box to repair
 
 Counted on 2026-12-23 without changing anything. Each of these partitions holds

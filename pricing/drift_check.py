@@ -5,71 +5,42 @@ invert own IV and compute own Greeks from the as-of snapshot
 (:mod:`pricing.from_market`). Pass/fail is identity / self-consistency on
 ATM names (``|K/F − 1| ≤ atm_pct``, default 5%):
 
-* stored engine price reprices the input: ``market_price`` vs ``own_price``
-  (CRR for American rows — an independent check; BSM for European rows).
+* stored engine price reprices the input: ``market_price`` vs ``own_price``.
   Sigma is inverted with that same engine, so the residual is solver
-  tolerance, not a market-data check. The bands track ``CHAIN_CRR_STEPS``
-  (issue #43).
+  tolerance, not a market-data check. The bands track ``CHAIN_CRR_STEPS``.
 * European put–call pairs: put–call parity on day-close quotes vs
-  ``S e^{-qT} − K e^{-rT}`` (PCP is skipped when either leg carries a
-  last-trade price, which may come from a different moment in the session
-  than its pair), and a leg-input check (``gamma_pair`` / ``vega_pair``):
-  gamma and vega are recomputed at one shared sigma from each leg's own
-  S, T, r and q. That check fires only when the two legs carry different
-  inputs; it cannot see a pricing error, because the shared sigma makes
-  the two values equal by construction whenever the inputs agree.
-* Stored pair greeks (report-only, see :data:`PAIR_GREEKS_GATE`): the
-  stored ``own_gamma`` and ``own_vega`` of the call against the put. For
-  European options with the same S, K, T, r and q, put–call parity
-  ``C − P = S e^{-qT} − K e^{-rT}`` is linear in S and does not depend on
-  sigma, so ``Γ_call = Γ_put`` and ``vega_call = vega_put`` at the same
-  sigma, for any r and q. Both legs of a pair share one expiry, so they
-  share T, the curve rate r and the forward-implied q (Black-76 rows have
-  q = 0 on both). Each leg's stored greeks use that leg's own inverted
-  sigma, so a mismatch means the two prices imply different vols (prints
-  from different moments, a stale leg, a wrong forward) or the engine
-  treats calls and puts differently. The result is written to the report
-  as ``pair_greeks`` and logged, but does not yet count toward pass/fail.
+  ``S e^{-qT} − K e^{-rT}`` (skipped when either leg carries a last-trade
+  price), and a leg-input check (``gamma_pair`` / ``vega_pair``) at one shared
+  sigma, which fires only when the two legs carry different S, T, r or q.
+* Stored pair greeks (report-only, see :data:`PAIR_GREEKS_GATE`): the stored
+  ``own_gamma`` and ``own_vega`` of the call against the put.
 
-Far-OTM ticks are not the trigger. The job FAILs when the median reprice
-error exceeds its band, or when more than ``fail_frac`` of ATM names fail
-identities: one bad print cannot fail the run, a broken engine does.
+The job FAILs when the median reprice error exceeds its band, or when more than
+``fail_frac`` of ATM names fail identities: one bad print cannot fail the run,
+a broken engine does. What each check can and cannot see is in
+docs/decisions/canary-design.md.
 
-Vendor diffs are **diagnostic**. When vendor IV/greeks are present they are
-unit-aligned (theta ``× 365``, vega ``× 100``) and written into the report.
-Vendor drift FAILs only if there are at least ``min_compare`` ATM names with
-vendor IV. Null vendor IV is **not** a FAIL: the report logs
-``vendor_compare_skipped`` and the job still PASSes when identities hold.
+Vendor diffs are **diagnostic**: unit-aligned (theta ``× 365``, vega ``× 100``)
+and written into the report. Vendor drift FAILs only if there are at least
+``min_compare`` ATM names with vendor IV. Null vendor IV is **not** a FAIL: the
+report logs ``vendor_compare_skipped``.
 
 Stale last prints (trade stamp older than ``--max-trade-age-min`` at the
-as-of) are skipped before inversion and reported as ``stale`` in the report
-counts; below-intrinsic rejects are reported as ``below_intrinsic`` inside
-the ``uninvertible`` tally, so a jump in either is visible in the daily log
-line without digging (issue #44).
+as-of) are skipped before inversion and reported as ``stale``; below-intrinsic
+rejects are reported as ``below_intrinsic`` inside the ``uninvertible`` tally.
 
 The default as-of is 40 minutes after the close: 16:40 ET on a full session,
-13:40 ET on a half day. With a fixed 16:40, every print on a half day is
-hours old, so the stale filter drops the whole chain and the run FAILs with
-"no contracts priced". That happened on 2026-11-27. Contracts that expire on
-the half day settled at 13:00, so they are counted as ``expired``. Half days
-come from ``_meta/holidays.json``, which keeps only current and future dates.
-A later re-run of an old half day therefore needs ``--cutoff-et 13:40``, and
-it still prices that day's expiries as live.
+13:40 ET on a half day, when that day's expiries count as ``expired``. Half days
+come from ``_meta/holidays.json``, which keeps only current and future dates, so
+a later re-run of an old half day needs ``--cutoff-et 13:40``, and it still
+prices that day's expiries as live.
 
-Off-ATM, the canary consumes the landed ``vol_surface`` SVI slice params
-instead of refitting: for a fixed log-moneyness grid on the OTM halves
-(``SURFACE_K_GRID``) at the slices nearest ``SURFACE_TARGET_DTE``, each point
-is priced off the surface vol in the forward measure and inverted back with
-the engine's own solver (:func:`pricing.iv.implied_vol`). Same philosophy as
-the reprice identity: the residual is solver tolerance, banded by
-``surface_vol_abs``. The checked session is the *previous* trading day: the
-surface build lands session S's smile the next morning at 12:15, so the
-17:00 canary for S would find no partition for S itself. A missing
-``vol_surface`` partition is a *skip*, not a FAIL -- the scheduled build may
-not have run on this box -- but a partition that exists and is empty,
-unreadable, dated for another session, or cannot be repriced back to its own
-vol is fail-loud: landed parameters the engine cannot reproduce are exactly
-the drift this consumer exists for.
+Off-ATM, the canary prices a fixed log-moneyness grid (``SURFACE_K_GRID``) off
+the landed ``vol_surface`` slices nearest ``SURFACE_TARGET_DTE`` and inverts it
+back, banded by ``surface_vol_abs``. It reads the *previous* trading day, the
+latest one the schedule can have landed. A missing partition is a *skip*; one
+that exists and is empty, unreadable, dated for another session, or cannot be
+repriced is a FAIL.
 
 Still fail-loud for: no snapshots, schema errors, foreign roots, empty
 allowlisted root, too few ATM names to test identities.
@@ -80,10 +51,9 @@ SPY CRR is limited with ``--spy-atm-pct`` (default 5%) and ``--max-rows``
 (default 400, CRR rows only — not a global chain cap). Combined with
 ``--atm-pct``, only the ATM slice is inverted.
 ``--r`` defaults to ``DRIFT_CHECK_R``; with neither set, the rate comes from
-the landed Treasury curve (:mod:`ingest.common.rates`), interpolated to each
-contract's own maturity. There is no fallback rate: on a box where
-``rates_sync`` has never run, every row fails to resolve a rate, is counted
-as ``uninvertible`` and skipped, and the canary FAILs (no contracts priced).
+the landed Treasury curve (:mod:`ingest.common.rates`). There is no fallback
+rate: without a curve every row is skipped as ``uninvertible`` and the canary
+FAILs (no contracts priced).
 
 Run: ``python -m pricing.drift_check [--date YYYY-MM-DD]``
 """
@@ -161,14 +131,11 @@ VENDOR_VEGA_TO_PER_1 = 100.0
 CORE_GREEKS: tuple[str, ...] = ("iv", "delta", "vega", "gamma", "theta")
 PASS, FAIL = "PASS", "FAIL"
 
-# The stored-greek pair check (call vs put own_gamma / own_vega) runs in
-# report-only mode first: it is stricter than anything the canary checked
-# before and could go red on real data, so the owner wants a week of reports
-# before it can fail the job. While False, its hits are written to the
-# report's ``pair_greeks`` block and the ``drift`` log line only. To make it
-# gate, set this to True (or pass ``Thresholds(pair_greeks_gate=True)``):
-# a pair that breaks either band then counts as an identity failure for both
-# legs, exactly like a PCP break, and feeds the ``fail_frac`` rule.
+# The stored-greek pair check runs in report-only mode first: it is stricter
+# than the rest and could go red on real data. While False, its hits go only to
+# the report's ``pair_greeks`` block and the ``drift`` log line. Set this to
+# True (or pass ``Thresholds(pair_greeks_gate=True)``) to count a pair that
+# breaks either band as an identity failure for both legs.
 PAIR_GREEKS_GATE = False
 
 # Cap on the pair labels listed in the report, so a bad day cannot write a
@@ -201,10 +168,9 @@ class Thresholds:
     theta_rel: float = 0.60
     iv_median_abs: float = 0.04
     # Invert-then-reprice on the same engine: residual is solver tolerance.
-    # American residual scales with CHAIN_CRR_STEPS (51); a tree-depth change
-    # invalidates these. Measured 2026-09-01..04 at 51 steps: European median
-    # ~3e-13 / max ~2e-10; American p90 ~2e-6 / max ~1e-5. reprice_rel is 0
-    # so a large premium cannot widen the per-row envelope (issue #43).
+    # These hold for CHAIN_CRR_STEPS = 51 and must be measured again when that
+    # changes (docs/decisions/iv-follows-engine.md). reprice_rel is 0 so a large
+    # premium cannot widen the per-row envelope.
     reprice_abs: float = 1e-3
     reprice_rel: float = 0.0
     reprice_median_abs: float = 1e-4
@@ -215,9 +181,8 @@ class Thresholds:
     vega_pair_rel: float = 0.35
     pcp_abs: float = 1.0
     pcp_rel: float = 0.05
-    # Off-ATM surface round-trip: the surface vol is priced and inverted back
-    # with the same solver, so the residual is solver tolerance (xtol 1e-12),
-    # not a market-data check -- the same philosophy as reprice_* (issue #43).
+    # Off-ATM surface round-trip: priced and inverted back with the same solver,
+    # so this too is solver tolerance (xtol 1e-12), not a market-data check.
     surface_vol_abs: float = 1e-4
     fail_frac: float = DEFAULT_FAIL_FRAC
     min_compare: int = DEFAULT_MIN_COMPARE
@@ -251,10 +216,8 @@ class DriftReport:
     # compared, gamma_beyond, vega_beyond, beyond_pairs (first
     # PAIR_GREEKS_LIST_MAX "root expiry strike" labels), and
     # max_rel_gamma_gap / max_rel_vega_gap (largest |call - put| / larger
-    # value over the compared pairs, None when none were compared). The gaps
-    # are there to calibrate the bands during the report-only period: at SPX
-    # levels ATM gamma is ~1e-3, below gamma_pair_abs, so the gamma band
-    # cannot fire there until it is retuned.
+    # value over the compared pairs, None when none were compared). The gamma
+    # band cannot fire at SPX levels until it is retuned.
     pair_greeks: dict[str, Any] | None = None
     thresholds: dict[str, Any] = field(default_factory=dict)
     units: dict[str, Any] = field(default_factory=dict)
@@ -388,11 +351,8 @@ def _bsm_gamma_vega(
     """BSM gamma and vega at *sigma* for *row*'s market inputs.
 
     Returns ``None`` when any required input is missing or non-positive.
-    Gamma and vega are independent of the call/put flag, so the same value
-    is returned regardless of which side the row represents. This is why
-    the leg-input check built on it can only see legs whose S, T, r or q
-    differ; the stored-greek check in :func:`evaluate_drift` is the one
-    that sees the prices.
+    Gamma and vega are independent of the call/put flag, so the leg-input
+    check built on this sees only legs whose S, T, r or q differ.
     """
     spot = _opt(row.get("S"))
     strike = _opt(row.get("strike"))
@@ -505,9 +465,8 @@ def check_offatm_surface(
 ) -> SurfaceCheck:
     """Reprice off-ATM grid points from the landed surface and invert them back.
 
-    ``dt`` is the *surface session*, not the canary date: the scheduled
-    surface build lands session S's smile the next morning, so the canary
-    checks the previous trading day's partition (see :func:`run_drift`).
+    ``dt`` is the *surface session*, not the canary date (see
+    :func:`run_drift`).
 
     Each grid point is priced off the slice's SVI vol in the forward measure
     (the convention the fit itself inverts under, ``term_structure._invert``)
@@ -563,10 +522,8 @@ def check_offatm_surface(
         try:
             surface = Surface.from_rows(root_rows)
         except (SurfaceError, KeyError, TypeError, ValueError, OverflowError) as exc:
-            # from_rows raises SurfaceError for its own guards, but malformed
-            # rows (missing/invalid columns) surface as plain KeyError /
-            # TypeError / ValueError; those are corrupt landed data too and
-            # belong in the report, not in main's unhandled-exception path.
+            # Malformed rows surface as plain KeyError / TypeError / ValueError.
+            # They are corrupt landed data too and belong in the report.
             result.failures.append(f"{underlying}: {type(exc).__name__}: {exc}")
             continue
         result.roots.append(underlying)
@@ -906,11 +863,8 @@ def _render(report: DriftReport) -> str:
 
 
 def _dotenv() -> dict[str, str]:
-    # Resolved through the module rather than bound at import time. A direct
-    # ``from ... import _parse_env_file`` alias cannot be patched by the test
-    # harness -- the name is captured before any fixture runs -- so the
-    # credential scrubbing in tests/conftest.py silently did not cover this
-    # job, and it is the one that pings on every run.
+    # Resolve through the module, never a direct import of the name: a bound
+    # alias cannot be patched, and tests/conftest.py scrubs credentials there.
     return _config._parse_env_file(Path(".env"))
 
 
@@ -925,12 +879,8 @@ def _get(name: str, default: str | None = None, file_vals: Mapping[str, str] | N
 def default_r(file_vals: Mapping[str, str] | None = None) -> float | None:
     """Explicit DRIFT_CHECK_R, else None so the Treasury curve is used.
 
-    Returning None rather than a constant is the point: the curve is the
-    whole reason the rates warehouse exists, and a constant here would keep
-    the scheduled canary pricing at one rate no matter what the short end
-    is doing. There is no fallback rate when no curve has been landed: each row
-    then fails to resolve a rate and is skipped as uninvertible, and the run
-    FAILs with no contracts priced. That is deliberate, since a silently
+    There is no fallback rate: with no curve landed, every row is skipped as
+    uninvertible and the run FAILs. That is deliberate, since a silently
     substituted rate is invisible in every IV.
     """
     raw = _get("DRIFT_CHECK_R", None, file_vals)
@@ -1004,10 +954,8 @@ def run_drift(
     ``cutoff_et=None`` means :func:`default_cutoff_et` for ``dt``.
 
     ``surface_date`` is the session whose landed ``vol_surface`` the off-ATM
-    check reads. Default: the previous trading day -- the surface build runs
-    12:15 for the prior session, so session ``dt``'s own partition does not
-    exist yet when the 17:00 canary fires; T-1 is the latest the schedule can
-    have landed.
+    check reads. Default: the previous trading day, because session ``dt``'s own
+    partition is not built until the next morning.
     """
     thr = thresholds or DEFAULT_THRESHOLDS
     if thresholds is None or thresholds.atm_pct != atm_pct:
@@ -1204,18 +1152,11 @@ def main(argv: list[str] | None = None) -> int:
     logger = get_run_logger(JOB, dt, log_root=log_root)
     ping_url, autocreate = _hc_target(file_vals)
     ping(ping_url, "/start", autocreate)
-    # ``cli.run_job`` guarantees exactly one terminal event and one terminal
-    # ping per run. This job does not go through it, and the exception
-    # taxonomy caught below is narrow: on 2026-09-01 the 17:00 scheduled run logged
-    # ``job_start`` and then nothing at all -- no job_end, no job_error, no
-    # ping -- because whatever ended it was outside that taxonomy. A canary
-    # that can die without saying so is not a canary, so every exit path from
-    # here on is accounted for, including the ones nobody enumerated.
-    #
-    # Config validation is inside the guard, not before it: a bad
-    # DRIFT_CHECK_R or --roots used to return 1 before the logger or the
-    # /start ping existed, so the run that never happened looked identical to
-    # a run that was never scheduled.
+    # This job does not go through ``cli.run_job``, so every exit path from here
+    # on must send one terminal event and one terminal ping, including the ones
+    # nobody enumerated. Config validation is inside the guard too, or a bad
+    # DRIFT_CHECK_R would look like a run that was never scheduled.
+    # See docs/decisions/canary-design.md.
     sent_terminal = False
     try:
         r = float(args.r) if args.r is not None else default_r(file_vals)
@@ -1314,9 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
         _alert_fail(stub, file_vals=file_vals, ping_url=ping_url, autocreate=autocreate)
         return 1
     except BaseException as exc:
-        # Deliberately broad, and re-raised: MemoryError, KeyboardInterrupt, a
-        # SIGTERM-turned-SystemExit and every bug outside the taxonomy above
-        # used to leave the run silent. Report, then let it propagate.
+        # Deliberately broad, and re-raised: report whatever ended the run,
+        # then let it propagate.
         logger.log("job_error", job=JOB, error=f"{type(exc).__name__}: {exc}",
                    unhandled=True)
         print(f"FAIL  drift  unhandled {type(exc).__name__}: {exc}", file=sys.stderr)

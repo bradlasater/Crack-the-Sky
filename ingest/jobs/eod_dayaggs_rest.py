@@ -1,19 +1,17 @@
 """eod_dayaggs_rest: end-of-day 1-day aggregates for option contracts.
 
 Loads the latest ``contracts`` clean partition at or before ``--date`` (with
-``--watchlist``: filtered to 7-45 DTE and strikes within +/-15% of the latest
-SPY price), then fetches ``/v2/aggs/ticker/{t}/range/1/day/{date}/{date}``
-per contract. 404s and empty results are skipped (contract did not trade).
-Progress is logged every 500 tickers; clean rows land in ``option_day_bars``
-with ``src='rest'``. ``--limit`` caps the ticker count for testing.
+``--watchlist``: only the contracts of ``ingest.jobs.compute_watchlist``),
+then fetches ``/v2/aggs/ticker/{t}/range/1/day/{date}/{date}`` per contract.
+404s and empty results are skipped (contract did not trade). Progress is
+logged every 500 tickers; clean rows land in ``option_day_bars`` with
+``src='rest'``. ``--limit`` caps the ticker count for testing. Not scheduled:
+the flat file is the authority, and this job is for runs by hand.
 
 The full-universe sweep is one sequential REST call per contract (~100k
-contracts ≈ 6 h), so it checkpoints: done tickers and counters go to
-``_meta/dayaggs_checkpoint.json`` and fetched raw bars are appended to
-``_meta/dayaggs_partial.jsonl`` every ``PROGRESS_EVERY`` contracts. A
-restarted run for the same date resumes where the last one stopped instead
-of starting over; both files are removed on completion. The watchlist sweep
-is small enough to redo and does not checkpoint.
+contracts, about 6 h), so it checkpoints to ``_meta/dayaggs_checkpoint.json``
+and ``_meta/dayaggs_partial.jsonl`` every ``PROGRESS_EVERY`` contracts. A
+restarted run for the same date resumes; both files are removed on completion.
 """
 
 from __future__ import annotations
@@ -74,8 +72,7 @@ def _fetch_day_bar(
         )
     except requests.HTTPError as exc:
         # MassiveHTTPError carries ``status_code`` but never sets ``response``,
-        # so a response-only check never matches and the first 404 killed the
-        # whole sweep instead of skipping the contract that did not trade.
+        # so checking only the response would let the first 404 end the sweep.
         status = getattr(exc, "status_code", None)
         if status is None and exc.response is not None:
             status = exc.response.status_code
@@ -95,12 +92,9 @@ def _load_checkpoint(
     """Resume state: ``(done_tickers, skipped_404, empty, raw_bars)``.
 
     Anything missing, corrupt, or written for a different date yields empty
-    state. That is deliberate: the failure mode of this file must always be
-    "start over" -- refetching a contract is idempotent, while wrongly
-    skipping one is a silent gap. Partial bars whose ticker is not in ``done``
-    are dropped: a crash can land between appending the bars and saving the
-    checkpoint, and refetching those tickers would otherwise double-count
-    them.
+    state: this file must always fail to "start over", never to a silent gap.
+    Partial bars whose ticker is not in ``done`` are dropped, because a crash
+    can land between appending the bars and saving the checkpoint.
     """
     path = landing.meta_path(CHECKPOINT_NAME, data_root=settings.data_root)
     try:

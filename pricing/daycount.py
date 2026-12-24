@@ -1,66 +1,31 @@
 """Day-count conventions: how a date pair becomes the T in a pricing formula.
 
-Two different quantities wear the same name in this repo, and conflating them
-is the mistake this module exists to prevent.
+Two different quantities wear the same name, and they must not be mixed:
 
-**Vol time** is the T in σ√T. It measures how much *trading* falls between two
-dates, because that is when prices move: a Saturday contributes no variance,
-and neither does Labor Day. The day-bar path defaults to the hybrid -- sessions
-where the calendar can vouch, ACT/365 past the horizon -- and stamps
-``name_for`` on every landed row. The live path is still ACT/365 until step 4;
-see ``docs/plans/trading-day-calendar.md``. This module makes the choice a
-passed object instead of a module constant, so it can be measured against the
-alternative and recorded per landed row.
+**Vol time** is the T in σ√T: how much *trading* falls between two dates. The
+day-bar path defaults to the hybrid -- sessions where the calendar can vouch,
+ACT/365 past the horizon -- and stamps ``name_for`` on every landed row. The
+live path is still ACT/365 (step 4 of ``docs/plans/trading-day-calendar.md``).
 
 **Money time** is the T in e^(−rT) and the tenor used to look up the Treasury
-curve. Interest accrues on weekends and holidays like every other day, so this
-is always ACT/365 and never a session count. :func:`discount_year_fraction` is
-the only spelling of it; converting one of those sites would both shorten the
-discount factor and read the wrong point off the curve, and neither error is
-visible in the output.
+curve. It is always ACT/365 and never a session count;
+:func:`discount_year_fraction` is the only spelling of it.
 
-On the day-bar path only the rate *tenor* is separate: ``term_structure`` and
-``surface`` read the curve at :func:`discount_year_fraction`, apart from the
-fit T. The discount *factor* still uses vol time. The Black-76 inversion
-(``term_structure._invert``, with ``S = F`` so ``q = r``) prices
-``e^(-rT) * Black(F, K, T)`` with the one T it is given, and that T is vol
-time. The relative price error is ``r * |T_vol - T_money|``: about 2e-4 at
-most at the short end, where a weekend makes the two differ most (Friday to
-a Monday expiry at r = 4.5%), and smaller further out. That is below the
-noise in a day-bar close, so it is accepted for now. On the live path the two are fully fused:
-``from_market.year_fraction`` feeds one value to both. Splitting that is its
-own change.
+The Black-76 inversion takes a single T, so on the day-bar path the discount
+*factor* still uses vol time; only the rate *tenor* is separate. The size of
+that error is in docs/decisions/vol-time-and-money-time.md.
 
-**Settlement side.** A date pair measures close to close, which is right for
-a PM-settled expiry (SPY, SPXW). An AM-settled one (SPX monthlies, VIX,
-VIXW) settles on a value fixed at the 09:30 open, so nothing after that
-open can move its payoff. Callers pass ``am_settled=True`` for those roots
-(:func:`is_am_settled` reads ``marketdata.opra.SETTLEMENT_ET``), and each
-convention stops at settlement in its own units: a session count leaves out
-the expiry-day session, ACT/365 leaves out the 6.5 hours from 09:30 to the
-16:00 close.
-
-The session rule is a simplification. A session in a close-to-close count
-also carries the overnight move into it, and an AM settlement still sees the
-overnight move into its opening print. A session count has no unit smaller
-than one session, so that part is dropped. The effect is that an AM row's T
-is a little too short, and the last day before an AM expiry has zero vol
-time and is skipped. A fractional overnight share would need an estimate
-that nothing in the repo records yet. ACT/365 counts hours, so it keeps the
-overnight and cuts only at the 09:30 settlement.
-
-The row stamp still names only the convention. The settlement side is fixed
-by the row's ``underlying``, so in a partition built with this rule
-``(daycount, underlying)`` says how ``t_years`` was counted. A new stamp
-value would break every reader that checks for the two known ones. Rows
-built before the rule existed counted the AM expiry session under the same
-stamps, so the AM roots' ``atm_term_structure`` and ``vol_surface`` history
-must be rebuilt rather than mixed.
+**Settlement side.** A date pair measures close to close. An AM-settled expiry
+(SPX monthlies, VIX, VIXW) is fixed at the 09:30 open, so callers pass
+``am_settled=True`` for those roots (:func:`is_am_settled`): a session count
+then leaves out the expiry-day session, and ACT/365 leaves out the 6.5 hours to
+the close. The last day before an AM expiry therefore has zero vol time. The
+row stamp names only the convention, because ``underlying`` fixes the side.
+See docs/decisions/settlement-and-half-days.md and, for the stamps,
+docs/decisions/hybrid-daycount-stamps.md.
 
 Not to be confused with ``GreeksConventions.trading_days`` in
-``pricing.conventions``: that 252 only rescales theta *output* units in
-``apply_conventions``. It has never touched a T that goes into a formula, and
-adopting a session count here would not change it.
+``pricing.conventions``: that 252 only rescales theta *output* units.
 """
 
 from __future__ import annotations
@@ -84,10 +49,8 @@ ROW_DAYCOUNTS = frozenset({"act/365", "bus/252"})
 # The regular open, ET. A root that settles at or before it is AM-settled.
 SESSION_OPEN_ET: tuple[int, int] = (9, 30)
 
-# What ACT/365 leaves out for an AM settlement, in days: the 09:30 settlement
-# is 6.5 hours before the 16:00 close that a date-pair count runs to. Calendar
-# time treats every hour alike, so it is cut at the settlement instant, which
-# is also where the live path's ACT/365 (``from_market.year_fraction``) stops.
+# What ACT/365 leaves out for an AM settlement, in days: 09:30 is 6.5 hours
+# before the 16:00 close that a date-pair count runs to.
 AM_SETTLEMENT_CUT_DAYS = 6.5 / 24.0
 
 
@@ -138,12 +101,8 @@ class CalendarDays:
     """ACT/365 -- calendar days to expiry over 365.
 
     Less :data:`AM_SETTLEMENT_CUT_DAYS` for an AM settlement, except on a
-    same-day expiry, which stays at zero as it does for a PM one.
-
-    Kept selectable so the backtester can re-run history under either
-    convention. The day-bar default is the hybrid; this is still what the
-    hybrid falls back to past the calendar horizon, and what the live path
-    uses until step 4.
+    same-day expiry, which stays at zero as it does for a PM one. This is what
+    the hybrid falls back to past the calendar horizon.
     """
 
     name: str = "act/365"
@@ -165,10 +124,8 @@ class TradingSessions:
     ``(start, end)`` instead for an AM settlement: the expiry session opens
     at the settlement, so it is not counted.
 
-    Used inside :class:`HybridSessions`. On its own it raises rather than
-    guessing for a date its calendar cannot vouch for, which includes every
-    expiry past the vendor's upcoming-holiday horizon -- that is why the
-    default is the hybrid, not this convention by itself.
+    Raises for a date its calendar cannot vouch for, which includes every
+    expiry past the vendor's holiday list; :class:`HybridSessions` handles that.
     """
 
     calendar: SessionCalendar
@@ -190,29 +147,15 @@ ACT_365 = CalendarDays()
 class HybridSessions:
     """Sessions where the calendar can vouch for the span, ACT/365 beyond it.
 
-    A strict session count refuses every expiry past the vendor's upcoming
-    holiday window, which archive-wide is 3.7% of ``atm_term_structure`` rows
-    and 4.4% of ``vol_surface`` rows -- and **none** of the 5-45 DTE book, whose
-    expiries are always inside the horizon. Refusing to price the LEAPS tail
-    rather than pricing it on the convention it already had is the worse trade,
-    so the tail keeps ACT/365.
+    The holiday horizon advances every time ``holidays_sync`` runs, so a span
+    that falls back today may resolve to sessions on a later rebuild. That is
+    why rows stamp :meth:`name_for` and never this convention's own ``name``.
 
-    The cost is that this convention is not a property of the pair alone: the
-    horizon advances every time ``holidays_sync`` runs, so a span that falls
-    back today may resolve to sessions on a later rebuild. That is precisely
-    why rows stamp :meth:`name_for` rather than the convention's own ``name`` --
-    an unstamped row would make the two indistinguishable, which is the silent
-    archive mixing this whole change is trying to avoid.
-
-    The fallback covers the horizon only. :class:`CalendarRangeError` also
-    means a weekday the calendar should have answered: a key missing
-    *inside* attested history (corrupted coverage), or a weekday stranded
-    *between* attested history and the forward window (a sync job that has
-    stopped running). Both strike the short end, where a one-session error
-    in T is largest. Swallowing either would downgrade the 5-45 DTE book to
-    ACT/365 and call it a normal day, so those holes are re-raised: the one
-    refusal ``SessionCalendar`` makes that nothing here should be able to
-    paper over.
+    The fallback covers the horizon only. A hole *inside* the calendar (a
+    missing weekday in attested history, or one between it and the forward
+    window) means a broken sync, so that :class:`CalendarRangeError` is
+    re-raised. Never swallow it: it hits the short end, where one session
+    matters most. See docs/decisions/hybrid-daycount-stamps.md.
     """
 
     sessions: TradingSessions
@@ -222,17 +165,9 @@ class HybridSessions:
     def _spans_coverage_hole(self, start: date, end: date) -> bool:
         """True when ``(start, end]`` contains a weekday the calendar should have answered.
 
-        Two shapes, neither a shape of the book:
-
-        * an interior hole -- a weekday inside attested history missing from
-          the map.
-        * a stale gap -- a weekday after attested history and before the
-          forward window opens.
-
-        Only a *weekday* counts: the healthy Saturday between the Saturday
-        and Sunday jobs needs no coverage and must not strand the LEAPS tail
-        that happens to span it. Before-history and after-horizon misses are
-        the fallback, not this.
+        Either a weekday missing from attested history, or one after it and
+        before the forward window opens. Only a *weekday* counts. A miss before
+        history or after the horizon is the fallback, not this.
         """
         calendar = self.sessions.calendar
         if not calendar.sessions:
@@ -258,9 +193,8 @@ class HybridSessions:
             return (self.sessions.year_fraction(start, end, am_settled=am_settled),
                     self.sessions.name)
         except CalendarRangeError:
-            # Scan only the days the session count asked about. For an AM
-            # expiry the expiry date is not one of them, so a hole on it is
-            # no reason to refuse.
+            # Scan only the days the session count asked about: for an AM expiry
+            # the expiry date is not one of them.
             if self._spans_coverage_hole(start, _last_counted_day(start, end, am_settled)):
                 raise
             return (self.fallback.year_fraction(start, end, am_settled=am_settled),

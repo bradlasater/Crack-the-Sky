@@ -1,131 +1,44 @@
 """SVI smile fit per (date, root, expiry): the strike dimension.
 
-``pricing.term_structure`` reduces the chain to the ATM curve -- one row per
-(date, root, expiry). This module adds the strike dimension on top of it: a
-raw-SVI (Gatheral) fit of total implied variance ``w(k) = iv^2 * T`` against
-log-moneyness ``k = ln(K / F)`` for every expiry with enough quoting strikes,
+A raw-SVI (Gatheral) fit of total implied variance ``w(k) = iv^2 * T`` against
+log-moneyness ``k = ln(K / F)`` for every expiry with enough strikes::
+
+    w(k) = a + b(rho(k-m) + sqrt((k-m)^2 + sigma^2))
+
 and a :class:`Surface` that evaluates the fitted slices at any ``(K, T)``.
 
-**Same data, same forward, same inversion.** The chain is each contract's last
-trade in the hour before the close (``pricing/closing_marks.py``), read through
-the same helpers the ATM curve uses (``closing_forwards``,
-:func:`pricing.term_structure.bars_to_chain` and the Black-76 inversion of
-``term_structure._invert``), so a slice and its ATM row are built from
-identical prices and an identical F. ``vol(K_atm, T)`` and
-``atm_term_structure.atm_iv`` agreeing is then a cross-check between two
-datasets, not a calibration target. The surface sits *alongside* the ATM
-curve; nothing here replaces it.
+**Input.** The same prices, forward and inversion as the ATM curve
+(``pricing.term_structure``), so ``vol(K_atm, T)`` against
+``atm_term_structure.atm_iv`` is a cross-check between two datasets. Only OTM
+strikes are used: calls above F, puts below. SPX and SPXW only, because the fit
+path is European end to end.
 
-**SPX/SPXW only.** SPY strikes are American and invert under the wrong
-exercise boundary with a European solver, so they are refused here. The
-American inverter exists (``pricing.iv.implied_vol_american``), but the fit
-path in this module is European end to end; an SPY smile is follow-up, not a
-flag. VIX options are on the VX future and their smiles are a different
-modelling question.
+**Arbitrage rules.** Every slice that lands passes both, near its data:
 
-**OTM strikes only.** Calls above F, puts below. OTM options are the liquid
-half of the chain and their price is nearly all time value, which is what an
-IV inversion needs; a deep-ITM price is mostly a bond.
+* butterfly: ``g(k) >= 0`` up to ``G_PAD_SD`` standard deviations past its
+  strikes;
+* calendar: ``w`` does not fall below any earlier slice where both have strikes.
 
-**Near-worthless closes are dropped before fitting.** An OTM close *is* time
-value, and one at or below ``MIN_TIME_VALUE_FRAC`` of the forward -- a few
-ticks at index scale -- inverts to an IV dominated by the tick size rather
-than by the market. On real sessions those wing prints drag an unconstrained
-fit onto its parameter bounds. The floor scales with F, so it
-is deterministic, data-derived, and unit-free; an expiry left with fewer than
-MIN_STRIKES strikes after filtering is skipped, same as a thin chain.
-
-**The fit.** Raw SVI, ``w(k) = a + b(rho(k-m) + sqrt((k-m)^2 + sigma^2))``,
-with ``scipy.optimize.least_squares`` over the five parameters. The domain
-constraint for non-negative total variance, ``a + b*sigma*sqrt(1-rho^2) >= 0``
-(that expression *is* the minimum of the curve), is enforced exactly by
-fitting that minimum ``w0`` in place of ``a`` under the box bound ``w0 >= 0``
-and recovering ``a`` afterwards. ``m`` is additionally bounded to the quoted
-strikes: outside them the smile's center is unidentifiable, and a free ``m``
-is what lets the optimizer escape to a spurious positive-``rho`` basin whose
-extrapolated wing prices negative density (the 2026-09-28 SPXW near-dates).
-The seed is deterministic and data-derived
--- minimum observed w, ATM k for m, wing slopes for b, rho = -0.5, sigma =
-0.1 -- so refitting the same slice reproduces the same parameters. The
-evaluation budget is raised to ``MAX_NFEV`` because real chains exhaust
-scipy's default (500 evals for five parameters) long before the tight
-tolerances are met; observed converged fits need ~1200 (issue #46).
-
-**The butterfly guard is enforced inside the fit, not only after it.** The
-unconstrained least-squares fit runs first and is accepted unchanged when it
-is arbitrage-clean. When it violates -- on real chains the violation sits in
-the padded wing past the last quoted strike, where no data constrains the
-curve -- the slice is refit by SLSQP minimising the *same* sum of squared
-residuals subject to ``g(k) >= G_REPAIR_MARGIN`` on the guard grid as a hard
-constraint. Each seed (the unconstrained optimum, then the data-derived
-seed) is first projected onto the feasible region along the segment toward
-the flat slice -- ``b = 0`` has ``g == 1`` everywhere, so a feasible point
-always exists on that segment -- because SLSQP started infeasible slides to
-the degenerate flat slice instead of the good feasible fit next to the data.
-The feasible candidate with the lower cost wins.
-
-**How far past the strikes.** The guard grid pads each slice's strike range
-by three of its own standard deviations (``sqrt`` of its smallest observed
-total variance), capped at 1.0 in ``k``. A flat 1.0 checked a 3-day expiry
-dozens of standard deviations past any price, and rejected smiles whose only
-arbitrage was in that extrapolation (docs/plans/surface-coverage.md, fix F);
-the cap keeps a long-dated slice's check where it was. Nothing is promised
-further out than the pad.
-
-**Between the grid points too.** The check evaluates g on the ``K_STEP``
-lattice over that range, then minimises it between the neighbours of every
-local minimum, so a negative-density band narrower than the spacing is
-still found. A fixed 201 points under the flat pad sat ~0.011 apart and let
-675 landed slices through with negative density inside their own strikes
-(docs/plans/surface-coverage.md, finding 8, fix H).
-
-**The calendar guard is chained through the build the same way.** Real day
-bars carry small genuine calendar inversions -- the raw ATM curve itself
-crosses on these sessions -- so the build fits slices in expiry order and a
-slice whose unconstrained fit dips below an earlier slice's total variance
-is refit with ``w(k) >= w_floor(k)`` as a second hard constraint. Both the
-constraint and the :class:`Surface` guard compare two slices only where both
-were fit to prices -- the overlap of their strike ranges -- and compare every
-pair, not only neighbours. They used to compare neighbours on the union of
-every expiry's range, which the LEAPS set, so short expiries were judged far
-out in extrapolated wings: 97% of the 190 calendar rejections measured on
-2026-09-26 sat at ``|k| > 0.5`` (docs/plans/surface-coverage.md, finding 3). The surface therefore makes no
-calendar promise in a wing no price was observed in.
-
-**Repairs must still explain the slice.** A constrained refit is accepted
-only while its rms stays within ``REPAIR_MAX_REL_RMS`` of the mean total
-variance; past that the arbitrage is in the data, not in wing noise, and
-repairing would be fabrication. A slice that still violates after the
-constrained refit -- or whose only feasible refits are rejected by that bound
--- raises :class:`SurfaceArbitrageError` via the unchanged post-fit guards
-(per-slice butterfly in :func:`fit_slice`, cross-slice calendar in
-:class:`Surface`): a genuinely broken smile, not noise. Fail-loud is kept;
-what changed is that noise is repaired, not fatal.
-
-**A slice that cannot be fit is dropped, not the root.** The build catches a
-slice's failure -- no convergence, butterfly arbitrage even after repair, or
-a calendar floor it cannot clear -- records it on :attr:`Surface.dropped`
-and continues the chain from the slices it kept, so everything that lands
-passed the same guards. A root that keeps no slice still raises. The job
-logs each drop and ``coverage_audit`` WARNs on one inside the book
-(docs/plans/surface-coverage.md, fix C).
+A fit that breaks a rule is refit with both as hard constraints
+(:func:`_repair_fit`). A slice that still fails is dropped and recorded on
+:attr:`Surface.dropped`; a root that keeps no slice raises. Nothing is promised
+about strikes further out than the prices reach.
 
 **Evaluation.** :meth:`Surface.vol` interpolates *linearly in total variance*
-between the bracketing expiries -- the arb-preserving choice -- each slice at
-its own forward's log-moneyness, and holds the nearest slice flat outside the
-fitted term range. On a fitted expiry's own T it returns that slice exactly.
+between the bracketing expiries, each slice at its own forward's log-moneyness,
+and holds the nearest slice flat outside the fitted term range. On a fitted
+expiry's own T it returns that slice exactly.
+
+**Reading back.** :func:`load_surface` / :meth:`Surface.from_rows` read the
+landed parameters; consumers must not refit. Every row stamps ``daycount``, the
+vol-time convention of its ``t_years``, and ``blas_threads``, the thread pin the
+fit ran under (null when unpinned), because the optimum moves with the count.
+
+The reasons and the measurements are in docs/decisions/svi-fit-and-arbitrage.md.
 
 Run: ``python -m pricing.surface [--date YYYY-MM-DD] [--underlying SPX,SPXW]``
-(default date: the previous trading day). Scheduled Tue–Sat 12:15 ET as
-``massive-surface`` (after ``term_structure`` at 12:00, before
-``coverage_audit`` at 12:30). For the archive, use ``scripts/build_surface.py``.
-:func:`load_surface` / :meth:`Surface.from_rows` read the landed
-``vol_surface`` parameters back; consumers must not refit.
-Every landed row stamps two provenance facts beside the parameters:
-``daycount``, the vol-time convention that produced its ``t_years``, and
-``blas_threads``, the BLAS thread pin the fit ran under (null when unpinned)
--- the optimum moves with the thread count, so a rebuild is diffable and a
-backtest reproducible only while both are recorded.
+(default date: the previous trading day). For the archive, use
+``scripts/build_surface.py``.
 """
 
 from __future__ import annotations
@@ -150,20 +63,19 @@ from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.common.rates import load_session_curve
 from ingest.jobs import parse_underlyings
-from pricing.closing_marks import SRC, closing_forwards, read_closing_marks
+from pricing.closing_marks import SRC, read_closing_marks
 from pricing.daycount import (
     DEFAULT_DAYCOUNT,
     DayCount,
     DayCountStampError,
-    discount_year_fraction,
     hybrid_for,
-    is_am_settled,
     require_daycount_stamps,
 )
 from pricing.term_structure import (
     _invert,
     _legs_by_expiry,
     bars_to_chain,
+    expiry_terms,
 )
 
 JOB = "surface"
@@ -176,34 +88,17 @@ SURFACE_ROOTS = ("SPX", "SPXW")
 # Five SVI parameters want at least five points.
 MIN_STRIKES = 5
 
-# Real chains exhaust scipy's default least_squares budget (500 evals for
-# five parameters) before the tight tolerances are met; converged retries
-# need ~1200 (issue #46). The tolerances stay at 1e-12 -- the flat-slice
-# contract (b driven onto its zero bound) depends on them.
+# Real chains need ~1200 evals; scipy's default is 500. Keep the tolerances at
+# 1e-12: a flat slice must drive b onto its zero bound.
 MAX_NFEV = 5000
 
-# Pre-filter floor: an OTM close at or below this fraction of the forward is
-# within a few ticks of worthless, and its IV inversion is tick-dominated
-# noise (see the module docstring). 3e-5 is ~$0.23 at F ~ 7700.
+# An OTM close at or below this fraction of the forward is dropped before the
+# fit: the tick size dominates its IV. 3e-5 is ~$0.23 at F ~ 7700.
 MIN_TIME_VALUE_FRAC = 3e-5
 
-# Butterfly guard grid: g(k) is checked past the quoted strikes by
-# G_PAD_SD of the slice's own standard deviations -- sqrt of its smallest
-# observed total variance -- and never further than G_PAD. A flat pad of 1.0
-# in k was, for a 3-day expiry, a check out to strikes at 32% and 286% of the
-# forward, dozens of standard deviations past any price; 83 of the 95 SPXW
-# butterfly failures measured on 2026-09-26 had no arbitrage inside their
-# strikes at all (docs/plans/surface-coverage.md, finding 6, fix F). Capping
-# at the old pad means this can only narrow the check, never widen it.
-#
-# The grid is the K_STEP lattice over that range, not a fixed point count,
-# and the guard then minimises g between lattice points around each local
-# minimum (_min_g). A fixed 201 points spaced ~0.011 apart under the flat
-# pad, and stepped over negative-density bands about 0.01 wide: 675 landed
-# slices, 633 of them inside the book, price a negative density inside their
-# own strikes (docs/plans/surface-coverage.md, finding 8, fix H). No lattice
-# alone closes it -- the last misses are near-tangent dips ~0.001 wide -- so
-# the refinement is what makes the check exact.
+# g(k) is checked past the strikes by G_PAD_SD of the slice's own standard
+# deviations, and never further than G_PAD. The check also minimises g between
+# the K_STEP lattice points, because a dip can be narrower than any fixed step.
 G_PAD = 1.0
 G_PAD_SD = 3.0
 G_TOL = 1e-8
@@ -211,23 +106,14 @@ G_TOL = 1e-8
 # guard's G_TOL check afterwards passes comfortably.
 G_REPAIR_MARGIN = 1e-6
 CAL_TOL = 1e-10
-# The calendar floor and the calendar guard evaluate total variance only at
-# multiples of this step in k. Sharing one lattice is what makes them agree:
-# a slice fit to clear the floor at a set of points is then checked at
-# exactly those points. Sampling the two on different grids finds hairline
-# crossings between one grid's points that the other never constrained --
-# on 2026-09-26 that was 1,106 of the 1,346 landed root-surfaces, with drops
-# of 1e-7 to 6e-6 in total variance. 0.0025 in k is about a tenth of a
-# 1-day expiry's standard deviation, and puts ~900 points across the widest
-# SPXW session.
+# The calendar floor (in the fit) and the calendar guard (after it) must use the
+# same points, multiples of this step in k. On two different grids the guard
+# finds hairline crossings that the fit never constrained.
 K_STEP = 0.0025
 
-# A repair is accepted only when it still explains the slice: rms within this
-# multiple of the mean total variance. Past it, the arbitrage is in the data
-# itself, not in wing noise -- the repair would be fabrication, so the guards
-# raise instead. Real-session repairs land under 0.12 (issue #46); a smile
-# whose data is itself arbitrageable (the calendar test's flat 0.30 vs 0.10
-# slices) needs ~1.2 and is rejected.
+# A repair is kept only while its rms is within this multiple of the mean total
+# variance. Past it the arbitrage is in the data, and a repair would invent a
+# smile. Real repairs land under 0.12.
 REPAIR_MAX_REL_RMS = 0.5
 # How many times a constrained refit that ends with g dipping between its
 # constrained points adds the dip and resumes (see _repair_fit).
@@ -241,28 +127,10 @@ class SurfaceError(RuntimeError):
 def blas_thread_pin() -> int | None:
     """The BLAS thread count this process is pinned to, or None when unpinned.
 
-    The SVI fit is a least-squares solve whose optimum moves with the thread
-    count (scripts/cronjob.sh has the measurement), so a landed row is only
-    reproducible -- across a rebuild or a hardware change -- if the count it
-    was fit under is recorded with it. Both writers pin: cronjob.sh for the
-    scheduled job, scripts/build_surface.py for the archive rebuild, and both
-    leave a deliberate override in place, so the value here is whatever the
-    fit actually runs under, not a constant. OPENBLAS_NUM_THREADS is the var
-    that reaches the solver on this box; the other BLAS flavours are pinned
-    to the same value alongside it. A run without the pin records null rather
-    than guessing, because an unstamped fit is honestly not reproducible.
-
-    Why reading the environment here is the loaded count, not a stale copy of
-    it: OpenBLAS reads the var once at load, and both writers are fresh
-    processes whose environment is fixed before numpy loads -- cronjob.sh
-    exports the pin in the shell that execs the job, and build_surface.py sets
-    it above the pricing import (tests/test_thread_pin.py pins that ordering
-    and runs the stamp end-to-end in a subprocess). Nothing in the repo
-    mutates these vars in-process afterwards; a caller that did would break
-    the stamp, which is why the contract lives in a test. Querying the loaded
-    backend instead (threadpoolctl) is not available -- it is not a
-    dependency, and ctypes on whatever BLAS numpy happened to load is more
-    fragile than the contract it would replace.
+    A landed row can be reproduced only with the count it was fit under, so it is
+    stamped. Reading the environment is correct because both writers
+    (cronjob.sh and build_surface.py) set it before numpy loads. Never change
+    these vars in-process afterwards. See docs/decisions/blas-thread-pin.md.
     """
     raw = os.environ.get("OPENBLAS_NUM_THREADS")
     return int(raw) if raw else None
@@ -310,18 +178,10 @@ def _calendar_floor(
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Where a new slice must clear the slices before it, and by how much.
 
-    The calendar condition -- total variance non-decreasing in T at fixed k --
-    is only enforced where both slices were fit to prices. For each
-    ``K_STEP`` lattice point in the new slice's own strike range, the floor is the highest total variance
-    of any earlier slice whose strikes also reach that point; points no
-    earlier slice covers carry no constraint and are dropped. Returns
+    For each ``K_STEP`` lattice point in the new slice's own strike range, the
+    floor is the highest total variance of any earlier slice whose strikes also
+    reach that point. Points no earlier slice covers are dropped. Returns
     ``(grid, w_floor)``, or None when no earlier slice overlaps at all.
-
-    This replaced a floor on the union of every expiry's range, evaluated off
-    the predecessor alone (docs/plans/surface-coverage.md, fix B): that grid
-    is set by the LEAPS, so a short expiry was held to its predecessor's
-    extrapolated wing far past either one's data, and a middle slice could
-    not vouch for two slices that overlap where it does not.
     """
     grid = _lattice(k_lo, k_hi)
     floor = np.full(grid.shape, -np.inf)
@@ -340,10 +200,8 @@ def _calendar_floor(
 def _check_floor(sl: Any, grid: np.ndarray, w_floor: np.ndarray) -> None:
     """SurfaceArbitrageError when a fitted slice dips below its calendar floor.
 
-    The same comparison :class:`Surface` makes afterwards, on the same lattice
-    points, made here so the build can drop the one slice rather than the
-    root. Reachable when the constrained refit could not clear the floor
-    within ``REPAIR_MAX_REL_RMS``: the crossing is in the data.
+    The same comparison as :class:`Surface` makes afterwards, made here so the
+    build can drop the one slice and not the root.
     """
     diff = _svi_w(grid, sl.a, sl.b, sl.rho, sl.m, sl.sigma) - w_floor
     i = int(np.argmin(diff))
@@ -408,11 +266,27 @@ def _min_g_svi(grid: np.ndarray, a: float, b: float, rho: float, m: float, sigma
     return _argmin_g_svi(grid, a, b, rho, m, sigma)[0]
 
 
+def _raw_params(p: np.ndarray) -> tuple[float, float, float, float, float]:
+    """Fit parameters ``(w0, b, rho, m, sigma)`` as raw SVI ``(a, b, rho, m, sigma)``."""
+    w0, b, rho, m, sigma = (float(v) for v in p)
+    return w0 - b * sigma * math.sqrt(1.0 - rho * rho), b, rho, m, sigma
+
+
 def _min_g(grid: np.ndarray, p: np.ndarray) -> float:
     """:func:`_min_g_svi` for fit parameters (w0, b, rho, m, sigma)."""
-    w0, b, rho, m, sigma = (float(v) for v in p)
-    a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-    return _min_g_svi(grid, a, b, rho, m, sigma)
+    return _min_g_svi(grid, *_raw_params(p))
+
+
+def _clears_guards(
+    p: np.ndarray, grid: np.ndarray, w_floor: np.ndarray | None,
+    cal_grid: np.ndarray | None, min_g: float, min_cal: float,
+) -> bool:
+    """True when ``g >= min_g`` on ``grid`` and ``w - w_floor >= min_cal`` on ``cal_grid``."""
+    if _min_g(grid, p) < min_g:
+        return False
+    return w_floor is None or not (
+        float(np.min(_svi_w(cal_grid, *_raw_params(p)) - w_floor)) < min_cal
+    )
 
 
 def _check_butterfly(
@@ -457,43 +331,27 @@ def _project_to_feasible(
 ) -> np.ndarray:
     """Nearest point on the p0-to-flat segment that clears the guard margins.
 
-    The flat slice (b = 0) has ``g == 1`` everywhere, and at a level above the
-    calendar floor plus the margin it clears both guards, so some point of the
-    segment qualifies; the scan keeps the one closest to p0, i.e. the most
-    data-faithful feasible start. The one exception -- a calendar floor
-    peaking within the margin of the w0 box bound, where no flat seed is
-    feasible -- raises :class:`SurfaceArbitrageError` rather than returning an
-    infeasible start. SLSQP needs this: started infeasible it slides to the
-    degenerate flat slice rather than the good feasible fit next to the data.
-    Deterministic, like the seed itself.
+    SLSQP needs a feasible start; from an infeasible one it slides to the flat
+    slice. The flat slice (b = 0) has ``g == 1`` everywhere, and above the
+    calendar floor it clears both guards, so some point of the segment
+    qualifies. The exception is a floor that peaks within the margin of the w0
+    bound: that raises :class:`SurfaceArbitrageError`.
     """
     level = float(np.mean(ws))
     if w_floor is not None:
-        # The anchor must clear the floor by the margin, not sit on it: at
-        # exactly max(w_floor) the calendar difference is 0 there, and ok()
-        # requires the margin so the seed starts strictly feasible rather
-        # than on the constraint boundary.
+        # Clear the floor by the margin, not only touch it, because ok() asks
+        # for the margin.
         level = max(level, float(np.max(w_floor)) + 2 * G_REPAIR_MARGIN)
     flat = np.clip(np.array([level, 0.0, 0.0, 0.0, 0.1]), lower, upper)
 
     def ok(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < G_REPAIR_MARGIN:
-            return False
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < G_REPAIR_MARGIN:
-                return False
-        return True
+        return _clears_guards(p, grid, w_floor, cal_grid, G_REPAIR_MARGIN, G_REPAIR_MARGIN)
 
     if ok(p0):
         return p0
     if not ok(flat):
-        # Reachable only when the calendar floor's maximum is within the
-        # margin of the w0 box bound: the flat slice has the highest minimum
-        # variance on the segment (any b > 0 dips below its w0), so no seed
-        # on it is feasible either. Fail loudly rather than hand SLSQP the
-        # infeasible start this projection exists to avoid.
+        # The flat slice has the highest minimum variance on the segment, so no
+        # other point on it is feasible either.
         raise SurfaceArbitrageError(
             f"calendar floor peaks at {float(np.max(w_floor)):.6g}, within the "
             f"repair margin of the w0 bound {upper[0]:g}: no feasible seed exists"
@@ -514,21 +372,15 @@ def _repair_fit(
 
     Butterfly: g(k) >= G_REPAIR_MARGIN on this slice's padded guard grid.
     Calendar (when the build path chains earlier slices): w(k) >= w_floor(k)
-    on ``cal_grid``, the points of this slice's strike range that an earlier
-    slice's strikes also reach (:func:`_calendar_floor`). Runs SLSQP (analytic objective
-    Jacobian, 3-point finite-difference constraint Jacobian) from the
-    feasibility-projected unconstrained optimum and the feasibility-projected
-    data seed, and keeps the feasible candidate with the lower cost. Returns
-    None when neither run reaches feasibility -- :func:`fit_slice` then lets
-    the post-fit guards raise.
+    on ``cal_grid`` (:func:`_calendar_floor`). Runs SLSQP from the unconstrained
+    optimum and from the data seed, each projected onto the feasible region, and
+    keeps the feasible candidate with the lower cost. Returns None when neither
+    run is feasible; :func:`fit_slice` then lets its guards raise.
 
-    SLSQP constrains g only at the grid's points, and the guard checks it
-    between them too, so a run can end clear at every point with a dip in
-    between. Each run is therefore an exchange loop: the worst dip's location
-    joins the constrained points, with a dense patch around it, and the run
-    resumes from its projection, up to ``REPAIR_EXCHANGES`` times. Of the 138 SPXW book slices dropped for
-    butterfly arbitrage on 2026-09-27, 62 were exactly this
-    (docs/plans/surface-coverage.md, finding 9).
+    SLSQP constrains g only at the grid's points, so a run can end with a dip
+    between them. Each run is therefore an exchange loop: the dip joins the
+    constrained points, with a dense patch around it, and the run resumes from
+    its projection, up to ``REPAIR_EXCHANGES`` times.
     """
     def objective(p: np.ndarray) -> float:
         r = residuals(p)
@@ -539,36 +391,18 @@ def _repair_fit(
 
     def guard_on(points: np.ndarray) -> NonlinearConstraint:
         def constraint(p: np.ndarray) -> np.ndarray:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            parts = [_g(points, a, b, rho, m, sigma)]
+            raw = _raw_params(p)
+            parts = [_g(points, *raw)]
             if w_floor is not None:
-                parts.append(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)
+                parts.append(_svi_w(cal_grid, *raw) - w_floor)
             return np.concatenate(parts)
 
-        # The margin applies to the butterfly rows only. Calendar rows need
-        # just w >= w_prev: broadcasting the margin to them would
-        # cumulatively lift total variance across chained repairs and can
-        # push an otherwise clean repair past the relative-RMS bound.
+        # The margin is for the butterfly rows only. On the calendar rows it
+        # would lift total variance a little more with every chained repair.
         lb = np.full(len(points), G_REPAIR_MARGIN)
         if w_floor is not None:
             lb = np.concatenate([lb, np.zeros(len(cal_grid))])
         return NonlinearConstraint(constraint, lb, np.inf, jac="3-point")
-
-    def dip(p: np.ndarray) -> float:
-        w0, b, rho, m, sigma = (float(v) for v in p)
-        a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-        return _argmin_g_svi(grid, a, b, rho, m, sigma)[1]
-
-    def feasible(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < -G_TOL:
-            return False
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < -CAL_TOL:
-                return False
-        return True
 
     candidates: list[tuple[float, np.ndarray]] = []
     for start in (x0, seed):
@@ -581,14 +415,14 @@ def _repair_fit(
                 method="SLSQP", jac=objective_jac, bounds=Bounds(lower, upper),
                 constraints=[guard_on(points)], options={"ftol": 1e-12, "maxiter": 1000},
             )
-            if feasible(res.x):
+            if _clears_guards(res.x, grid, w_floor, cal_grid, -G_TOL, -CAL_TOL):
                 candidates.append((objective(res.x), res.x))
                 break
             if _min_g(points, res.x) >= G_REPAIR_MARGIN / 2 and w_floor is not None:
                 break  # a calendar shortfall, which more butterfly points cannot fix
             # A patch around the dip, not the one point: a narrow dip pinned
             # at one point moves to the next gap, and the loop cycles.
-            k = dip(res.x)
+            k = _argmin_g_svi(grid, *_raw_params(res.x))[1]
             patch = k + np.linspace(-K_STEP, K_STEP, 21)
             points = np.union1d(points, patch[(patch >= grid[0]) & (patch <= grid[-1])])
             p = res.x
@@ -623,15 +457,10 @@ def fit_slice(
     MIN_STRIKES points or a solver failure, and :class:`SurfaceArbitrageError`
     when even the arbitrage-constrained refit prices a negative density.
 
-    The build path chains slices in expiry order and passes ``cal_grid`` with
-    ``w_floor``, the total variance the slice must clear at each of those
-    points (:func:`_calendar_floor`: the earlier slices, where their data
-    overlaps this one's), so a slice whose fit dips below them is refit under
-    that constraint too. ``floor`` -- one slice with the five SVI attributes,
-    evaluated on ``cal_grid`` -- is the older single-predecessor form, kept
-    for callers that have exactly one. Standalone callers (no floor) get the
-    butterfly guard only; the calendar backstop lives in :class:`Surface`
-    either way.
+    The build passes ``cal_grid`` with ``w_floor``, the total variance the slice
+    must clear at each of those points (:func:`_calendar_floor`). ``floor`` --
+    one slice, evaluated on ``cal_grid`` -- is the older form, for callers that
+    have exactly one predecessor. Without either, only the butterfly rule holds.
     """
     ks = np.asarray(ks, dtype=float)
     ws = np.asarray(ws, dtype=float)
@@ -649,9 +478,9 @@ def fit_slice(
     ks = ks[order]
     ws = ws[order]
 
-    # Deterministic, data-derived seed: a refit of the same slice reproduces
-    # the same parameters. The wing slopes give b -- asymptotically dw/dk is
-    # b(1+rho) on the right and -b(1-rho) on the left, so (right-left)/2 = b.
+    # The seed comes from the data, so a refit gives the same parameters. The
+    # wing slopes give b: asymptotically dw/dk is b(1+rho) on the right and
+    # -b(1-rho) on the left, so (right-left)/2 = b.
     left = float((ws[1] - ws[0]) / (ks[1] - ks[0]))
     right = float((ws[-1] - ws[-2]) / (ks[-1] - ks[-2]))
     seed = np.array([
@@ -661,22 +490,16 @@ def fit_slice(
         float(ks[np.argmin(np.abs(ks))]),  # m at the strike nearest F
         0.1,                               # sigma
     ])
-    # m is bounded to the quoted strikes: outside them it is unidentifiable
-    # extrapolation, and a free m is where the spurious basin lives -- the
-    # 2026-09-28 SPXW near-dates had the unconstrained fit park m at +0.82
-    # with rho pinned at +0.98, a fit as good in-range as the sane smile but
-    # with a wing that prices negative density, and the repair machinery then
-    # accepted the same shape for the prior slice, whose inflated wing became
-    # an unsatisfiable calendar floor for the next.
+    # Keep m inside the quoted strikes. A free m can escape to a fit that is good
+    # in range but has a wing with negative density.
     lower = np.array([0.0, 0.0, -0.999, float(ks[0]), 1e-4])
     upper = np.array([10.0, 10.0, 0.999, float(ks[-1]), 5.0])
     seed = np.clip(seed, lower, upper)
 
     def residuals(p: np.ndarray) -> np.ndarray:
         w0, b, rho, m, sigma = p
-        # Fit w0 = a + b*sigma*sqrt(1-rho^2) -- the minimum of w(k) -- in
-        # place of a, so the domain constraint w(k) >= 0 for all k is exactly
-        # the box bound w0 >= 0 rather than a penalty a solver can slip past.
+        # w0, the minimum of w(k), stands in for a, so "w(k) >= 0 for all k" is
+        # exactly the box bound w0 >= 0.
         a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
         return _svi_w(ks, a, b, rho, m, sigma) - ws
 
@@ -699,24 +522,9 @@ def fit_slice(
     if cal_grid is None:
         w_floor = None
 
-    def violates(p: np.ndarray) -> bool:
-        if _min_g(grid, p) < -G_TOL:
-            return True
-        if w_floor is not None:
-            w0, b, rho, m, sigma = (float(v) for v in p)
-            a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
-            if float(np.min(_svi_w(cal_grid, a, b, rho, m, sigma) - w_floor)) < -CAL_TOL:
-                return True
-        return False
-
-    if violates(x):
-        # The unconstrained optimum is arbitrageable -- on real chains this is
-        # wing noise (the violation sits past the last quoted strike, where no
-        # data constrains the curve) or a small calendar crossing the prices
-        # themselves carry. Refit under the guards as hard constraints rather
-        # than failing the slice outright, and keep the repair only while it
-        # still explains the slice (REPAIR_MAX_REL_RMS): past that, the
-        # arbitrage is genuine and the guards below raise.
+    if not _clears_guards(x, grid, w_floor, cal_grid, -G_TOL, -CAL_TOL):
+        # Refit under both rules. Keep the repair only while it still explains
+        # the slice; otherwise the guards below raise.
         repaired = _repair_fit(ks, ws, residuals, grid, lower, upper, seed, x,
                                w_floor, cal_grid)
         if repaired is not None:
@@ -724,11 +532,8 @@ def fit_slice(
             if r <= REPAIR_MAX_REL_RMS * float(np.mean(ws)):
                 x = repaired
 
-    w0, b, rho, m, sigma = (float(v) for v in x)
-    a = w0 - b * sigma * math.sqrt(1.0 - rho * rho)
+    a, b, rho, m, sigma = _raw_params(x)
     rms = float(np.sqrt(np.mean(residuals(x) ** 2)))
-    # The guard still raises after the fit -- the loud backstop for a slice
-    # the constrained refit could not repair either.
     min_g = _check_butterfly(a, b, rho, m, sigma, float(ks[0]), float(ks[-1]), pad)
     return SliceFit(a=a, b=b, rho=rho, m=m, sigma=sigma, rms_error=rms, min_g=min_g)
 
@@ -794,22 +599,16 @@ class Surface:
         self.date = d.isoformat()
         self.underlying = underlying
         self.slices = sorted(slices, key=lambda s: s.t_years)
-        # The build's record of expiries it could not fit (fix C); a surface
-        # read back from the warehouse has none, since only kept slices land.
+        # A surface read back from the warehouse has none: only kept slices land.
         self.dropped = tuple(dropped)
         self._check_calendar()
 
     def _check_calendar(self) -> None:
         """Total variance non-decreasing in T wherever two slices both have data.
 
-        Every pair is compared at the ``K_STEP`` lattice points in the overlap
-        of their fitted strike ranges (:func:`_overlap`) -- the same points the
-        fit-time floor constrained (:func:`_calendar_floor`); a pair with no
-        overlap has nothing to compare. No
-        promise is made in an extrapolated wing no price was observed in --
-        the trade decided in docs/plans/surface-coverage.md (decision 2).
-        Every pair, not only adjacent ones: on overlaps, a middle slice cannot
-        vouch for two slices that overlap where it does not.
+        Compared at the ``K_STEP`` lattice points in the overlap of the two strike
+        ranges, the points the fit-time floor constrained. Every pair, not only
+        neighbours: a middle slice says nothing about strikes it does not have.
         """
         for j, later in enumerate(self.slices):
             for earlier in self.slices[:j]:
@@ -851,7 +650,7 @@ class Surface:
             return self.slices[0].vol(K)
         if ts[-1] <= T:
             return self.slices[-1].vol(K)
-        i = bisect.bisect_right(ts, T)  # ts[i-1] < T <= ts[i]
+        i = bisect.bisect_right(ts, T)  # ts[i-1] <= T < ts[i]
         lo, hi = self.slices[i - 1], self.slices[i]
         w_lo = lo.total_variance(math.log(K / lo.forward))
         w_hi = hi.total_variance(math.log(K / hi.forward))
@@ -941,10 +740,8 @@ def _expiry_points(
 ) -> tuple[list[float], list[float]]:
     """One expiry's filtered OTM (k, w) points, sorted by k.
 
-    Calls above F and puts below -- the liquid half of the chain, and the half
-    whose close is time value rather than a discounted intrinsic. OTM closes
-    at or below the MIN_TIME_VALUE_FRAC time-value floor are dropped before
-    inversion (see the module docstring).
+    Calls above F and puts below. Closes at or below ``MIN_TIME_VALUE_FRAC`` of
+    the forward are dropped.
     """
     ks: list[float] = []
     ws: list[float] = []
@@ -975,12 +772,9 @@ def _fit_expiry(
     """Fit one expiry's filtered OTM points and assemble its Slice.
 
     ``cal_grid``/``w_floor`` carry the calendar constraint from the slices
-    already fitted; see :func:`_calendar_floor` and :func:`fit_slice`. ``stamp`` is ``name_for`` of the
-    convention that produced ``T`` -- stamped at fit time so a later rebuild
-    of the calendar cannot relabel the row. ``blas_threads`` is the thread
-    pin the fit runs under -- stamped for the same reason: the optimum moves
-    with the thread count, so the row is reproducible only if the count is
-    recorded with it.
+    already fitted. ``stamp`` is ``name_for`` of the convention that produced
+    ``T``, and ``blas_threads`` the pin the fit runs under. Both are stamped at
+    fit time, so nothing later can relabel the row.
     """
     fit = fit_slice(ks, ws, cal_grid=cal_grid, w_floor=w_floor)
     return Slice(
@@ -1002,15 +796,11 @@ def build_surfaces(
 ) -> dict[str, Surface]:
     """One Surface per root for a session; pure, so it is testable.
 
-    ``rate_fn(as_of, T) -> float`` is injectable so tests need no rates
-    warehouse; it defaults to the curve the daily job saw. Roots outside
-    SURFACE_ROOTS are refused rather than fit under the wrong model.
-    ``daycount`` decides vol time only -- the rate tenor is money time and
-    stays ACT/365 whatever is passed. It also sets the T the calendar-arbitrage
-    guard chains on, so every slice in one fit must share it. Vol time runs to
-    the root's settlement: an SPX slice stops at the opening settlement and
-    gets one session less than the SPXW slice on the same date. One surface
-    holds one root, so its slices never mix the two.
+    ``rate_fn(as_of, T) -> float`` defaults to the curve the daily job saw.
+    ``daycount`` decides vol time only: the rate tenor is money time and stays
+    ACT/365. The calendar guard chains on that T, so every slice in one fit must
+    share it. Vol time runs to the root's settlement: an SPX slice gets one
+    session less than the SPXW slice on the same date.
     """
     bad = [r for r in roots if r not in SURFACE_ROOTS]
     if bad:
@@ -1021,8 +811,6 @@ def build_surfaces(
         def rate_fn(as_of: date, T: float) -> float:
             return load_session_curve(as_of, data_root).at(T)
 
-    # One pin for the whole session: every slice in the fit runs under the
-    # same process, and therefore the same BLAS thread count.
     blas = blas_thread_pin()
 
     surfaces: dict[str, Surface] = {}
@@ -1030,55 +818,18 @@ def build_surfaces(
         chain = bars_to_chain(bars, root)
         if not chain:
             continue
-
-        def _rate_for_expiry(expiry: date) -> float:
-            return rate_fn(d, discount_year_fraction(d, expiry))
-
-        forwards = closing_forwards(chain, root, d, _rate_for_expiry)
         legs = _legs_by_expiry(chain)
-        # SPX monthlies settle at the open and SPXW weeklies at the close, so
-        # the two roots get different vol time for the same expiry date.
-        am = is_am_settled(root)
-
-        # Two passes. The first computes each expiry's filtered OTM points,
-        # which decides eligibility (>= MIN_STRIKES; thin expiries are skipped
-        # -- the chain holds only contracts that traded in the last hour). The second fits in
-        # expiry order, each slice floored by every slice already fitted
-        # wherever their strikes overlap (_calendar_floor) -- the same
-        # comparison the Surface guard makes afterwards, so it has no
-        # crossing to raise on.
+        # Two passes: first each expiry's points, which decide eligibility, then
+        # the fits in expiry order, each floored by the slices already kept.
         pending = []
-        for fwd in forwards:
-            expiry = date.fromisoformat(str(fwd["expiration_date"])[:10])
-            dte = (expiry - d).days
-            # T=0 has no vol that reproduces a price -- same skip as the ATM
-            # curve's, for the same reason.
-            if dte <= 0:
-                continue
-            T = daycount.year_fraction(d, expiry, am_settled=am)
-            # dte > 0 stops implying T > 0 once vol time is a session count:
-            # a span every day of which is a closure counts zero sessions.
-            # 2025-01-09, the day of mourning for President Carter, does it
-            # for the Wednesday-to-Thursday span ending on it. Zero is the
-            # right answer -- there is no trading left before expiry, so
-            # there is no remaining variance -- and it is the same reason the
-            # dte guard above exists, so it gets the same treatment rather
-            # than a floor, which would invent vol time the calendar denies.
-            if T <= 0:
-                continue
-            stamp = daycount.name_for(d, expiry, am_settled=am)
-            F = float(fwd["forward"])
-            r = _rate_for_expiry(expiry)
+        for fwd, dte, T, stamp, F, r in expiry_terms(chain, root, d, rate_fn, daycount):
             ks, ws = _expiry_points(F, T, r, legs.get(fwd["expiration_date"], {}))
             if len(ks) < MIN_STRIKES:
                 continue
             pending.append((fwd["expiration_date"], dte, T, F, r, ks, ws, stamp))
 
-        # A slice that cannot be fit is dropped, not the root (fix C): one
-        # that fails to converge, fails the butterfly guard even after repair,
-        # or cannot clear the calendar floor of the slices already kept. The
-        # chain continues from the kept slices, so every slice that lands has
-        # passed the same guards as before. A root that keeps none raises.
+        # A slice that cannot be fit is dropped, not the root. The chain goes on
+        # from the kept slices.
         slices: list[Slice] = []
         dropped: list[DroppedSlice] = []
         for expiry, dte, T, F, r, ks, ws, stamp in pending:
@@ -1141,10 +892,6 @@ def build_for_date(
 ) -> dict[str, Surface]:
     """Read the partition and fit one surface per root.
 
-    The curve is loaded once here rather than per expiry, for the same reason
-    as in term_structure: loading it scans every rates partition and a
-    chain has ~100 expiries.
-
     ``daycount`` defaults to the hybrid bound to this warehouse's calendar,
     not to a process-global ``DATA_ROOT``, so a staging rebuild cannot silently
     price off the box calendar.
@@ -1173,13 +920,9 @@ def build_session(
 ) -> SessionBuild:
     """Fit each root on its own, so one root's failure cannot discard another.
 
-    :func:`build_for_date` fits every root in one call and any failure escapes
-    it, which is how a session where SPXW fit cleanly was lost whenever SPX
-    did not -- 184 of the 347 sessions missing from the archive on 2026-09-26
-    (``docs/plans/surface-coverage.md``). Here a root that raises
-    :class:`SurfaceError` (arbitrage guards included) is recorded in
-    ``failures`` and the others still land. The prices and the curve are read
-    once for the session. A root with no chain is in neither map, as before.
+    A root that raises :class:`SurfaceError` (arbitrage guards included) is
+    recorded in ``failures`` and the others still land. A root with no chain is
+    in neither map.
 
     The scheduled job and the archive rebuild go through this.
     :func:`build_for_date` stays strict, for callers that want the exception
@@ -1206,9 +949,7 @@ def build_session(
 def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
     """Write one session's rows, replacing this job's previous output.
 
-    Same replace-not-append contract as term_structure.write_rows: a retry
-    must not leave a partition that counts every (date, root, expiry) key
-    twice.
+    A second file would make a reader see every (date, root, expiry) twice.
     """
     return landing.replace_clean(DATASET, d, rows, JOB, settings.data_root)
 
@@ -1216,11 +957,9 @@ def write_rows(settings: Settings, d: date, rows: list[dict[str, Any]]) -> Path:
 def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
     """Read one (date, root) smile back from the ``vol_surface`` partition.
 
-    The package writes SVI parameters and must be able to read them; without
-    this every consumer would have to refit. Missing partition, empty
-    root, or a parquet that fails the calendar guard raises
-    :class:`SurfaceError` / :class:`SurfaceArbitrageError` -- no silent
-    fallback to a refit.
+    A missing partition, an empty root, or rows that fail the calendar guard
+    raise :class:`SurfaceError` / :class:`SurfaceArbitrageError`. There is no
+    silent fallback to a refit.
     """
     import pyarrow.parquet as pq
 
@@ -1239,9 +978,8 @@ def load_surface(settings: Settings, d: date, underlying: str) -> Surface:
     filtered = [r for r in rows if r.get("underlying") == underlying]
     if not filtered:
         raise SurfaceError(f"no {DATASET} rows for {underlying} on {d}")
-    # Filter is by root only; from_rows then accepts any single date. A
-    # misplaced partition whose rows are all dated some other session would
-    # otherwise reconstruct and answer as that other session.
+    # from_rows accepts any single date, so a misplaced partition would answer
+    # as another session.
     row_dates = {str(r["date"])[:10] for r in filtered}
     want = d.isoformat()
     if row_dates != {want}:
@@ -1271,8 +1009,7 @@ def _main_fn(
                          f"{MIN_STRIKES} OTM strikes for roots {list(roots)}")
         )
 
-    # coverage_audit reads these back: a dropped slice inside the book is a
-    # WARN on the session (docs/plans/surface-coverage.md, decision 3).
+    # coverage_audit reads these events back.
     dropped = 0
     for root in sorted(surfaces):
         for x in surfaces[root].dropped:
@@ -1306,18 +1043,11 @@ def _main_fn(
 def main(argv: list[str] | None = None) -> int:
     """CLI for the scheduled T-1 run; exits 0 on success, 1 on failure.
 
-    Uses ``cli.run_job`` for the same reason term_structure does: the JSONL
-    run log, the trading-day gate and the Healthchecks wiring come with it.
-    ``--date`` is chosen exactly as in ``term_structure``: the previous
-    trading day on the configured DATA_ROOT's calendar (``.env`` included),
-    unless ``--date D`` or ``--date=D`` is given.
-
-    Bulk history does *not* come through here -- ``scripts/build_surface.py``
-    calls :func:`build_for_date` directly, so backfilling a thousand closed
-    days neither pings a monitor nor trips the gate.
+    ``--date`` defaults to the previous trading day. Bulk history does *not* come
+    through here: ``scripts/build_surface.py`` calls :func:`build_session`
+    directly, so a backfill neither pings a monitor nor trips the trading-day
+    gate.
     """
-    # with_default_date adds T-1 unless the caller passed a date, in either
-    # argparse form, and finds T-1 on the configured root's calendar.
     argv = with_default_date(list(argv) if argv is not None else sys.argv[1:])
     return run_job(JOB, _main_fn, argv)  # run_job exits; return is for tests
 

@@ -1,9 +1,11 @@
 # Discount with the Treasury curve, and fail when there is none
 
 - **Status:** accepted
-- **Date:** 2026-08-31; Monday to Friday schedule 2026-09-21
+- **Date:** 2026-08-31; Monday to Friday schedule 2026-09-21;
+  curve of the day 2026-12-23
 - **Code:** `ingest/common/rates.py`, `ingest/jobs/rates_sync.py`,
-  `pricing/from_market.py`, `deploy/schedule.json`
+  `pricing/from_market.py`, `pricing/term_structure.py`, `pricing/surface.py`,
+  `deploy/schedule.json`
 
 ## Decision
 
@@ -12,6 +14,8 @@
 - There is no default rate. No curve means an error.
 - A caller may pass its own `r`, and then that value is used.
 - `rates_sync` runs Monday to Friday, before the jobs that price.
+- Jobs that build history use `load_session_curve`: the newest curve that had
+  landed by the day after the session.
 
 ## Why
 
@@ -30,6 +34,12 @@ not in the data. Better curves belong in a model, not in a lookup.
 the curve. A `--full` run writes old history into new partitions, so the newest
 partition can hold rows from 1962. Stopping at the first match could price today
 with a curve that is decades old.
+
+**A rebuild must not see the future.** The Treasury publishes about two days late.
+The daily job for a session sees the curve of an earlier day, but a rebuild months
+later would find the session's own curve. Then a backtest would use a rate that
+nobody had. History that was loaded in one go has no true landing date, so it gets
+an estimate: two curve dates after its own, which is when live curves land.
 
 **The result is kept in memory.** One chain asks for the same curve hundreds of
 times. Before this, a full rebuild took 63 minutes; after it, a few. A program

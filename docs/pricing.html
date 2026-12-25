@@ -88,21 +88,13 @@
         <dd>
           <code>Engine</code> protocol: <code>EuropeanBSM</code> closed-form;
           <code>AmericanCRR</code> tree with bump-and-revalue Greeks.
-          With a fixed number of steps the tree price is piecewise linear in
-          S and K: it bends only where a terminal node crosses the strike, and
-          the bends are <code>2σ√(T/n)</code> apart in log terms. So the spot
-          and strike bumps are one bend spacing wide, worked out again for
-          each bumped-σ and bumped-T tree, and gamma uses a five-point
-          stencil. Before the 2026-12-10 fix the spot bump was
-          <code>1e-4·S</code>, about 70 times smaller than the spacing. It
-          measured the slope of one straight piece, so gamma came out near
-          zero, and <code>dual_gamma</code>, <code>speed</code>,
-          <code>zomma</code>, <code>color</code>, <code>vanna</code> and
-          <code>charm</code> were noise. The σ, rate, dividend and time bumps
-          stay small, because the tree price is smooth in them. On a coarse
+          The spot and strike bumps are one bend spacing of the tree wide
+          (<code>2σ√(T/n)</code> in log terms), and gamma uses a five-point
+          stencil. The σ, rate, dividend and time bumps stay small. On a coarse
           tree (the chain's 51 steps), <code>zomma</code> and
           <code>color</code> far from the money can still be several times
-          off; read them with care below about 200 steps.
+          off; read them with care below about 200 steps. See
+          <code>docs/decisions/crr-bump-width.md</code>.
           Style comes from the contract (SPY American, SPX/SPXW European), but
           the <em>engine</em> is what an IV invert follows: a chain downgrades
           far-from-the-money SPY strikes to <code>EuropeanBSM</code>, and a row
@@ -145,9 +137,9 @@
           their prices. A contract's price is its last trade in the 60 minutes
           before the close, from the flat-file rows of
           <code>option_minute_bars</code>. The close is 16:00 ET, or 13:00 on a
-          half day. A contract with no trade in that hour has no price. Day-bar
-          closes are not used, because they can be hours old and because SPXW
-          also trades after 16:00.
+          half day. A contract with no trade in that hour has no price, and
+          day-bar closes are never used instead. See
+          <code>docs/decisions/closing-price-reductions.md</code>.
           The forward comes from put-call parity on the same prices. For SPY,
           SPX and SPXW, an expiry with fewer than 3 call/put pairs takes its
           forward from the expiries on both sides (<code>method</code> is then
@@ -168,7 +160,7 @@
         </dd>
         <dt id="pricing-term">ATM term structure</dt>
         <dd>
-          <code>pricing.term_structure</code> reduces the closing prices below
+          <code>pricing.term_structure</code> reduces the closing prices above
           to one row per (date, root, expiry): forward, ATM strike, both
           leg IVs. Same chain the surface fits. Vol time is the hybrid
           (<code>DEFAULT_DAYCOUNT</code>): sessions/252 inside the calendar
@@ -237,17 +229,11 @@
         <dt>SVI surface: thread pin</dt>
         <dd>
           BLAS threads are pinned to 8 by <code>scripts/cronjob.sh</code> and
-          <code>scripts/build_surface.py</code>. The fit is a constrained
-          least-squares solve, and at a different thread count it lands
-          somewhere else in an equally good basin. On 2026-09-04, 397 of 720
-          values moved between 1 and 8 threads, <code>svi_rho</code> by up to
-          2.24e-03 relative, while <code>rms_error</code> moved by less than
-          1e-09. Parameters that depend on how busy the box was cannot be
-          compared across a rebuild or reproduced by a backtest. Any fixed
-          count fixes that, so the value was chosen on solver behaviour: at 1
-          thread, 27 of the 660 sessions that fit cleanly at 8 trip an
-          arbitrage guard instead, 8 of them with <code>svi_b</code> at its
-          upper bound. Every landed row stamps the count it ran under in
+          <code>scripts/build_surface.py</code>. At another
+          thread count the fit stops at a different point that fits equally
+          well, so it could not be reproduced. See
+          <code>docs/decisions/blas-thread-pin.md</code>.
+          Every landed row stamps the count it ran under in
           <code>blas_threads</code>. The ATM curve is not affected (scalar
           Brent, no BLAS).
         </dd>

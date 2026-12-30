@@ -24,7 +24,8 @@ it would have to guess.
 
 **The window starts on the day of the download, not at the first entry.** If the
 first entry is in November, there is no earlier holiday only when the list was
-downloaded before it. A holiday that has passed is simply gone from the list. The
+downloaded before it. The vendor drops a holiday that has passed. `holidays_sync`
+keeps the ones it already had, but only since 2027, so the past is incomplete. The
 download date comes from the newest `raw/holidays/dt=` folder, and `prune_raw.sh`
 keeps that data.
 

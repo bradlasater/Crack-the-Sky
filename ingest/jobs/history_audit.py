@@ -2,7 +2,7 @@
 
 ``coverage_audit`` answers "did today work"; this answers "is the history
 complete". The hard part is telling a market holiday from a hole:
-``_meta/holidays.json`` holds only days ahead, so the vendor decides. They
+``_meta/holidays.json`` is incomplete for past dates, so the vendor decides. They
 publish a flat file for every session and none for a closed day, which makes a
 HEAD on the trades object the oracle. Only dates with nothing on disk are
 probed, and every answer is cached in ``_meta/trading_days.json``.

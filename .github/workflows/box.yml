@@ -70,6 +70,7 @@ jobs:
           : "${MASSIVE_S3_SECRET_ACCESS_KEY:?runner env missing MASSIVE_S3_SECRET_ACCESS_KEY}"
 
       - name: Bootstrap venv
+        id: venv
         run: |
           test -x venv/bin/python || python3 -m venv venv
           venv/bin/pip install --quiet --upgrade pip
@@ -87,7 +88,10 @@ jobs:
         # migration shows up as a red build rather than months of quiet 403s.
         run: venv/bin/python -m ingest.entitlements
 
+      # The three checks below are independent of the ones above: a failed test or
+      # probe must not hide a data gap or a stopped timer. The job is still red.
       - name: No repo crontab installed
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         # A crontab that comes back would double every job's fire, and the locks
         # in scripts/cronjob.sh would hide it. Match on the wrapper only: an
         # unrelated personal crontab entry is not this repo's business.
@@ -99,6 +103,7 @@ jobs:
           fi
 
       - name: Timer drift
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         # The generated user units must match a fresh render of
         # deploy/schedule.json, and every timer must be loaded by systemd. A box
         # with no timers has stopped collecting, so that fails too.
@@ -164,6 +169,7 @@ jobs:
           EOF
 
       - name: Coverage audit (T-1)
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
         # The gate that matters on the daily scheduled run: did yesterday's
         # session actually land everything it should have? A gap here is
         # exactly the thing this workflow exists to make loud.

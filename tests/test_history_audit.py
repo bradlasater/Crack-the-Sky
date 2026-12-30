@@ -500,3 +500,33 @@ def test_a_recent_holiday_on_the_vendor_list_is_settled(tmp_path: Path,
     )
     assert statuses[-1].verdict == ha.HOLIDAY
     assert calendar["2026-04-03"] is False
+
+
+def test_the_saturday_audit_reaches_a_friday_holiday(tmp_path: Path, monkeypatch) -> None:
+    """The default range must include it, not stop at Thursday's session.
+
+    Christmas 2026 was a Friday. The audit stopped at the 24th, Sunday's
+    holidays_sync moved the forward window past the 25th, and rv_forecast
+    then failed on a date that no source covered.
+    """
+    from types import SimpleNamespace
+
+    from ingest.common import market_gate
+    from pricing.calendar import load_session_calendar
+
+    closed = [{"date": d, "exchange": "NYSE", "status": "closed"}
+              for d in ("2026-12-25", "2027-01-01")]
+    holidays = landing.meta_path("holidays.json", tmp_path)
+    holidays.write_text(json.dumps(closed), encoding="utf-8")
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 12, 26))  # Sat
+    monkeypatch.setattr("ingest.common.s3.s3_client", lambda _s: _S3(sessions=set()))
+    for d in (21, 22, 23, 24):
+        _land(tmp_path, date(2026, 12, d))
+    ha._main_fn(SimpleNamespace(start="2026-12-21", end=None, offline=False, dry_run=False),
+                _settings(tmp_path), _logger())
+
+    # Sunday's sync: a new download date, and a list without Christmas.
+    (tmp_path / "raw" / "holidays" / "dt=2026-12-27").mkdir(parents=True)
+    holidays.write_text(json.dumps(closed[1:]), encoding="utf-8")
+    assert load_session_calendar(tmp_path).sessions_between(
+        date(2026, 12, 24), date(2026, 12, 28)) == 1

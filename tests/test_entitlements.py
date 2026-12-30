@@ -78,29 +78,33 @@ def test_option_probes_use_the_resolved_contract() -> None:
     assert {"trades/option", "aggs/option minute T-1"} <= set(templated)
 
 
-class _Resp:
-    def __init__(self, payload, ok=True):
-        self._payload, self.ok = payload, ok
+def _serve(monkeypatch, rows) -> None:
+    """Make the resolver's client page through ``rows``."""
+    import ingest.entitlements as mod
 
-    def json(self):
-        return self._payload
+    class _Client:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def paginate(self, path, params=None, limit=1000):
+            yield from rows
+
+    monkeypatch.setattr(mod, "MassiveClient", _Client)
 
 
 def _chain(*rows):
-    return {"results": [
+    return [
         {"details": {"ticker": t, "expiration_date": e}, "day": {"volume": v}}
         for t, e, v in rows
-    ]}
+    ]
 
 
 def test_resolver_picks_the_busiest_unexpired_contract(monkeypatch) -> None:
-    import ingest.entitlements as mod
-
-    monkeypatch.setattr(mod.requests, "get", lambda *a, **k: _Resp(_chain(
+    _serve(monkeypatch, _chain(
         ("O:SPY260901C00700000", "2026-09-01", 10),
         ("O:SPY260918C00770000", "2026-09-18", 500),
         ("O:SPY261016C00800000", "2026-10-16", 3),
-    )))
+    ))
     ticker, detail = _resolve_probe_contract(_settings(), date(2026, 8, 31))
     assert ticker == "O:SPY260918C00770000"
     assert "500" in detail
@@ -108,22 +112,18 @@ def test_resolver_picks_the_busiest_unexpired_contract(monkeypatch) -> None:
 
 def test_resolver_ignores_contracts_expired_on_the_probe_date(monkeypatch) -> None:
     """An expired contract has no bars, however much it once traded."""
-    import ingest.entitlements as mod
-
-    monkeypatch.setattr(mod.requests, "get", lambda *a, **k: _Resp(_chain(
+    _serve(monkeypatch, _chain(
         ("O:SPY260801C00700000", "2026-08-01", 99999),   # long expired
         ("O:SPY260918C00770000", "2026-09-18", 12),
-    )))
+    ))
     ticker, _ = _resolve_probe_contract(_settings(), date(2026, 8, 31))
     assert ticker == "O:SPY260918C00770000"
 
 
 def test_resolver_reports_why_it_could_not_resolve(monkeypatch) -> None:
-    import ingest.entitlements as mod
-
-    monkeypatch.setattr(mod.requests, "get", lambda *a, **k: _Resp(_chain(
+    _serve(monkeypatch, _chain(
         ("O:SPY260801C00700000", "2026-08-01", 5),
-    )))
+    ))
     ticker, detail = _resolve_probe_contract(_settings(), date(2026, 8, 31))
     assert ticker is None
     assert "no unexpired" in detail
@@ -137,7 +137,29 @@ def test_resolver_survives_a_network_failure(monkeypatch) -> None:
     def boom(*a, **k):
         raise rq.ConnectionError("down")
 
-    monkeypatch.setattr(mod.requests, "get", boom)
+    monkeypatch.setattr(mod.MassiveClient, "paginate", boom)
     ticker, detail = _resolve_probe_contract(_settings(), date(2026, 8, 31))
     assert ticker is None
     assert "ConnectionError" in detail
+
+
+def test_resolver_skips_pages_of_non_standard_contracts(monkeypatch) -> None:
+    """On 2026-12-24 it picked O:B1SPY261224P00740000, which had no bars for
+    the 23rd. These sort first, so they can fill the first page (250 rows)."""
+    odd = [(f"O:B1SPY261224P{i:08d}", "2026-12-24", 99999) for i in range(300)]
+    _serve(monkeypatch, _chain(*odd, ("O:SPY261228C00740000", "2026-12-28", 5)))
+    ticker, _ = _resolve_probe_contract(_settings(), date(2026, 12, 23))
+    assert ticker == "O:SPY261228C00740000"
+
+
+def test_resolver_stops_paging_once_it_has_enough(monkeypatch) -> None:
+    import ingest.entitlements as mod
+
+    def rows():
+        for i in range(mod._PROBE_CANDIDATES):
+            yield from _chain((f"O:SPY261228C{i:08d}", "2026-12-28", i))
+        raise AssertionError("read past the candidates it needed")
+
+    _serve(monkeypatch, rows())
+    ticker, _ = _resolve_probe_contract(_settings(), date(2026, 12, 23))
+    assert ticker == f"O:SPY261228C{mod._PROBE_CANDIDATES - 1:08d}"

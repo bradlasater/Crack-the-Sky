@@ -17,20 +17,32 @@ Run: ``venv/bin/python -m ingest.entitlements``  (exit 1 on any mismatch)
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Callable
 from datetime import date
+from itertools import islice
 
 import requests
 
 from ingest import schemas
-from ingest.common import market_gate
+from ingest.common import market_gate, ratelimit
 from ingest.common.config import Settings
+from ingest.common.http_client import MassiveClient
 from ingest.common.s3 import s3_client
 
 ENTITLED, FORBIDDEN = "entitled", "forbidden"
 
 _PLACEHOLDER = "REPLACE_ME"
+
+# A standard SPY contract. Non-standard ones carry a digit in the root
+# (``O:B1SPY261224P00740000``) and can go a whole session without a print.
+_STANDARD_SPY = re.compile(r"O:SPY\d{6}[CP]\d{8}")
+# The chain is ordered by ticker, so non-standard contracts come first and can
+# fill whole pages. Compare this many usable contracts, and stop looking after
+# this many rows.
+_PROBE_CANDIDATES = 250
+_PROBE_MAX_ROWS = 5000
 
 # Body validators: a 200 is not enough -- the payload must still have the
 # shape the jobs depend on. Each returns a short detail string and raises
@@ -175,31 +187,30 @@ def _resolve_probe_contract(settings: Settings, d: date) -> tuple[str | None, st
     The option probes need a contract that still exists *and* printed on the
     probe date -- an expired one returns an entitled-but-empty 200, which
     ``_v_minute_aggs`` cannot distinguish from a revoked entitlement. The
-    snapshot chain carries day volume, so the busiest unexpired contract is
-    both live and guaranteed to have bars.
+    snapshot chain carries day volume, so the busiest unexpired standard
+    contract is both live and all but certain to have bars.
     """
-    url = (
-        settings.massive_api_base.rstrip("/")
-        + "/v3/snapshot/options/SPY?limit=250&apiKey="
-        + settings.massive_api_key
-    )
+    best, best_volume, candidates = None, 0.0, 0
     try:
-        resp = requests.get(url, timeout=30)
-        results = resp.json().get("results") or [] if resp.ok else []
-    except (requests.RequestException, ValueError) as exc:
+        client = MassiveClient(settings, priority=ratelimit.LOW)
+        rows = client.paginate("/v3/snapshot/options/SPY", limit=250)
+        for row in islice(rows, _PROBE_MAX_ROWS):
+            details = row.get("details") or {}
+            ticker, expiry = details.get("ticker"), details.get("expiration_date")
+            if not ticker or not expiry or str(expiry) <= d.isoformat():
+                continue
+            if not _STANDARD_SPY.fullmatch(ticker):
+                continue
+            volume = float((row.get("day") or {}).get("volume") or 0)
+            if volume > best_volume:
+                best, best_volume = ticker, volume
+            candidates += 1
+            if candidates >= _PROBE_CANDIDATES and best is not None:
+                break
+    except Exception as exc:  # noqa: BLE001 - the type only: a message can hold the key
         return None, f"{type(exc).__name__} resolving a probe contract"
-
-    best, best_volume = None, 0.0
-    for row in results:
-        details = row.get("details") or {}
-        ticker, expiry = details.get("ticker"), details.get("expiration_date")
-        if not ticker or not expiry or str(expiry) <= d.isoformat():
-            continue
-        volume = float((row.get("day") or {}).get("volume") or 0)
-        if volume > best_volume:
-            best, best_volume = ticker, volume
     if best is None:
-        return None, "no unexpired SPY contract with volume in the chain"
+        return None, "no unexpired standard SPY contract with volume in the chain"
     return best, f"{best} (volume {best_volume:,.0f})"
 
 

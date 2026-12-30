@@ -34,9 +34,9 @@ EARLY_CLOSE = time(13, 0)
 
 # The two calendar files under _meta, and the only two the repo has. They look
 # alike and answer opposite questions: holidays.json is the vendor's *upcoming*
-# window (forward, partial), trading_days.json is history_audit's accumulated
-# record of which past dates the vendor published a flat file for (backward,
-# attested). pricing.calendar is what unions them.
+# window plus the past records holidays_sync has kept since 2027 (partial),
+# trading_days.json is history_audit's accumulated record of which past dates
+# the vendor published a flat file for (backward, attested). pricing.calendar is what unions them.
 HOLIDAYS_NAME = "holidays.json"
 CALENDAR_NAME = "trading_days.json"
 

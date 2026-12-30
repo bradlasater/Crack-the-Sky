@@ -4,8 +4,8 @@ Unions the two calendar files under ``_meta``:
 
 * ``trading_days.json`` (``ingest.jobs.history_audit``) is vendor-attested but
   purely historical: nothing after the last audit.
-* ``holidays.json`` (``ingest.jobs.holidays_sync``) names upcoming closures
-  only: nothing behind its fetch.
+* ``holidays.json`` (``ingest.jobs.holidays_sync``) names upcoming closures.
+  It also keeps some past ones, but not all, so nothing behind its fetch counts.
 
 Attested history answers where it exists, weekday-minus-holidays across the
 forward window, and :class:`CalendarRangeError` is raised outside both. The
@@ -13,8 +13,8 @@ raise is the point: a wrong session count shifts every IV and theta the same
 way, and every number stays plausible.
 
 The forward window opens on the day ``holidays_sync`` last ran, read from the
-newest ``raw/holidays/dt=`` partition, *not* on its first record: a holiday that
-has passed simply drops off the list. Weekends are settled before either source
+newest ``raw/holidays/dt=`` partition, *not* on its first record: past
+holidays on the list are incomplete. Weekends are settled before either source
 is consulted. See docs/decisions/session-calendar-sources.md.
 
 Session *counts* are all this module produces. Turning a count into a year

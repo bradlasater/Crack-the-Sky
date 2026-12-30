@@ -2,7 +2,7 @@
 
 ``coverage_audit`` answers "did today work"; this answers "is the history
 complete". The hard part is telling a market holiday from a hole:
-``_meta/holidays.json`` holds only days ahead, so the vendor decides. They
+``_meta/holidays.json`` is incomplete for past dates, so the vendor decides. They
 publish a flat file for every session and none for a closed day, which makes a
 HEAD on the trades object the oracle. Only dates with nothing on disk are
 probed, and every answer is cached in ``_meta/trading_days.json``.
@@ -225,8 +225,11 @@ def _default_start(settings: Settings) -> date:
 def _main_fn(args, settings: Settings, logger: JsonlLogger):
     start = date.fromisoformat(args.start) if getattr(args, "start", None) else \
         _default_start(settings)
+    # Yesterday, not the last session: a Friday holiday must be settled by the
+    # Saturday audit, before Sunday's holidays_sync moves the forward window
+    # past it and leaves the date covered by no source.
     end = date.fromisoformat(args.end) if getattr(args, "end", None) else \
-        market_gate.previous_trading_day(market_gate.today_et(), settings.data_root)
+        market_gate.today_et() - timedelta(days=1)
 
     statuses, calendar = audit_range(
         settings, start, end, logger, offline=getattr(args, "offline", False)

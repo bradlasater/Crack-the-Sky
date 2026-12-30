@@ -677,8 +677,8 @@ def _window_sessions(settings: Settings, start: date, end: date) -> list[date]:
     """Real sessions in ``[start, end]``, per the vendor's own record.
 
     Deliberately not ``market_gate.is_trading_day``: holidays.json is fed by
-    /v1/marketstatus/**upcoming**, so it knows nothing about past holidays and
-    the gate fails open on every historical weekday. Auditing against it would
+    /v1/marketstatus/**upcoming** and keeps past holidays only since 2027,
+    so the gate fails open on older weekdays. Auditing against it would
     report Christmas 2024 as a permanently missing session and this check
     would never reach PASS. flatfile_pull's manifest lists the dates the
     vendor actually published trades_v1 for, which is the same oracle

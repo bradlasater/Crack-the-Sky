@@ -60,14 +60,9 @@ from ingest.common import landing
 from ingest.common.cli import run_job, with_default_date
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
-from ingest.jobs import partition_dates, read_partition
-from pricing.calendar import (
-    CalendarSourceError,
-    SessionCalendar,
-    load_session_calendar,
-)
+from pricing.calendar import SessionCalendar
 from pricing.surface import blas_thread_pin
-from signals.spot import DATASET as SPOT_DATASET
+from signals.spot import read_series
 
 JOB = "rv_forecast"
 DATASET = "rv_forecast"
@@ -247,28 +242,6 @@ def forecast_rows(
             )
     out.sort(key=lambda r: (r["date"], r["horizon"]))
     return out
-
-
-def read_series(
-    settings: Settings, on_or_before: date | None = None
-) -> tuple[list[dict[str, Any]], SessionCalendar | None]:
-    """Every landed ``spy_spot`` row at or before a date, plus the calendar.
-
-    ``CalendarSourceError`` (no calendar files at all, e.g. a fresh box or a
-    test root) falls back to ``None``, the assume-adjacent behavior. A
-    *partial* calendar stays loud: a weekday no source covers raises
-    ``CalendarRangeError`` out of :func:`realized_variances`.
-    """
-    try:
-        calendar: SessionCalendar | None = load_session_calendar(settings.data_root)
-    except CalendarSourceError:
-        calendar = None
-    rows: list[dict[str, Any]] = []
-    for d in partition_dates(settings, SPOT_DATASET):
-        if on_or_before is not None and d > on_or_before:
-            continue
-        rows.extend(read_partition(settings, SPOT_DATASET, d))
-    return rows, calendar
 
 
 def build_for_date(settings: Settings, d: date) -> list[dict[str, Any]]:

@@ -11,7 +11,7 @@
 - **Money time** is the T in `e^(-rT)` and the tenor on the rate curve. It is
   always ACT/365, from `discount_year_fraction`.
 - There is no shared `DAYS_PER_YEAR` constant. The day count is passed in.
-- The day-bar path discounts with vol time. We accept that error for now.
+- The closing-price path discounts with vol time. We accept that error for now.
 
 ## Why
 
@@ -22,7 +22,7 @@ and read the wrong point on the curve. Neither error shows in the output.
 One constant for both is how the two were mixed before.
 
 **The part that is still mixed.** The Black-76 inversion takes one T. On the
-day-bar path that is vol time, so the factor `e^(-rT)` uses it too. Only the
+closing-price path that is vol time, so the factor `e^(-rT)` uses it too. Only the
 tenor for the curve is separate.
 
 ## Evidence
@@ -37,7 +37,7 @@ The relative price error is `r x |T_vol - T_money|`. At `r = 4.5%`:
 | 67 days, AM-settled | up to 9.4e-4 |
 
 An earlier comment said "2e-4 at most, and smaller further out". That was wrong:
-holidays and the AM rule make it grow. It is still below the noise in a day-bar
+holidays and the AM rule make it grow. It is still below the noise in a
 closing price.
 
 `GreeksConventions.trading_days` (252) is a different thing. It only changes the

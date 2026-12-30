@@ -1,33 +1,22 @@
 """SPY spot time series: actual close where it exists, parity proxy otherwise.
 
-``underlying_day_bars`` only reaches as far as the equity-aggs entitlement
-(~2 years, and the backfill is still filling it). ``atm_term_structure``
-reaches 2022-08-31. Realised-vol work needs a single SPY level on every
-session, so this reduction prefers the bar close and fills the hole from the
-shortest-DTE SPY parity forward.
-
-The proxy is the cash identity, not a yield guess::
+The SPY day bars cover about two years and ``atm_term_structure`` reaches
+2022-08-31. This reduction takes the bar close when there is one, and otherwise
+a proxy from the shortest-DTE SPY parity forward::
 
     S = F e^{-r T} + PV(dividends in (session, expiry])
 
 ``q`` is then :func:`pricing.bsm.resolve_q` of that ``(S, F)`` pair, so
-``F = S e^{(r-q)T}`` holds by construction. Shortest DTE is the point: a
-1-4 day option almost never contains an ex-date, so ``q`` is 0 and the
-proxy is ``F e^{-rT}``.
+``F = S e^{(r-q)T}`` holds by construction.
 
-On overlap sessions ``resid = proxy − actual`` and ``src="bars"`` (the
-stored spot is the actual close). Elsewhere ``resid`` is null.
+When both exist, ``resid = proxy - actual`` and ``src="bars"`` (the stored spot
+is the actual close). Elsewhere ``resid`` is null. A session with neither
+source can have its official close written by hand in ``PUBLISHED_CLOSES``
+(``src="published"``). There is one, 2024-08-05.
 
-A session with neither source can have its official close written by hand in
-``PUBLISHED_CLOSES`` (``src="published"``). There is one, 2024-08-05.
-
-Measured 2022-08-31..2026-12-22 (1082 sessions, 578 overlap), with the
-forward taken from the hour before the close: median |resid| $0.10, p90 $0.30,
-max $5.63, lag-1 autocorr −0.22. That is 3% of the median |daily SPY move|, below
-``ROLL_DEBIAS_FRAC`` (0.25), so Stage 1.1 should **not** Roll-debias.
-Re-run ``scripts/build_spy_spot.py --force`` after the day-bar backfill
-catches up (without ``--force`` already-written parity rows are skipped);
-the report is ``_meta/spy_spot_calibration.json``.
+The noise of the proxy, measured by :func:`calibrate`, is far below
+``ROLL_DEBIAS_FRAC``, so realised vol needs no Roll debias. The numbers and the
+reasons are in docs/decisions/spy-spot-series.md.
 
 Run: ``python -m signals.spot [--date YYYY-MM-DD]`` (default: previous
 trading day). Archive + calibration: ``scripts/build_spy_spot.py``.
@@ -42,6 +31,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from ingest.common import landing, market_gate
@@ -67,15 +57,12 @@ SRC_PUBLISHED = "published"
 # still wins if one ever lands. Check each value against two public sources.
 #
 # 2024-08-05: the vendor's option files stop at 13:15, so there is no closing
-# forward, and the SPY day bars only start on 2024-09-04. Without a row,
-# rv_forecast loses this session and the 22 after it. 517.38 is the close given
-# by Yahoo Finance and StockInvest.us (read 2026-12-23). Yahoo's closes also
-# match our own day bars on all 19 sessions of September 2024.
+# forward, and the SPY day bars start on 2024-09-04. 517.38 is the close given
+# by Yahoo Finance and StockInvest.us (read 2026-12-23).
 PUBLISHED_CLOSES: dict[date, float] = {date(2024, 8, 5): 517.38}
 CALIBRATION_NAME = "spy_spot_calibration.json"
-# Residual as a fraction of the median |daily SPY move|. Above this, a
-# realised-vol estimator that treats the parity-only tail as observed spot
-# must Roll-debias rather than ignore the noise (Stage 1.1).
+# Residual as a fraction of the median |daily SPY move|. At or above this, a
+# realised-vol estimator must Roll-debias the parity part of the series.
 ROLL_DEBIAS_FRAC = 0.25
 
 
@@ -103,8 +90,7 @@ def pv_dividends(
             continue
         if amount <= 0 or not (session < ex <= expiry):
             continue
-        # Money time: this discounts a dividend, and cash accrues on
-        # weekends. Never a session count -- see pricing/daycount.py.
+        # Money time: cash accrues on weekends. Never a session count.
         t = discount_year_fraction(session, ex)
         total += amount * math.exp(-float(r) * t)
     return total
@@ -151,9 +137,8 @@ def proxy_spot(
     F = float(term["forward"])
     r = float(term["rate"])
     expiry = date.fromisoformat(str(term["expiration_date"])[:10])
-    # Money time, not the row's vol-time ``t_years``. After the hybrid default
-    # flip those two diverge, and using sessions/252 here would silently
-    # shorten the discount -- the mistake finding 3 exists to prevent.
+    # Money time, never the row's vol-time ``t_years``. See
+    # docs/decisions/vol-time-and-money-time.md.
     T = discount_year_fraction(session, expiry)
     income = pv_dividends(dividends, session, expiry, r)
     if T <= 0:
@@ -218,22 +203,6 @@ def assemble(
     }
 
 
-def _median(values: list[float]) -> float | None:
-    """Statistical median: average the two middle values when ``n`` is even.
-
-    Matches :func:`ingest.jobs._median` / :func:`pricing.drift_check._median`.
-    Taking ``ordered[n // 2]`` alone is the upper middle and would pin the
-    four-residual overlap test at 0.2 instead of 0.15.
-    """
-    if not values:
-        return None
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
-
-
 def _p90(values: list[float]) -> float | None:
     if not values:
         return None
@@ -265,13 +234,9 @@ def _next_session(
     With a calendar this is the test :func:`signals.har_rv.realized_variances`
     uses. Without one (a fresh box or a test root), the next weekday stands
     in: a holiday then looks like a gap, which only drops a real daily move.
-    It never counts a two-session move as one, which is the error that
-    matters here.
 
-    A row with no usable date proves nothing about adjacency, so its moves
-    are dropped instead of ending the whole report. A date the calendar does
-    not cover still raises, as it does in har_rv: that means a calendar job
-    has stopped, which is worth being loud about.
+    A row with no usable date is not adjacent to anything. A date the calendar
+    does not cover raises, because a calendar job has stopped.
     """
     try:
         a = date.fromisoformat(str(prev.get("date"))[:10])
@@ -298,12 +263,9 @@ def calibrate(
     overlap = [r for r in ordered if r.get("resid") is not None]
     abs_err = [abs(float(r["resid"])) for r in overlap]
     signed = [float(r["resid"]) for r in overlap]
-    # Only two bar rows on adjacent sessions make a daily move. Two bars with
-    # a parity fill or a missing session between them are a multi-day move,
-    # and counting it as daily inflates median_abs_daily_move, which makes
-    # the Roll-debias decision lean toward "no". Moves across a gap are
-    # dropped, not scaled by sqrt(gap): that would assume a random walk the
-    # calibration is meant to measure, not take for granted.
+    # Only two bar rows on adjacent sessions make a daily move. A longer move
+    # counted as daily would make the noise look smaller, so it is dropped, and
+    # not scaled by sqrt(gap): that would assume a random walk.
     moves: list[float] = []
     for i in range(1, len(ordered)):
         prev, cur = ordered[i - 1], ordered[i]
@@ -315,8 +277,8 @@ def calibrate(
             and _next_session(prev, cur, calendar)
         ):
             moves.append(abs(float(cur["spot"]) - float(prev["spot"])))
-    median_err = _median(abs_err)
-    median_move = _median(moves)
+    median_err = median(abs_err) if abs_err else None
+    median_move = median(moves) if moves else None
     ratio = (
         (median_err / median_move)
         if median_err is not None and median_move is not None and median_move > 0
@@ -353,12 +315,14 @@ def write_calibration(
     return path
 
 
-def rewrite_calibration(settings: Settings) -> dict[str, Any]:
-    """Re-read every landed ``spy_spot`` partition and rewrite the report.
+def read_series(
+    settings: Settings, on_or_before: date | None = None
+) -> tuple[list[dict[str, Any]], SessionCalendar | None]:
+    """Every landed ``spy_spot`` row at or before a date, plus the calendar.
 
-    The session calendar is loaded the way ``har_rv.read_series`` loads it:
-    no calendar files at all means no calendar, but a calendar that cannot
-    answer for a date in the series raises rather than guessing.
+    No calendar files at all (a fresh box or a test root) gives ``None``. A
+    *partial* calendar stays loud: it raises ``CalendarRangeError`` later, when
+    it is asked about a weekday that no source covers.
     """
     try:
         calendar: SessionCalendar | None = load_session_calendar(settings.data_root)
@@ -366,8 +330,14 @@ def rewrite_calibration(settings: Settings) -> dict[str, Any]:
         calendar = None
     rows: list[dict[str, Any]] = []
     for d in partition_dates(settings, DATASET):
-        rows.extend(read_partition(settings, DATASET, d))
-    report = calibrate(rows, calendar)
+        if on_or_before is None or d <= on_or_before:
+            rows.extend(read_partition(settings, DATASET, d))
+    return rows, calendar
+
+
+def rewrite_calibration(settings: Settings) -> dict[str, Any]:
+    """Re-read every landed ``spy_spot`` partition and rewrite the report."""
+    report = calibrate(*read_series(settings))
     write_calibration(settings, report)
     return report
 
@@ -379,9 +349,8 @@ def load_dividends(
     """One full-history SPY dividend snapshot.
 
     Each ``dividends_sync`` partition is the whole stream, not that day's
-    events. ``on_or_before`` is the scheduled job's as-of. If no partition
-    exists at or before that date — every archive session before the first
-    sync — fall back to the latest snapshot so ``pv_dividends`` still sees
+    events. ``on_or_before`` is the scheduled job's as-of. A date before the
+    first sync falls back to the latest snapshot, which still has the
     historical ex-dates.
     """
     if on_or_before is not None:
@@ -449,8 +418,6 @@ def _main_fn(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI for the scheduled T-1 run; exits 0 on success, 1 on failure."""
-    # with_default_date adds T-1 unless the caller passed a date, in either
-    # argparse form, and finds T-1 on the configured root's calendar.
     argv = with_default_date(list(argv) if argv is not None else sys.argv[1:])
     return run_job(JOB, _main_fn, argv)
 

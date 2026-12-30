@@ -6,14 +6,9 @@ archive, and is the right entry point after a re-filter, after the rates
 warehouse is extended, or whenever the reduction itself changes -- the output
 is derived, so rebuilding it is always safe.
 
-Sessions come from ``_meta/trading_days.json``, the calendar
-``ingest.jobs.history_audit`` verifies against the vendor, so this never has
-to guess whether a date was a trading day. Run that job first if the file is
-absent.
-
-In-process on purpose: the Python interpreter and its libraries load once
-for the whole range instead of once per date, which is the difference
-between minutes and an hour.
+Sessions come from ``_meta/trading_days.json``. Run
+``ingest.jobs.history_audit`` first if the file is absent. The whole range runs
+in one process, so the libraries load only once.
 
     venv/bin/python scripts/build_term_structure.py [--start D] [--end D]
                                                     [--root SPXW] [--force]
@@ -92,9 +87,7 @@ def main(argv: list[str] | None = None) -> int:
             bad.append(iso)
             print(f"[ts] {iso} EMPTY", file=sys.stderr, flush=True)
             continue
-        # write_rows replaces this job's prior output for the date, so a
-        # --force rebuild cannot leave two files in the partition and have a
-        # whole-partition read return every (date, root, expiry) key twice.
+        # write_rows replaces the old file, so --force cannot double the rows.
         write_rows(settings, d, rows)
         ok += 1
         if ok % 100 == 0:

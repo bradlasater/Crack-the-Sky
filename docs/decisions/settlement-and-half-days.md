@@ -40,7 +40,7 @@ Past half days are not stored in the calendar files, and 16:00 would be a guess.
 **The canary on a half day.** With a fixed 16:40 as-of, every print on 2026-11-27
 was hours old, and the run failed with "no contracts priced". Now the as-of is 40
 minutes after the real close (13:40), and contracts that expire that day count as
-expired. `holidays.json` keeps no past dates, so a later run for an old half day
+expired. `holidays.json` has no dates from before 2027, so a run for an older half day
 needs `--cutoff-et 13:40`.
 
 ## What would change it

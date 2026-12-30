@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ingest.common import market_gate
 from ingest.common.config import Settings
 from ingest.common.logging_utils import JsonlLogger
 from ingest.jobs import holidays_sync
@@ -35,6 +37,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Keep the env fallback in the tmp root too, so a writer that ignores
     # settings.data_root still cannot touch the real box.
     monkeypatch.setenv("DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 9, 6))
     meta = tmp_path / "_meta" / "holidays.json"
     meta.parent.mkdir(parents=True)
     meta.write_text(json.dumps(OLD), encoding="utf-8")
@@ -100,3 +103,42 @@ def test_real_answer_replaces_the_file(run) -> None:
     assert summary == {"rows": len(body)}
     assert len(written) == len(body)
     assert {r["date"] for r in written} == {r["date"] for r in body}
+
+
+def _closed(day: str, name: str) -> dict[str, str]:
+    return {"date": day, "exchange": "NYSE", "name": name, "status": "closed"}
+
+
+CHRISTMAS = _closed("2026-12-25", "Christmas")
+NEW_YEAR = _closed("2027-01-01", "New Years Day")
+
+
+def test_a_holiday_that_has_passed_stays_closed(run, monkeypatch, tmp_path) -> None:
+    """The Sunday sync after Christmas 2026 dropped it, so the box probed
+    2026-12-25 as a session and went red three nights running."""
+    run_fn, meta = run
+    meta.write_text(json.dumps([CHRISTMAS, NEW_YEAR]), encoding="utf-8")
+    monkeypatch.setattr(market_gate, "today_et", lambda: date(2026, 12, 27))
+    for _ in range(2):  # a second sync must not duplicate what was kept
+        assert run_fn([NEW_YEAR]) == {"rows": 1}
+        assert json.loads(meta.read_text(encoding="utf-8")) == [CHRISTMAS, NEW_YEAR]
+    assert market_gate.previous_trading_day(
+        date(2026, 12, 28), tmp_path) == date(2026, 12, 24)
+
+
+def test_a_withdrawn_future_holiday_is_dropped(run) -> None:
+    run_fn, meta = run
+    meta.write_text(json.dumps([CHRISTMAS, NEW_YEAR]), encoding="utf-8")
+    run_fn([NEW_YEAR])
+    assert json.loads(meta.read_text(encoding="utf-8")) == [NEW_YEAR]
+
+
+@pytest.mark.parametrize("old", ["{broken", "null", None])
+def test_an_unreadable_old_file_is_replaced(run, old) -> None:
+    run_fn, meta = run
+    if old is None:
+        meta.unlink()
+    else:
+        meta.write_text(old, encoding="utf-8")
+    run_fn([NEW_YEAR])
+    assert json.loads(meta.read_text(encoding="utf-8")) == [NEW_YEAR]

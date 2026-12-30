@@ -31,8 +31,8 @@ rejects are reported as ``below_intrinsic`` inside the ``uninvertible`` tally.
 
 The default as-of is 40 minutes after the close: 16:40 ET on a full session,
 13:40 ET on a half day, when that day's expiries count as ``expired``. Half days
-come from ``_meta/holidays.json``, which keeps only current and future dates, so
-a later re-run of an old half day needs ``--cutoff-et 13:40``, and it still
+come from ``_meta/holidays.json``, which has no dates from before 2027, so
+a re-run of an older half day needs ``--cutoff-et 13:40``, and it still
 prices that day's expiries as live.
 
 Off-ATM, the canary prices a fixed log-moneyness grid (``SURFACE_K_GRID``) off

@@ -25,7 +25,7 @@ more session is lost. On 2026-09-03 the API returned 2024-09-03 and refused
 measured from the end date, an old end date would ask for sessions that are gone,
 and a future one would skip sessions that are still open.
 
-**Trading days come from the manifest.** `holidays.json` has no past holidays, and
+**Trading days come from the manifest.** `holidays.json` has no holidays from before 2027, and
 a request for Christmas costs one call to a limited endpoint.
 
 **An empty answer is tried again and then counted.** The job writes nothing for

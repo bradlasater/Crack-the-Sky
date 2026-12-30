@@ -569,8 +569,8 @@ UNDERLYING_DATASETS = ("underlying_minute_bars", "underlying_day_bars")
 def _window_sessions(settings: Settings, start: date, end: date) -> list[date]:
     """Real sessions in ``[start, end]``, per the vendor's own record.
 
-    Never use ``market_gate.is_trading_day`` here: holidays.json lists only
-    coming holidays, so every past one would look like a missing session. See
+    Never use ``market_gate.is_trading_day`` here: holidays.json has no holidays
+    from before 2027, so older ones would look like missing sessions. See
     docs/decisions/session-oracle.md.
     """
     return sorted(

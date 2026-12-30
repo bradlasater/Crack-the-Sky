@@ -6,6 +6,10 @@ Fetches ``/v1/marketstatus/upcoming`` and rewrites
 "status", "early_close"?}`` records). The raw response is also landed. A
 response with no holidays fails the run and leaves the old file in place.
 
+The vendor drops a holiday once it has passed, so records already on file for
+past dates are kept. Without them the market gate would read last Friday's
+holiday as a session from Sunday's sync onwards.
+
 This job's timer fires on Sundays, so it always runs with ``--force`` injected:
 the trading-day gate would otherwise skip every non-weekday run.
 """
@@ -15,9 +19,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import date
+from pathlib import Path
 from typing import Any
 
-from ingest.common import landing, ratelimit
+from ingest.common import landing, market_gate, ratelimit
 from ingest.common.cli import run_job
 from ingest.common.config import Settings
 from ingest.common.http_client import MassiveClient
@@ -34,6 +40,25 @@ _KEPT_KEYS = ("date", "exchange", "name", "status", "early_close", "open", "clos
 def _holiday_record(result: dict[str, Any]) -> dict[str, Any]:
     """Normalize one marketstatus record to the market_gate holidays shape."""
     return {k: result[k] for k in _KEPT_KEYS if k in result}
+
+
+def _past_records(meta: Path, today: date) -> list[dict[str, Any]]:
+    """Records already on file for dates before ``today``.
+
+    Only the past is kept: for today onwards the vendor's new answer is the
+    truth, so a closure it has withdrawn must not survive here. A missing or
+    unreadable file has no past to keep, and the sync then repairs it.
+    """
+    try:
+        old = json.loads(meta.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(old, list):
+        return []
+    return [
+        r for r in old
+        if isinstance(r, dict) and r.get("date") and str(r["date"]) < today.isoformat()
+    ]
 
 
 def _main_fn(
@@ -64,14 +89,18 @@ def _main_fn(
         )
     if not args.dry_run:
         meta = landing.meta_path("holidays.json", settings.data_root)
+        # The real clock, not --date: the answer is always about today onwards.
+        kept = _past_records(meta, market_gate.today_et())
+        kept = [r for r in kept if r not in records]
         # Atomic, like rates_sync's cursor: every job's market gate reads this
         # file, so a crash mid-write must not leave it truncated.
         tmp = meta.with_suffix(".tmp")
-        tmp.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(kept + records, indent=2) + "\n", encoding="utf-8")
         tmp.replace(meta)
         logger.log(
             "holidays_synced",
             rows=len(records),
+            kept_past=len(kept),
             raw_path=str(raw_path),
             meta_path=str(meta),
         )
